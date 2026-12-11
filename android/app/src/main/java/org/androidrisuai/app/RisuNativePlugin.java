@@ -2,7 +2,10 @@ package org.androidrisuai.app;
 
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -16,6 +19,9 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -23,7 +29,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.security.Security;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -33,13 +46,102 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
 @CapacitorPlugin(name = "RisuNative")
 public class RisuNativePlugin extends Plugin {
 
     private static final String TAG = "RisuNative";
+    static {
+        try {
+            Security.setProperty("networkaddress.cache.negative.ttl", "0");
+        } catch (Exception ignored) {
+        }
+    }
+
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, DownloadHandle> downloadHandles = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedDnsEntry> dohCache = new ConcurrentHashMap<>();
+
+    private static class CachedDnsEntry {
+        final String ip;
+        final long expiresAtMs;
+
+        CachedDnsEntry(String ip, long expiresAtMs) {
+            this.ip = ip;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static class SniOverrideSslSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        private final String sniHost;
+
+        SniOverrideSslSocketFactory(SSLSocketFactory delegate, String sniHost) {
+            this.delegate = delegate;
+            this.sniHost = sniHost;
+        }
+
+        private Socket applySni(Socket socket) {
+            if (socket instanceof SSLSocket && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    SSLSocket sslSocket = (SSLSocket) socket;
+                    SSLParameters params = sslSocket.getSSLParameters();
+                    params.setServerNames(Collections.singletonList(new SNIHostName(sniHost)));
+                    sslSocket.setSSLParameters(params);
+                } catch (Exception ignored) {
+                }
+            }
+            return socket;
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return applySni(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            return applySni(delegate.createSocket(s, sniHost, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return applySni(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return applySni(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            return applySni(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            return applySni(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
 
     private static class ActiveStream {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -69,21 +171,147 @@ public class RisuNativePlugin extends Plugin {
         }
     }
 
+    private HttpURLConnection openOnActiveNetwork(URL url) throws IOException {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && getContext() != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    Network activeNetwork = cm.getActiveNetwork();
+                    if (activeNetwork != null) {
+                        return (HttpURLConnection) activeNetwork.openConnection(url);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return (HttpURLConnection) url.openConnection();
+    }
+
+    private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return true;
+        if (host.contains(":")) return true; // IPv6
+        return host.matches("^\\d{1,3}(\\.\\d{1,3}){3}$");
+    }
+
+    private String queryDoHEndpoint(String endpointUrl) {
+        HttpURLConnection dohConn = null;
+        try {
+            URL url = new URL(endpointUrl);
+            dohConn = openOnActiveNetwork(url);
+            dohConn.setConnectTimeout(6000);
+            dohConn.setReadTimeout(6000);
+            dohConn.setRequestMethod("GET");
+            dohConn.setUseCaches(false);
+            dohConn.setRequestProperty("Accept", "application/dns-json");
+            int status = dohConn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                return null;
+            }
+            InputStream is = dohConn.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            is.close();
+            JSONObject json = new JSONObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+            JSONArray answers = json.optJSONArray("Answer");
+            if (answers == null) {
+                return null;
+            }
+            for (int i = 0; i < answers.length(); i++) {
+                JSONObject ans = answers.optJSONObject(i);
+                if (ans != null && ans.optInt("type", -1) == 1) {
+                    String ip = ans.optString("data", "").trim();
+                    if (isIpLiteral(ip) && !ip.contains(":")) {
+                        int ttl = Math.max(30, Math.min(300, ans.optInt("TTL", 120)));
+                        return ip + "|" + ttl;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "DoH query failed for " + endpointUrl + ": " + e.getMessage());
+        } finally {
+            if (dohConn != null) {
+                try {
+                    dohConn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private String resolveHostViaDoH(String host) {
+        if (host == null || host.isEmpty() || isIpLiteral(host)) {
+            return null;
+        }
+        String key = host.toLowerCase();
+        CachedDnsEntry cached = dohCache.get(key);
+        long now = System.currentTimeMillis();
+        if (cached != null && cached.expiresAtMs > now) {
+            return cached.ip;
+        }
+        try {
+            String encoded = URLEncoder.encode(host, "UTF-8");
+            String res = queryDoHEndpoint("https://1.1.1.1/dns-query?name=" + encoded + "&type=A");
+            if (res == null) {
+                res = queryDoHEndpoint("https://8.8.8.8/resolve?name=" + encoded + "&type=A");
+            }
+            if (res != null) {
+                String[] parts = res.split("\\|");
+                String ip = parts[0];
+                long ttlSecs = parts.length > 1 ? Long.parseLong(parts[1]) : 120L;
+                dohCache.put(key, new CachedDnsEntry(ip, now + ttlSecs * 1000L));
+                Log.i(TAG, "Resolved " + host + " via DoH -> " + ip + " (TTL " + ttlSecs + "s)");
+                return ip;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "resolveHostViaDoH failed for " + host + ": " + e.getMessage());
+        }
+        return null;
+    }
+
     private HttpURLConnection openConfiguredConnection(
         String urlStr,
         String method,
         JSObject headersObj,
         byte[] bodyBytes,
         int connectTimeoutMs,
-        int readTimeoutMs
+        int readTimeoutMs,
+        String directIp,
+        String originalHost
     ) throws IOException {
-        URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setInstanceFollowRedirects(true);
+        URL originalUrl = new URL(urlStr);
+        URL targetUrl = originalUrl;
+        boolean usingDirectIp = directIp != null && !directIp.isEmpty() && originalHost != null && !originalHost.isEmpty();
+        if (usingDirectIp) {
+            targetUrl = new URL(originalUrl.getProtocol(), directIp, originalUrl.getPort(), originalUrl.getFile());
+        }
+
+        HttpURLConnection conn = openOnActiveNetwork(targetUrl);
+        if (usingDirectIp && conn instanceof HttpsURLConnection) {
+            HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+            SSLSocketFactory defaultFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
+            httpsConn.setSSLSocketFactory(new SniOverrideSslSocketFactory(defaultFactory, originalHost));
+            final HostnameVerifier defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier();
+            httpsConn.setHostnameVerifier((hostname, session) -> defaultVerifier.verify(originalHost, session));
+        }
+
+        conn.setInstanceFollowRedirects(!usingDirectIp);
         conn.setConnectTimeout(Math.max(5000, connectTimeoutMs));
         conn.setReadTimeout(Math.max(10000, readTimeoutMs));
         conn.setRequestMethod(method != null && !method.isEmpty() ? method.toUpperCase() : "POST");
         conn.setUseCaches(false);
+
+        if (usingDirectIp) {
+            int port = originalUrl.getPort();
+            boolean isDefaultPort = port == -1
+                || ("https".equalsIgnoreCase(originalUrl.getProtocol()) && port == 443)
+                || ("http".equalsIgnoreCase(originalUrl.getProtocol()) && port == 80);
+            conn.setRequestProperty("Host", isDefaultPort ? originalHost : (originalHost + ":" + port));
+        }
 
         if (headersObj != null) {
             Iterator<String> keys = headersObj.keys();
@@ -91,6 +319,9 @@ public class RisuNativePlugin extends Plugin {
                 String key = keys.next();
                 String value = headersObj.getString(key);
                 if (key != null && value != null) {
+                    if (usingDirectIp && key.equalsIgnoreCase("host")) {
+                        continue;
+                    }
                     // Avoid transparent gzip confusion if caller requests raw/SSE
                     if (!key.equalsIgnoreCase("accept-encoding")) {
                         conn.setRequestProperty(key, value);
@@ -118,6 +349,64 @@ public class RisuNativePlugin extends Plugin {
         }
 
         return conn;
+    }
+
+    private HttpURLConnection openAndConnectWithDnsFallback(
+        String urlStr,
+        String method,
+        JSObject headersObj,
+        byte[] bodyBytes,
+        int connectTimeoutMs,
+        int readTimeoutMs,
+        ActiveStream stream
+    ) throws IOException {
+        String currentUrl = urlStr;
+        String currentMethod = method;
+        byte[] currentBody = bodyBytes;
+
+        for (int redirectCount = 0; redirectCount < 5; redirectCount++) {
+            HttpURLConnection conn = null;
+            boolean usedDirectIp = false;
+            try {
+                conn = openConfiguredConnection(currentUrl, currentMethod, headersObj, currentBody, connectTimeoutMs, readTimeoutMs, null, null);
+                if (stream != null) stream.conn = conn;
+                conn.getResponseCode();
+                return conn;
+            } catch (UnknownHostException uhe) {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                    conn = null;
+                }
+                if (stream != null && stream.cancelled.get()) {
+                    throw uhe;
+                }
+                URL parsed = new URL(currentUrl);
+                String host = parsed.getHost();
+                String resolvedIp = resolveHostViaDoH(host);
+                if (resolvedIp == null) {
+                    throw uhe;
+                }
+                usedDirectIp = true;
+                conn = openConfiguredConnection(currentUrl, currentMethod, headersObj, currentBody, connectTimeoutMs, readTimeoutMs, resolvedIp, host);
+                if (stream != null) stream.conn = conn;
+                int status = conn.getResponseCode();
+                if (usedDirectIp && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
+                    String location = conn.getHeaderField("Location");
+                    if (location != null && !location.isEmpty()) {
+                        URL nextUrl = new URL(parsed, location);
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                        currentUrl = nextUrl.toString();
+                        if (status == 303 || ((status == 301 || status == 302) && "POST".equalsIgnoreCase(currentMethod))) {
+                            currentMethod = "GET";
+                            currentBody = null;
+                        }
+                        continue;
+                    }
+                }
+                return conn;
+            }
+        }
+        throw new IOException("Too many redirects");
     }
 
     private JSObject extractHeaders(HttpURLConnection conn) {
@@ -165,7 +454,7 @@ public class RisuNativePlugin extends Plugin {
                     ? Base64.decode(bodyBase64, Base64.DEFAULT)
                     : null;
 
-                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, timeoutMs);
+                conn = openAndConnectWithDnsFallback(urlStr, method, headersObj, bodyBytes, 30000, timeoutMs, null);
                 int status = conn.getResponseCode();
                 JSObject resHeaders = extractHeaders(conn);
 
@@ -244,7 +533,7 @@ public class RisuNativePlugin extends Plugin {
                     : null;
 
                 int readTimeoutMs = Math.max(30000, timeoutSecs * 1000);
-                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, readTimeoutMs);
+                conn = openAndConnectWithDnsFallback(urlStr, method, headersObj, bodyBytes, 30000, readTimeoutMs, stream);
                 stream.conn = conn;
 
                 int status = conn.getResponseCode();
@@ -291,6 +580,7 @@ public class RisuNativePlugin extends Plugin {
                     headerEvt.put("status", 502);
                     JSObject errHeaders = new JSObject();
                     errHeaders.put("content-type", "text/plain; charset=utf-8");
+                    errHeaders.put("x-risu-native-error", "1");
                     headerEvt.put("body", errHeaders);
                     notifyListeners("streamed_fetch", headerEvt);
 
