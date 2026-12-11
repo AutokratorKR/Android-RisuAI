@@ -1,0 +1,342 @@
+package org.androidrisuai.app;
+
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.View;
+import android.view.Window;
+import android.webkit.CookieManager;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.widget.Toast;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
+import com.getcapacitor.BridgeWebViewClient;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class MainActivity extends BridgeActivity {
+
+    private static final int SYSTEM_BAR_BG = Color.parseColor("#18191c");
+    private ValueCallback<Uri[]> pendingFilePathCallback;
+    private ActivityResultLauncher<Intent> externalFileChooserLauncher;
+    private long lastBackPressTime = 0L;
+    private int lastPadLeft = -1;
+    private int lastPadTop = -1;
+    private int lastPadRight = -1;
+    private int lastPadBottom = -1;
+
+    private static String decodeHexToUtf8(String hex) {
+        if (hex == null || (hex.length() % 2) != 0) return null;
+        int len = hex.length();
+        byte[] out = new byte[len / 2];
+        for (int i = 0; i < len; i += 2) {
+            int hi = Character.digit(hex.charAt(i), 16);
+            int lo = Character.digit(hex.charAt(i + 1), 16);
+            if (hi == -1 || lo == -1) return null;
+            out[i / 2] = (byte) ((hi << 4) + lo);
+        }
+        return new String(out, StandardCharsets.UTF_8);
+    }
+
+    private static String detectAssetMime(File file) {
+        byte[] head = new byte[12];
+        int read = 0;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            read = fis.read(head);
+        } catch (Exception ignored) {
+        }
+        if (read >= 12) {
+            if ((head[0] & 0xFF) == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47) return "image/png";
+            if ((head[0] & 0xFF) == 0xFF && (head[1] & 0xFF) == 0xD8 && (head[2] & 0xFF) == 0xFF) return "image/jpeg";
+            if (head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x38) return "image/gif";
+            if (head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
+                && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50) return "image/webp";
+            if (head[4] == 0x66 && head[5] == 0x74 && head[6] == 0x79 && head[7] == 0x70
+                && head[8] == 0x61 && head[9] == 0x76 && head[10] == 0x69) return "image/avif";
+        }
+        String lower = file.getName().toLowerCase();
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".webm")) return "video/webm";
+        return "image/png";
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        // Register custom RisuNative plugin before super.onCreate initializes the bridge
+        registerPlugin(RisuNativePlugin.class);
+
+        // Register ActivityResultLauncher for external file explorer picker
+        // (supports Samsung My Files, Ziper/7Zipper/ZArchiver, Solid Explorer, Files, etc.)
+        externalFileChooserLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                ValueCallback<Uri[]> callback = pendingFilePathCallback;
+                pendingFilePathCallback = null;
+                if (callback == null) {
+                    return;
+                }
+
+                Uri[] results = null;
+                if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    List<Uri> uriList = new ArrayList<>();
+
+                    ClipData clipData = data.getClipData();
+                    if (clipData != null && clipData.getItemCount() > 0) {
+                        for (int i = 0; i < clipData.getItemCount(); i++) {
+                            Uri uri = clipData.getItemAt(i).getUri();
+                            if (uri != null) {
+                                uriList.add(uri);
+                            }
+                        }
+                    } else if (data.getData() != null) {
+                        uriList.add(data.getData());
+                    }
+
+                    if (!uriList.isEmpty()) {
+                        results = uriList.toArray(new Uri[0]);
+                    }
+                }
+
+                callback.onReceiveValue(results);
+            }
+        );
+
+        super.onCreate(savedInstanceState);
+
+        // Fix Android 15 edge-to-edge overlap with status bar, camera cutout, nav bar, and IME keyboard
+        Window window = getWindow();
+        if (window != null) {
+            WindowCompat.setDecorFitsSystemWindows(window, false);
+            window.setStatusBarColor(SYSTEM_BAR_BG);
+            window.setNavigationBarColor(SYSTEM_BAR_BG);
+            WindowInsetsControllerCompat insetsController =
+                WindowCompat.getInsetsController(window, window.getDecorView());
+            if (insetsController != null) {
+                insetsController.setAppearanceLightStatusBars(false);
+                insetsController.setAppearanceLightNavigationBars(false);
+            }
+        }
+
+        View contentView = findViewById(android.R.id.content);
+        if (contentView != null) {
+            contentView.setBackgroundColor(SYSTEM_BAR_BG);
+            ViewCompat.setOnApplyWindowInsetsListener(contentView, (v, windowInsets) -> {
+                Insets systemBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+                Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+
+                int top = Math.max(systemBars.top, cutout.top);
+                int bottom = Math.max(systemBars.bottom, ime.bottom);
+                int left = Math.max(systemBars.left, cutout.left);
+                int right = Math.max(systemBars.right, cutout.right);
+
+                // Avoid redundant relayouts when soft keyboard dispatches identical insets while typing
+                if (left != lastPadLeft || top != lastPadTop || right != lastPadRight || bottom != lastPadBottom) {
+                    lastPadLeft = left;
+                    lastPadTop = top;
+                    lastPadRight = right;
+                    lastPadBottom = bottom;
+                    v.setPadding(left, top, right, bottom);
+                }
+                return WindowInsetsCompat.CONSUMED;
+            });
+            ViewCompat.requestApplyInsets(contentView);
+        }
+
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            WebView webView = this.bridge.getWebView();
+            WebSettings settings = webView.getSettings();
+            settings.setDomStorageEnabled(true);
+            settings.setDatabaseEnabled(true);
+            settings.setAllowFileAccess(true);
+            settings.setAllowContentAccess(true);
+            settings.setMediaPlaybackRequiresUserGesture(false);
+            settings.setJavaScriptCanOpenWindowsAutomatically(true);
+            settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+            CookieManager.getInstance().setAcceptCookie(true);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+            // Enable two-finger pinch-to-zoom without floating +/- buttons
+            settings.setSupportZoom(true);
+            settings.setBuiltInZoomControls(true);
+            settings.setDisplayZoomControls(false);
+            settings.setUseWideViewPort(true);
+
+            // Fast native streaming for /api/asset/<hex> directly from internal file cache
+            // (eliminates slow base64 encoding & huge data: URIs in DOM while remaining 100% compatible with Clean Log & plugins)
+            File assetCacheDir = new File(getFilesDir(), "risu_assets");
+            webView.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    Uri reqUri = request != null ? request.getUrl() : null;
+                    String path = reqUri != null ? reqUri.getPath() : null;
+                    if (path != null && path.startsWith("/api/asset/")) {
+                        String hex = path.substring("/api/asset/".length());
+                        int q = hex.indexOf('?');
+                        if (q >= 0) hex = hex.substring(0, q);
+                        String decoded = decodeHexToUtf8(hex);
+                        if (decoded != null && !decoded.isEmpty()) {
+                            String norm = decoded.replace("\\", "/");
+                            int slash = norm.lastIndexOf('/');
+                            String base = (slash >= 0) ? norm.substring(slash + 1) : norm;
+                            if (!base.isEmpty() && !base.equals(".") && !base.equals("..")) {
+                                File assetFile = new File(assetCacheDir, base);
+                                if (assetFile.exists() && assetFile.isFile()) {
+                                    try {
+                                        String mime = detectAssetMime(assetFile);
+                                        Map<String, String> headers = new HashMap<>();
+                                        headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                                        headers.put("Access-Control-Allow-Origin", "*");
+                                        return new WebResourceResponse(
+                                            mime,
+                                            null,
+                                            200,
+                                            "OK",
+                                            headers,
+                                            new FileInputStream(assetFile)
+                                        );
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
+
+            // Handle direct HTTP/HTTPS downloads with Android DownloadManager (shows system progress bar)
+            webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+                if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+                    return;
+                }
+                try {
+                    DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                    request.setMimeType(mimeType);
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null) {
+                        request.addRequestHeader("cookie", cookies);
+                    }
+                    if (userAgent != null) {
+                        request.addRequestHeader("User-Agent", userAgent);
+                    }
+                    request.setTitle(fileName);
+                    request.setDescription("RisuAI 다운로드 중...");
+                    request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "RisuAI/" + fileName);
+                    DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.enqueue(request);
+                        Toast.makeText(MainActivity.this, "다운로드를 시작했습니다: " + fileName, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "다운로드 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+
+            // Custom BridgeWebChromeClient: uses ACTION_GET_CONTENT + Intent.createChooser
+            // instead of ACTION_OPEN_DOCUMENT so Samsung My Files, Ziper, ZArchiver, etc.
+            // are always selectable in the chooser, with full multi-file support.
+            webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                @Override
+                public boolean onShowFileChooser(
+                    WebView view,
+                    ValueCallback<Uri[]> filePathCallback,
+                    FileChooserParams fileChooserParams
+                ) {
+                    if (pendingFilePathCallback != null) {
+                        pendingFilePathCallback.onReceiveValue(null);
+                        pendingFilePathCallback = null;
+                    }
+                    pendingFilePathCallback = filePathCallback;
+
+                    boolean allowMultiple = fileChooserParams != null
+                        && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (allowMultiple) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+
+                    Intent chooser = Intent.createChooser(
+                        intent,
+                        allowMultiple ? "파일 여러 개 선택 (탐색기 선택)" : "파일 선택 (탐색기 선택)"
+                    );
+
+                    try {
+                        externalFileChooserLauncher.launch(chooser);
+                        return true;
+                    } catch (Exception e) {
+                        pendingFilePathCallback = null;
+                        filePathCallback.onReceiveValue(null);
+                        Toast.makeText(
+                            MainActivity.this,
+                            "파일 탐색기를 열 수 없습니다: " + e.getMessage(),
+                            Toast.LENGTH_SHORT
+                        ).show();
+                        return false;
+                    }
+                }
+            });
+        }
+
+        // Friendly double-back to exit so accidental back swipe doesn't close RisuAI
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                WebView webView = bridge != null ? bridge.getWebView() : null;
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastBackPressTime < 2000L) {
+                    finish();
+                } else {
+                    lastBackPressTime = now;
+                    Toast.makeText(MainActivity.this, "한 번 더 누르면 앱이 종료됩니다.", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+}
