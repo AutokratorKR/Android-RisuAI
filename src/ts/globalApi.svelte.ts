@@ -955,12 +955,6 @@ async function fetchWithCapacitor(url: string, arg: GlobalFetchArgs): Promise<Gl
             timeoutMs: arg.requestTimeoutMs ?? 120000
         });
         if (res.error) {
-            try {
-                const plainRes = await fetchWithPlainFetch(url, arg);
-                if (plainRes.ok || (plainRes.status >= 100 && plainRes.status < 600 && plainRes.status !== 400)) {
-                    return plainRes;
-                }
-            } catch {}
             addFetchLogInGlobalFetch(res.error, false, url, arg, res.status || 400);
             return { ok: false, data: res.error, headers: res.headers ?? {}, status: res.status || 400 };
         }
@@ -2136,31 +2130,6 @@ export async function fetchNative(url: string, arg: {
                     safeHeaders.set(hk, String(hv))
                 }
             } catch {}
-        }
-
-        if (isCapacitor && status === 502 && safeHeaders.get('x-risu-native-error') === '1' && !requestSignal?.aborted) {
-            try {
-                const methodUpper = (arg.method ?? 'POST').toUpperCase()
-                const canSendBody = methodUpper !== 'GET' && methodUpper !== 'HEAD' && realBody && realBody.byteLength > 0
-                const webRes = await fetch(url, {
-                    method: methodUpper,
-                    headers: headers,
-                    body: canSendBody ? (realBody as any) : undefined,
-                    signal: requestSignal
-                })
-                try { readableStream.cancel().catch(() => {}) } catch {}
-                if (shouldLogFetch && fetchLogIndex !== null && webRes.body) {
-                    const loggedStream = pipeFetchLog(fetchLogIndex, webRes.body)
-                    return new Response(loggedStream, {
-                        status: webRes.status,
-                        statusText: webRes.statusText,
-                        headers: webRes.headers
-                    })
-                }
-                return webRes
-            } catch {
-                // Fall through to return the original native 502 error response
-            }
         }
 
         const isNullBodyStatus = status === 204 || status === 205 || status === 304
