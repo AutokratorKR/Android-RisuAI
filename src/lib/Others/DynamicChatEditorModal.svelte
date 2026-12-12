@@ -103,7 +103,6 @@
     let wordWrap = $state(true);
     let roleFilter = $state<'all' | 'char' | 'user'>('all');
     let collapsedUids = $state<Set<string>>(new Set());
-    let selectedUids = $state<Set<string>>(new Set());
     let jumpInput = $state('');
 
     // Find & Replace controls
@@ -113,7 +112,6 @@
     let replaceQuery = $state('');
     let caseSensitive = $state(false);
     let useRegex = $state(false);
-    let searchOnlySelected = $state(false);
     let activeGlobalMatchIdx = $state(-1);
 
     let statusToast = $state('');
@@ -154,25 +152,6 @@
         } else {
             collapsedUids = new Set(draftMessages.map((m) => m.uid));
         }
-    }
-
-    function toggleSelect(uid: string) {
-        const next = new Set(selectedUids);
-        if (next.has(uid)) next.delete(uid);
-        else next.add(uid);
-        selectedUids = next;
-    }
-
-    function selectAllVisible() {
-        const next = new Set(selectedUids);
-        for (const item of visibleEntries) {
-            next.add(item.msg.uid);
-        }
-        selectedUids = next;
-    }
-
-    function clearSelection() {
-        selectedUids = new Set();
     }
 
     let visibleEntries = $derived.by(() => {
@@ -218,7 +197,6 @@
 
         for (let i = 0; i < draftMessages.length; i++) {
             const msg = draftMessages[i];
-            if (searchOnlySelected && !selectedUids.has(msg.uid)) continue;
             const text = msg.data ?? '';
             if (!text) continue;
             const localList: TextMatchRange[] = [];
@@ -349,7 +327,6 @@
 
         for (let i = 0; i < draftMessages.length; i++) {
             const msg = draftMessages[i];
-            if (searchOnlySelected && !selectedUids.has(msg.uid)) continue;
             const text = msg.data ?? '';
             if (!text) continue;
 
@@ -451,13 +428,8 @@
         if (!ok) return;
         pushUndoSnapshot();
         const copy = [...draftMessages];
-        const removed = copy.splice(idx, 1)[0];
+        copy.splice(idx, 1);
         draftMessages = copy;
-        if (removed && selectedUids.has(removed.uid)) {
-            const ns = new Set(selectedUids);
-            ns.delete(removed.uid);
-            selectedUids = ns;
-        }
         dirty = true;
     }
 
@@ -544,18 +516,11 @@
             name: m.original.name,
             time: m.original.time,
         }));
-        const preSelected: number[] = [];
-        for (let i = 0; i < draftMessages.length; i++) {
-            if (selectedUids.has(draftMessages[i].uid)) {
-                preSelected.push(i);
-            }
-        }
         openChatLogExportModal({
             char: targetChar,
             chatName: targetChat.name || 'Chat',
             firstMessage: firstMessageText,
             messages: items,
-            initialSelectedIndices: preSelected,
         });
     }
 
@@ -689,14 +654,6 @@
                 >
                     .*
                 </button>
-                <button
-                    type="button"
-                    class={`px-2 py-1.5 rounded text-xs border transition-colors ${searchOnlySelected ? 'bg-purple-600 border-purple-400 text-white' : 'bg-white/5 border-white/10 text-[#9aa4b6]'}`}
-                    title="체크한 메시지만 검색/바꾸기"
-                    onclick={() => (searchOnlySelected = !searchOnlySelected)}
-                >
-                    체크만
-                </button>
                 <span class="text-[11px] text-[#9aa4b6] px-1 min-w-[66px] text-center">
                     {#if globalSearchResult.error}
                         <span class="text-red-400">정규식 오류</span>
@@ -795,23 +752,6 @@
             >
                 유저
             </button>
-            <span class="text-white/15 mx-0.5">|</span>
-            <button
-                type="button"
-                class="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-[#cbd5e1]"
-                onclick={selectAllVisible}
-            >
-                전체 체크
-            </button>
-            {#if selectedUids.size > 0}
-                <button
-                    type="button"
-                    class="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-amber-300"
-                    onclick={clearSelection}
-                >
-                    선택 해제 ({selectedUids.size})
-                </button>
-            {/if}
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
@@ -912,24 +852,16 @@
                 {@const idx = entry.idx}
                 {@const msg = entry.msg}
                 {@const isCollapsed = collapsedUids.has(msg.uid)}
-                {@const isSelected = selectedUids.has(msg.uid)}
                 {@const msgMatches = globalSearchResult.byUid[msg.uid] ?? []}
                 {@const hasActiveMatch = msgMatches.some((m) => m.globalIndex === activeGlobalMatchIdx)}
 
                 <div
                     bind:this={cardEls[msg.uid]}
-                    class={`rounded-md border transition-colors bg-[#181b21] ${hasActiveMatch ? 'border-orange-400' : isSelected ? 'border-blue-500/50' : 'border-white/10'}`}
+                    class={`rounded-md border transition-colors bg-[#181b21] ${hasActiveMatch ? 'border-orange-400' : 'border-white/10'}`}
                 >
                     <!-- Per-message header bar -->
                     <div class="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-white/10 bg-[#1d2129] rounded-t-md">
                         <div class="flex items-center gap-1.5 min-w-0">
-                            <input
-                                type="checkbox"
-                                checked={isSelected}
-                                onchange={() => toggleSelect(msg.uid)}
-                                class="cursor-pointer accent-emerald-500"
-                                title="로그 추출/바꾸기 대상 선택"
-                            />
                             <button
                                 type="button"
                                 class="p-0.5 rounded hover:bg-white/10 text-[#9aa4b6]"
