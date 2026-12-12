@@ -639,6 +639,11 @@ export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 
     }
 }
 
+export async function buildHtmlLogPreview(options: LogExportOptions): Promise<string> {
+    const bundle = await buildRenderedLogBundle(options);
+    return bundle.fullHtml;
+}
+
 export async function exportLogAsHtml(options: LogExportOptions, mode: 'copy' | 'save'): Promise<void> {
     const bundle = await buildRenderedLogBundle(options);
     options.onProgress?.(98, mode === 'copy' ? 'HTML 복사 중...' : 'HTML 저장 중...');

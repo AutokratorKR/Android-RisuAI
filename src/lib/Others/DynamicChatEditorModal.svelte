@@ -9,14 +9,17 @@
         ChevronUpIcon,
         CopyIcon,
         DownloadIcon,
+        EyeIcon,
         FileCodeIcon,
         FileTextIcon,
         ImageIcon,
         Maximize2Icon,
         MinusIcon,
         PlusIcon,
+        RefreshCwIcon,
         ReplaceIcon,
         SearchIcon,
+        SlidersHorizontalIcon,
         Trash2Icon,
         Undo2Icon,
         WrapTextIcon,
@@ -29,6 +32,8 @@
     import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
     import { alertConfirm, alertError, alertNormal } from 'src/ts/alert';
     import {
+        buildHtmlLogPreview,
+        buildPlainTextLog,
         exportLogAsHtml,
         exportLogAsPng,
         exportLogAsText,
@@ -125,12 +130,14 @@
     let searchOnlySelected = $state(false);
     let activeGlobalMatchIdx = $state(-1);
 
-    // Log Export controls
+    // Log Export & Live Preview controls
     let showExportPanel = $state(false);
+    let exportPreviewTab = $state<'html' | 'txt'>('html');
+    let showExportOptions = $state(true);
     let exportScope = $state<'all' | 'range' | 'selected'>('all');
     let exportIncludeFirst = $state(true);
     let exportRangeStart = $state(1);
-    let exportRangeEnd = $state(Math.max(1, draftMessages.length));
+    let exportRangeEnd = $state(Math.max(1, targetChat?.message?.length ?? 1));
     let exportIncludeSpeaker = $state(true);
     let exportIncludeAvatars = $state(true);
     let exportIncludeCustomCss = $state(true);
@@ -140,6 +147,14 @@
     let exportBusy = $state(false);
     let exportProgress = $state(0);
     let exportProgressLabel = $state('');
+
+    let previewHtml = $state('');
+    let previewText = $state('');
+    let previewLoading = $state(false);
+    let previewError = $state('');
+    let previewCount = $state(0);
+    let previewSeq = 0;
+    let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     let statusToast = $state('');
     let statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -617,6 +632,79 @@
         return out;
     }
 
+    async function refreshExportPreview() {
+        if (!showExportPanel || !targetChar || !targetChat) return;
+        const mySeq = ++previewSeq;
+        const items = collectExportMessages();
+        previewCount = items.length;
+        previewError = '';
+
+        if (items.length === 0) {
+            previewHtml = '';
+            previewText = '';
+            previewLoading = false;
+            return;
+        }
+
+        previewLoading = true;
+        const opts: LogExportOptions = {
+            char: targetChar,
+            chatName: targetChat.name || 'Chat',
+            messages: items,
+            includeSpeakerNames: exportIncludeSpeaker,
+            includeAvatars: exportIncludeAvatars,
+            includeCustomCss: exportIncludeCustomCss,
+            stripHtmlForText: exportStripHtmlForText,
+            imageWidthPx: exportImageWidth,
+            pixelRatio: exportPixelRatio,
+        };
+
+        try {
+            if (exportPreviewTab === 'html') {
+                const html = await buildHtmlLogPreview(opts);
+                if (mySeq !== previewSeq) return;
+                previewHtml = html;
+            } else {
+                const txt = await buildPlainTextLog(opts);
+                if (mySeq !== previewSeq) return;
+                previewText = txt;
+            }
+        } catch (err: any) {
+            if (mySeq !== previewSeq) return;
+            previewError = err?.message ?? String(err);
+        } finally {
+            if (mySeq === previewSeq) {
+                previewLoading = false;
+            }
+        }
+    }
+
+    function schedulePreviewRefresh() {
+        if (!showExportPanel) return;
+        if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
+        previewDebounceTimer = setTimeout(() => {
+            previewDebounceTimer = null;
+            void refreshExportPreview();
+        }, 160);
+    }
+
+    $effect(() => {
+        if (!showExportPanel) return;
+        void exportPreviewTab;
+        void exportScope;
+        void exportIncludeFirst;
+        void exportRangeStart;
+        void exportRangeEnd;
+        void exportIncludeSpeaker;
+        void exportIncludeAvatars;
+        void exportIncludeCustomCss;
+        void exportStripHtmlForText;
+        void exportImageWidth;
+        void selectedUids;
+        void draftMessages.length;
+        schedulePreviewRefresh();
+    });
+
     async function runLogExport(format: 'txt' | 'html' | 'png', mode: 'copy' | 'save') {
         if (exportBusy || !targetChar || !targetChat) return;
         const items = collectExportMessages();
@@ -699,6 +787,7 @@
     onDestroy(() => {
         window.removeEventListener('keydown', handleKeydown);
         if (statusTimer) clearTimeout(statusTimer);
+        if (previewDebounceTimer) clearTimeout(previewDebounceTimer);
     });
 </script>
 
@@ -989,109 +1078,168 @@
         </div>
     {/if}
 
-    <!-- Log Export Panel (Drawer right below toolbar) -->
+    <!-- Full-screen Log Export & Live Preview Overlay -->
     {#if showExportPanel}
-        <div class="shrink-0 bg-[#161b24] border-b border-emerald-500/30 px-3 py-3 max-h-[58vh] overflow-y-auto space-y-3">
-            <div class="flex items-center justify-between">
-                <div class="text-sm font-bold text-emerald-300 flex items-center gap-1.5">
-                    <DownloadIcon size={15} />
-                    <span>로그 추출 (텍스트 · HTML · PNG 이미지)</span>
+        <div class="fixed inset-0 z-[970] bg-[#0e1117] text-[#e6eaf2] flex flex-col overflow-hidden">
+            <!-- Preview Top Bar -->
+            <div class="shrink-0 bg-[#171b24] border-b border-emerald-500/30 px-3 py-2 flex items-center justify-between gap-2">
+                <div class="min-w-0 flex items-center gap-2">
+                    <EyeIcon size={16} class="text-emerald-400 shrink-0" />
+                    <span class="text-sm font-bold text-emerald-300 truncate">로그 추출 미리보기</span>
+                    <span class="shrink-0 text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-[#cbd5e1]">
+                        {previewCount}개
+                    </span>
                 </div>
-                <button
-                    type="button"
-                    class="p-1 rounded hover:bg-white/10 text-[#9aa4b6]"
-                    onclick={() => (showExportPanel = false)}
-                >
-                    <XIcon size={15} />
-                </button>
-            </div>
-
-            <!-- Scope -->
-            <div class="flex flex-wrap items-center gap-2 text-xs">
-                <span class="text-[#9aa4b6] font-medium">범위:</span>
-                <button
-                    type="button"
-                    class={`px-2.5 py-1 rounded border ${exportScope === 'all' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
-                    onclick={() => (exportScope = 'all')}
-                >
-                    전체 ({draftMessages.length})
-                </button>
-                <button
-                    type="button"
-                    class={`px-2.5 py-1 rounded border ${exportScope === 'range' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
-                    onclick={() => (exportScope = 'range')}
-                >
-                    번호 범위
-                </button>
-                <button
-                    type="button"
-                    class={`px-2.5 py-1 rounded border ${exportScope === 'selected' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
-                    onclick={() => (exportScope = 'selected')}
-                >
-                    체크한 메시지 ({selectedUids.size})
-                </button>
-
-                {#if exportScope === 'range'}
-                    <div class="flex items-center gap-1 ml-1">
-                        <input
-                            type="number"
-                            min="1"
-                            max={Math.max(1, draftMessages.length)}
-                            bind:value={exportRangeStart}
-                            class="w-16 bg-[#0d0f13] border border-white/15 rounded px-2 py-1 text-xs"
-                        />
-                        <span>~</span>
-                        <input
-                            type="number"
-                            min="1"
-                            max={Math.max(1, draftMessages.length)}
-                            bind:value={exportRangeEnd}
-                            class="w-16 bg-[#0d0f13] border border-white/15 rounded px-2 py-1 text-xs"
-                        />
-                    </div>
-                {/if}
-            </div>
-
-            <!-- Options -->
-            <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#cbd5e1]">
-                {#if targetChar?.type !== 'group'}
-                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input type="checkbox" bind:checked={exportIncludeFirst} />
-                        <span>첫 메시지 포함</span>
-                    </label>
-                {/if}
-                <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" bind:checked={exportIncludeSpeaker} />
-                    <span>화자 이름 표시</span>
-                </label>
-                <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" bind:checked={exportIncludeAvatars} />
-                    <span>프로필 아이콘 포함</span>
-                </label>
-                <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" bind:checked={exportIncludeCustomCss} />
-                    <span>커스텀 CSS/백그라운드 포함</span>
-                </label>
-                <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" bind:checked={exportStripHtmlForText} />
-                    <span>TXT 태그 제거(순수 글)</span>
-                </label>
-                <div class="inline-flex items-center gap-1.5">
-                    <span class="text-[#9aa4b6]">PNG 폭:</span>
-                    <select
-                        bind:value={exportImageWidth}
-                        class="bg-[#0d0f13] border border-white/15 rounded px-1.5 py-0.5 text-xs"
+                <div class="shrink-0 flex items-center gap-1.5">
+                    <button
+                        type="button"
+                        class={`px-2 py-1 rounded text-xs border flex items-center gap-1 transition-colors ${showExportOptions ? 'bg-emerald-600/25 border-emerald-400/50 text-emerald-200' : 'bg-white/5 border-white/10 text-[#cbd5e1]'}`}
+                        onclick={() => (showExportOptions = !showExportOptions)}
                     >
-                        <option value={540}>540px (모바일)</option>
-                        <option value={720}>720px (기본)</option>
-                        <option value={960}>960px (넓게)</option>
-                    </select>
+                        <SlidersHorizontalIcon size={13} />
+                        <span>설정</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1.5 rounded bg-white/5 hover:bg-white/15 text-[#cbd5e1] disabled:opacity-40"
+                        disabled={previewLoading}
+                        title="미리보기 새로고침"
+                        onclick={() => void refreshExportPreview()}
+                    >
+                        <RefreshCwIcon size={14} class={previewLoading ? 'animate-spin' : ''} />
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1.5 rounded bg-white/5 hover:bg-red-500/30 text-[#cbd5e1]"
+                        title="미리보기 닫기"
+                        onclick={() => (showExportPanel = false)}
+                    >
+                        <XIcon size={16} />
+                    </button>
                 </div>
             </div>
 
-            <!-- Progress bar -->
+            <!-- Preview Format Tabs -->
+            <div class="shrink-0 bg-[#131720] border-b border-white/10 px-3 py-1.5 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5">
+                    <button
+                        type="button"
+                        class={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${exportPreviewTab === 'html' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-[#9aa4b6] hover:text-white'}`}
+                        onclick={() => (exportPreviewTab = 'html')}
+                    >
+                        <ImageIcon size={13} />
+                        <span>HTML · PNG 미리보기</span>
+                    </button>
+                    <button
+                        type="button"
+                        class={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${exportPreviewTab === 'txt' ? 'bg-sky-600 text-white' : 'bg-white/5 text-[#9aa4b6] hover:text-white'}`}
+                        onclick={() => (exportPreviewTab = 'txt')}
+                    >
+                        <FileTextIcon size={13} />
+                        <span>텍스트 (TXT) 미리보기</span>
+                    </button>
+                </div>
+                {#if previewLoading}
+                    <span class="text-[11px] text-emerald-300">렌더링 중...</span>
+                {/if}
+            </div>
+
+            <!-- Collapsible Export Options -->
+            {#if showExportOptions}
+                <div class="shrink-0 bg-[#151a23] border-b border-white/10 px-3 py-2.5 space-y-2 max-h-[34vh] overflow-y-auto">
+                    <!-- Scope -->
+                    <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                        <span class="text-[#9aa4b6] font-medium">범위:</span>
+                        <button
+                            type="button"
+                            class={`px-2 py-1 rounded border ${exportScope === 'all' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
+                            onclick={() => (exportScope = 'all')}
+                        >
+                            전체 ({draftMessages.length})
+                        </button>
+                        <button
+                            type="button"
+                            class={`px-2 py-1 rounded border ${exportScope === 'range' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
+                            onclick={() => (exportScope = 'range')}
+                        >
+                            번호 범위
+                        </button>
+                        <button
+                            type="button"
+                            class={`px-2 py-1 rounded border ${exportScope === 'selected' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-white/5 border-white/10'}`}
+                            onclick={() => (exportScope = 'selected')}
+                        >
+                            체크 ({selectedUids.size})
+                        </button>
+
+                        {#if exportScope === 'range'}
+                            <div class="flex items-center gap-1 ml-1">
+                                <input
+                                    type="number"
+                                    min="1"
+                                    max={Math.max(1, draftMessages.length)}
+                                    bind:value={exportRangeStart}
+                                    class="w-16 bg-[#0d0f13] border border-white/15 rounded px-2 py-0.5 text-xs"
+                                />
+                                <span>~</span>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    max={Math.max(1, draftMessages.length)}
+                                    bind:value={exportRangeEnd}
+                                    class="w-16 bg-[#0d0f13] border border-white/15 rounded px-2 py-0.5 text-xs"
+                                />
+                            </div>
+                        {/if}
+                    </div>
+
+                    <!-- Options -->
+                    <div class="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs text-[#cbd5e1]">
+                        {#if targetChar?.type !== 'group'}
+                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input type="checkbox" bind:checked={exportIncludeFirst} />
+                                <span>첫 메시지</span>
+                            </label>
+                        {/if}
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" bind:checked={exportIncludeSpeaker} />
+                            <span>화자 이름</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" bind:checked={exportIncludeAvatars} />
+                            <span>프로필 아이콘</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" bind:checked={exportIncludeCustomCss} />
+                            <span>커스텀 CSS/백그라운드</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" bind:checked={exportStripHtmlForText} />
+                            <span>TXT 태그 제거</span>
+                        </label>
+                        <div class="inline-flex items-center gap-1.5">
+                            <span class="text-[#9aa4b6]">PNG 폭:</span>
+                            <select
+                                bind:value={exportImageWidth}
+                                class="bg-[#0d0f13] border border-white/15 rounded px-1.5 py-0.5 text-xs"
+                            >
+                                <option value={540}>540px</option>
+                                <option value={720}>720px</option>
+                                <option value={960}>960px</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            {/if}
+
+            <!-- Status / Export Progress inside preview -->
+            {#if statusToast}
+                <div class="shrink-0 bg-blue-600/25 border-b border-blue-400/30 text-blue-200 text-xs px-3 py-1.5 text-center font-medium">
+                    {statusToast}
+                </div>
+            {/if}
             {#if exportBusy}
-                <div class="space-y-1">
+                <div class="shrink-0 bg-[#121721] border-b border-emerald-500/30 px-3 py-2 space-y-1">
                     <div class="flex justify-between text-[11px] text-emerald-300">
                         <span>{exportProgressLabel}</span>
                         <span>{exportProgress}%</span>
@@ -1102,89 +1250,125 @@
                 </div>
             {/if}
 
-            <!-- 3 Formats × Copy / Save Buttons -->
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <!-- TXT -->
-                <div class="rounded-md border border-white/10 bg-[#101319] p-2 space-y-1.5">
-                    <div class="text-xs font-semibold text-[#cbd5e1] flex items-center gap-1.5">
-                        <FileTextIcon size={14} class="text-sky-400" />
-                        <span>텍스트 (TXT)</span>
+            <!-- Live Preview Viewport -->
+            <div class="flex-1 min-h-0 overflow-hidden relative bg-[#0b0d12]">
+                {#if previewError}
+                    <div class="p-6 text-center text-sm text-red-400">
+                        미리보기 생성 오류: {previewError}
                     </div>
-                    <div class="flex gap-1.5">
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('txt', 'copy')}
-                        >
-                            <CopyIcon size={12} />
-                            <span>복사</span>
-                        </button>
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('txt', 'save')}
-                        >
-                            <DownloadIcon size={12} />
-                            <span>저장</span>
-                        </button>
+                {:else if previewCount === 0}
+                    <div class="p-8 text-center text-sm text-[#9aa4b6]">
+                        표시할 메시지가 없습니다. 상단 설정에서 범위나 체크 항목을 선택해 주세요.
                     </div>
-                </div>
+                {:else if exportPreviewTab === 'html'}
+                    <div class="w-full h-full flex justify-center overflow-auto">
+                        <iframe
+                            title="로그 추출 HTML/PNG 미리보기"
+                            srcdoc={previewHtml}
+                            sandbox="allow-same-origin"
+                            class="w-full h-full border-0 bg-transparent"
+                            style:max-width="{exportImageWidth}px"
+                        ></iframe>
+                    </div>
+                {:else}
+                    <div class="w-full h-full overflow-auto p-3 sm:p-4">
+                        <pre class="m-0 whitespace-pre-wrap break-words text-xs sm:text-sm leading-relaxed text-[#e6eaf2] font-mono">{previewText}</pre>
+                    </div>
+                {/if}
 
-                <!-- HTML -->
-                <div class="rounded-md border border-white/10 bg-[#101319] p-2 space-y-1.5">
-                    <div class="text-xs font-semibold text-[#cbd5e1] flex items-center gap-1.5">
-                        <FileCodeIcon size={14} class="text-amber-400" />
-                        <span>HTML (에셋 이미지 포함)</span>
+                {#if previewLoading}
+                    <div class="pointer-events-none absolute top-2 right-3 px-2.5 py-1 rounded-full bg-black/70 border border-emerald-400/40 text-[11px] text-emerald-300 flex items-center gap-1.5">
+                        <RefreshCwIcon size={12} class="animate-spin" />
+                        <span>미리보기 갱신 중...</span>
                     </div>
-                    <div class="flex gap-1.5">
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('html', 'copy')}
-                        >
-                            <CopyIcon size={12} />
-                            <span>복사</span>
-                        </button>
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('html', 'save')}
-                        >
-                            <DownloadIcon size={12} />
-                            <span>저장</span>
-                        </button>
-                    </div>
-                </div>
+                {/if}
+            </div>
 
-                <!-- PNG -->
-                <div class="rounded-md border border-white/10 bg-[#101319] p-2 space-y-1.5">
-                    <div class="text-xs font-semibold text-[#cbd5e1] flex items-center gap-1.5">
-                        <ImageIcon size={14} class="text-emerald-400" />
-                        <span>PNG 이미지 (에셋 포함)</span>
+            <!-- Sticky Bottom Export Action Bar (TXT / HTML / PNG × Copy & Save) -->
+            <div class="shrink-0 bg-[#171b24] border-t border-white/10 px-2.5 py-2">
+                <div class="grid grid-cols-3 gap-1.5 sm:gap-2">
+                    <!-- TXT -->
+                    <div class="rounded border border-white/10 bg-[#101319] p-1.5 space-y-1">
+                        <div class="text-[11px] font-semibold text-sky-300 flex items-center justify-center gap-1">
+                            <FileTextIcon size={12} />
+                            <span>TXT</span>
+                        </div>
+                        <div class="flex gap-1">
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('txt', 'copy')}
+                            >
+                                <CopyIcon size={11} />
+                                <span>복사</span>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('txt', 'save')}
+                            >
+                                <DownloadIcon size={11} />
+                                <span>저장</span>
+                            </button>
+                        </div>
                     </div>
-                    <div class="flex gap-1.5">
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('png', 'copy')}
-                        >
-                            <CopyIcon size={12} />
-                            <span>복사</span>
-                        </button>
-                        <button
-                            type="button"
-                            disabled={exportBusy}
-                            class="flex-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs flex items-center justify-center gap-1"
-                            onclick={() => runLogExport('png', 'save')}
-                        >
-                            <DownloadIcon size={12} />
-                            <span>저장</span>
-                        </button>
+
+                    <!-- HTML -->
+                    <div class="rounded border border-white/10 bg-[#101319] p-1.5 space-y-1">
+                        <div class="text-[11px] font-semibold text-amber-300 flex items-center justify-center gap-1">
+                            <FileCodeIcon size={12} />
+                            <span>HTML</span>
+                        </div>
+                        <div class="flex gap-1">
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('html', 'copy')}
+                            >
+                                <CopyIcon size={11} />
+                                <span>복사</span>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('html', 'save')}
+                            >
+                                <DownloadIcon size={11} />
+                                <span>저장</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- PNG -->
+                    <div class="rounded border border-white/10 bg-[#101319] p-1.5 space-y-1">
+                        <div class="text-[11px] font-semibold text-emerald-300 flex items-center justify-center gap-1">
+                            <ImageIcon size={12} />
+                            <span>PNG</span>
+                        </div>
+                        <div class="flex gap-1">
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('png', 'copy')}
+                            >
+                                <CopyIcon size={11} />
+                                <span>복사</span>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={exportBusy || previewCount === 0}
+                                class="flex-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] flex items-center justify-center gap-0.5"
+                                onclick={() => runLogExport('png', 'save')}
+                            >
+                                <DownloadIcon size={11} />
+                                <span>저장</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
