@@ -37,6 +37,8 @@
     import { fullscreenEditorStore } from './ts/gui/fullscreenEditorStore.svelte';
     import DynamicChatEditorModal from './lib/Others/DynamicChatEditorModal.svelte';
     import { dynamicChatEditorStore } from './ts/gui/dynamicChatEditorStore.svelte';
+    import ChatLogExportModal from './lib/Others/ChatLogExportModal.svelte';
+    import { chatLogExportStore } from './ts/gui/chatLogExportStore.svelte';
     import AssetViewerModal from './lib/Others/AssetViewerModal.svelte';
     import { assetViewerStore } from './ts/gui/assetViewerStore.svelte';
     import LoadoutModal from './lib/Others/LoadoutModal.svelte';
@@ -294,6 +296,9 @@
     {/if}
     {#if dynamicChatEditorStore.open}
         <DynamicChatEditorModal />
+    {/if}
+    {#if chatLogExportStore.open}
+        <ChatLogExportModal />
     {/if}
     {#if fullscreenEditorStore.open}
         <FullscreenCodeEditor />

@@ -302,6 +302,21 @@ function htmlToPlainText(html: string): string {
         .trim();
 }
 
+export function stripExcludedLogBlocks(text: string): string {
+    if (!text) return '';
+    // Strip --- / *** / ___ wrapped [LBDATA START] ... [LBDATA END] blocks cleanly
+    let cleaned = text.replace(
+        /(?:^|\r?\n)[ \t]*(?:---+|\*\*\*+|___+)[ \t]*\r?\n[ \t]*\[LBDATA[ \t]+START\][\s\S]*?\[LBDATA[ \t]+END\][ \t]*(?:\r?\n[ \t]*(?:---+|\*\*\*+|___+)[ \t]*)?(?=\r?\n|$)/gi,
+        '\n'
+    );
+    cleaned = cleaned.replace(
+        /(?:^|\r?\n)[ \t]*\[LBDATA[ \t]+START\][\s\S]*?\[LBDATA[ \t]+END\][ \t]*(?:\r?\n[ \t]*(?:---+|\*\*\*+|___+)[ \t]*)?(?=\r?\n|$)/gi,
+        '\n'
+    );
+    cleaned = cleaned.replace(/\[LBDATA[ \t]+START\][\s\S]*?\[LBDATA[ \t]+END\]/gi, '');
+    return cleaned.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 export async function buildPlainTextLog(options: LogExportOptions): Promise<string> {
     const { char, messages, includeSpeakerNames, stripHtmlForText, onProgress } = options;
     const userName = getUserName();
@@ -312,22 +327,26 @@ export async function buildPlainTextLog(options: LogExportOptions): Promise<stri
         const msg = messages[i];
         onProgress?.(Math.round(((i + 1) / Math.max(1, messages.length)) * 100), `텍스트 정리 중 (${i + 1}/${messages.length})...`);
         const speaker = msg.role === 'user' ? userName : (msg.name || charName);
-        let body = msg.data ?? '';
+        let body = stripExcludedLogBlocks(msg.data ?? '');
+        if (!body) continue;
 
         if (stripHtmlForText) {
             const cbsConditions: CbsConditions = {
                 firstmsg: msg.index === -1,
                 chatRole: msg.role,
             };
-            const parsed = risuChatParser(body, {
-                chara: char,
-                chatID: msg.index,
-                rmVar: true,
-                visualize: true,
-                cbsConditions,
-            });
+            const parsed = stripExcludedLogBlocks(
+                risuChatParser(body, {
+                    chara: char,
+                    chatID: msg.index,
+                    rmVar: true,
+                    visualize: true,
+                    cbsConditions,
+                })
+            );
             const rendered = await ParseMarkdown(parsed, char, 'notrim', msg.index, cbsConditions);
-            body = htmlToPlainText(rendered);
+            body = stripExcludedLogBlocks(htmlToPlainText(rendered));
+            if (!body) continue;
         }
 
         if (includeSpeakerNames) {
@@ -356,11 +375,22 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
     const { char, chatName, messages, includeSpeakerNames, includeAvatars, includeCustomCss, onProgress } = options;
     const db = DBState.db;
     const cs = db.colorScheme;
+    const rootStyle = typeof document !== 'undefined' ? getComputedStyle(document.documentElement) : null;
+    const readCssVar = (name: string, fallback: string) => {
+        const v = rootStyle?.getPropertyValue(name)?.trim();
+        return v || fallback;
+    };
     const bgColor = cs?.bgcolor || '#1a1b1e';
     const cardBg = cs?.darkbg || '#23262d';
     const textColor = cs?.textcolor || '#e8ecf2';
     const textColor2 = cs?.textcolor2 || '#9ca3af';
     const borderColor = cs?.darkborderc || '#343844';
+    const fontColorStandard = readCssVar('--FontColorStandard', textColor);
+    const fontColorBold = readCssVar('--FontColorBold', textColor);
+    const fontColorItalic = readCssVar('--FontColorItalic', '#8c8d93');
+    const fontColorItalicBold = readCssVar('--FontColorItalicBold', '#8c8d93');
+    const fontColorQuote1 = readCssVar('--FontColorQuote1', '#8c8d93');
+    const fontColorQuote2 = readCssVar('--FontColorQuote2', '#8c8d93');
     const userName = getUserName();
     const charName = char.name || 'Character';
 
@@ -406,17 +436,23 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
         const pct = 10 + Math.round(((i + 1) / Math.max(1, messages.length)) * 75);
         onProgress?.(pct, `메시지 렌더링 & 에셋 임베딩 (${i + 1}/${messages.length})...`);
 
+        const rawCleaned = stripExcludedLogBlocks(msg.data ?? '');
+        if (!rawCleaned) continue;
+
         const cbsConditions: CbsConditions = {
             firstmsg: msg.index === -1,
             chatRole: msg.role,
         };
-        const parsedCbs = risuChatParser(msg.data ?? '', {
-            chara: char,
-            chatID: msg.index,
-            rmVar: true,
-            visualize: true,
-            cbsConditions,
-        });
+        const parsedCbs = stripExcludedLogBlocks(
+            risuChatParser(rawCleaned, {
+                chara: char,
+                chatID: msg.index,
+                rmVar: true,
+                visualize: true,
+                cbsConditions,
+            })
+        );
+        if (!parsedCbs) continue;
         const renderedMd = await ParseMarkdown(parsedCbs, char, 'notrim', msg.index, cbsConditions);
         const inlinedBody = await inlineImagesInHtmlFragment(renderedMd);
 
@@ -454,6 +490,21 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
     </header>`;
 
     const bodyStyles = `
+        :root {
+            --FontColorStandard: ${fontColorStandard};
+            --FontColorBold: ${fontColorBold};
+            --FontColorItalic: ${fontColorItalic};
+            --FontColorItalicBold: ${fontColorItalicBold};
+            --FontColorQuote1: ${fontColorQuote1};
+            --FontColorQuote2: ${fontColorQuote2};
+            --risu-theme-bgcolor: ${bgColor};
+            --risu-theme-darkbg: ${cardBg};
+            --risu-theme-textcolor: ${textColor};
+            --risu-theme-textcolor2: ${textColor2};
+            --risu-theme-darkborderc: ${borderColor};
+            --risu-theme-borderc: ${cs?.borderc || borderColor};
+            --risu-theme-selected: ${cs?.selected || '#3b82f6'};
+        }
         * { box-sizing: border-box; }
         body, .rlog-root {
             margin: 0;
@@ -570,7 +621,61 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
             border-top: 1px solid ${borderColor};
             margin: 12px 0;
         }
-        .rlog-content mark, .rlog-content em { color: inherit; }
+        .rlog-content,
+        .chattext {
+            color: var(--FontColorStandard);
+        }
+        .rlog-content em,
+        .chattext em {
+            color: var(--FontColorItalic);
+        }
+        .rlog-content strong,
+        .chattext strong {
+            color: var(--FontColorBold);
+        }
+        .rlog-content strong em,
+        .rlog-content em strong,
+        .rlog-content x-em,
+        .chattext strong em,
+        .chattext em strong,
+        .chattext x-em {
+            color: var(--FontColorItalicBold);
+            font-style: italic;
+            font-weight: bold;
+        }
+        .rlog-content mark,
+        .chattext mark {
+            background-color: transparent !important;
+            color: inherit;
+        }
+        .rlog-content mark[risu-mark="quote1"],
+        .chattext mark[risu-mark="quote1"] {
+            background-color: transparent !important;
+            color: var(--FontColorQuote1);
+        }
+        .rlog-content mark[risu-mark="quote2"],
+        .chattext mark[risu-mark="quote2"] {
+            background-color: transparent !important;
+            color: var(--FontColorQuote2);
+        }
+        .rlog-content mark[risu-mark="blockquote1"],
+        .chattext mark[risu-mark="blockquote1"] {
+            display: block;
+            border-left: 4px solid var(--FontColorQuote1);
+            background-color: color-mix(in srgb, transparent 90%, var(--FontColorQuote1) 10%) !important;
+            padding: 0.5rem 1rem;
+            color: var(--FontColorQuote1);
+            border-radius: 4px;
+        }
+        .rlog-content mark[risu-mark="blockquote2"],
+        .chattext mark[risu-mark="blockquote2"] {
+            display: block;
+            border-left: 4px solid var(--FontColorQuote2);
+            background-color: color-mix(in srgb, transparent 90%, var(--FontColorQuote2) 10%) !important;
+            padding: 0.5rem 1rem;
+            color: var(--FontColorQuote2);
+            border-radius: 4px;
+        }
         ${extraCss}
     `;
 
