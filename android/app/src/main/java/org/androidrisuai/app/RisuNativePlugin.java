@@ -1,7 +1,10 @@
 package org.androidrisuai.app;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
@@ -9,6 +12,8 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Log;
+
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -624,5 +629,67 @@ public class RisuNativePlugin extends Plugin {
         } else {
             call.resolve();
         }
+    }
+
+    @PluginMethod
+    public void copyImageToClipboard(PluginCall call) {
+        String dataBase64 = call.getString("dataBase64", "");
+        String rawName = call.getString("fileName", "risu_log.png");
+        if (dataBase64 == null || dataBase64.isEmpty()) {
+            call.reject("Missing image data");
+            return;
+        }
+        String fileName = sanitizeFileName(rawName);
+        if (!fileName.toLowerCase().endsWith(".png")) {
+            fileName = fileName + ".png";
+        }
+        final String finalFileName = fileName;
+        executor.execute(() -> {
+            try {
+                Context ctx = getContext();
+                if (ctx == null) {
+                    call.reject("No context");
+                    return;
+                }
+                File dir = new File(ctx.getCacheDir(), "clipboard_images");
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                }
+                // Keep clipboard cache clean (remove older temp images)
+                File[] oldFiles = dir.listFiles();
+                if (oldFiles != null && oldFiles.length > 5) {
+                    for (File f : oldFiles) {
+                        try { f.delete(); } catch (Exception ignored) {}
+                    }
+                }
+                File outFile = new File(dir, System.currentTimeMillis() + "_" + finalFileName);
+                byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+                Uri contentUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", outFile);
+                getActivity().runOnUiThread(() -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm == null) {
+                            call.reject("ClipboardManager unavailable");
+                            return;
+                        }
+                        ClipData clip = ClipData.newUri(ctx.getContentResolver(), "RisuAI Log Image", contentUri);
+                        cm.setPrimaryClip(clip);
+                        JSObject ret = new JSObject();
+                        ret.put("ok", true);
+                        call.resolve(ret);
+                    } catch (Exception uiErr) {
+                        Log.e(TAG, "copyImageToClipboard UI error", uiErr);
+                        call.reject("Clipboard copy failed: " + uiErr.getMessage());
+                    }
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "copyImageToClipboard failed", e);
+                call.reject("Failed to copy image: " + e.getMessage());
+            }
+        });
     }
 }

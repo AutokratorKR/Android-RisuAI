@@ -144,6 +144,7 @@ export interface RisuNativePluginInterface {
     listCachedAssets(): Promise<{ items: string[] }>
     cacheAsset(options: { key: string; dataBase64: string }): Promise<{ ok: boolean }>
     deleteCachedAsset(options: { key: string }): Promise<void>
+    copyImageToClipboard(options: { dataBase64: string; fileName?: string }): Promise<{ ok: boolean }>
 
     addListener(
         eventName: 'streamed_fetch',

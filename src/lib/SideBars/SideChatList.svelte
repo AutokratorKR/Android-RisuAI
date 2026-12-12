@@ -2,7 +2,7 @@
     import { onDestroy, onMount } from "svelte";
     import { v4 } from "uuid";
     import Sortable from 'sortablejs/modular/sortable.core.esm.js';
-    import { DownloadIcon, PencilIcon, HardDriveUploadIcon, MenuIcon, TrashIcon, SplitIcon, FolderPlusIcon, BookmarkCheckIcon, ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon } from "@lucide/svelte";
+    import { DownloadIcon, FilePenLineIcon, PencilIcon, HardDriveUploadIcon, MenuIcon, TrashIcon, SplitIcon, FolderPlusIcon, BookmarkCheckIcon, ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon } from "@lucide/svelte";
 
     import type { Chat, ChatFolder, character, groupChat } from "src/ts/storage/database.svelte";
     import { DBState, ReloadGUIPointer } from 'src/ts/stores.svelte';
@@ -20,6 +20,7 @@
     import { language } from "src/lang";
     import Toggles from "./Toggles.svelte";
     import { changeChatTo, createChatCopyName } from "src/ts/globalApi.svelte";
+    import { openDynamicChatEditor } from "src/ts/gui/dynamicChatEditorStore.svelte";
 
     interface Props {
         chara: character|groupChat;
@@ -369,6 +370,19 @@
                             }}>
                                 <MenuIcon size={18}/>
                             </div>
+                            <div role="button" tabindex="0" title="다이나믹 편집" onkeydown={(e) => {
+                                if(e.key === 'Enter'){
+                                    e.currentTarget.click()
+                                }
+                            }} class="text-textcolor2 hover:text-green-500 mr-1 cursor-pointer" onclick={(e) => {
+                                e.stopPropagation()
+                                const cIdx = chara.chats.indexOf(chat)
+                                if (cIdx >= 0) {
+                                    openDynamicChatEditor($selectedCharID, cIdx)
+                                }
+                            }}>
+                                <FilePenLineIcon size={18}/>
+                            </div>
                             <div role="button" tabindex="0" onkeydown={(e) => {
                                 if(e.key === 'Enter'){
                                     e.currentTarget.click()
@@ -480,6 +494,16 @@
                         }
                     }}>
                         <MenuIcon size={18}/>
+                    </div>
+                    <div role="button" tabindex="0" title="다이나믹 편집" onkeydown={(e) => {
+                        if(e.key === 'Enter'){
+                            e.currentTarget.click()
+                        }
+                    }} class="text-textcolor2 hover:text-green-500 mr-1 cursor-pointer" onclick={(e) => {
+                        e.stopPropagation()
+                        openDynamicChatEditor($selectedCharID, i)
+                    }}>
+                        <FilePenLineIcon size={18}/>
                     </div>
                     <div role="button" tabindex="0" onkeydown={(e) => {
                         if(e.key === 'Enter'){

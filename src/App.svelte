@@ -35,6 +35,8 @@
     import PopupEditor from './lib/Others/PopupEditor.svelte';
     import FullscreenCodeEditor from './lib/Others/FullscreenCodeEditor.svelte';
     import { fullscreenEditorStore } from './ts/gui/fullscreenEditorStore.svelte';
+    import DynamicChatEditorModal from './lib/Others/DynamicChatEditorModal.svelte';
+    import { dynamicChatEditorStore } from './ts/gui/dynamicChatEditorStore.svelte';
     import AssetViewerModal from './lib/Others/AssetViewerModal.svelte';
     import { assetViewerStore } from './ts/gui/assetViewerStore.svelte';
     import LoadoutModal from './lib/Others/LoadoutModal.svelte';
@@ -289,6 +291,9 @@
     {/if}
     {#if popUpEditorStore.open}
         <PopupEditor />
+    {/if}
+    {#if dynamicChatEditorStore.open}
+        <DynamicChatEditorModal />
     {/if}
     {#if fullscreenEditorStore.open}
         <FullscreenCodeEditor />
