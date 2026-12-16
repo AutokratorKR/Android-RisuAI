@@ -207,7 +207,7 @@
       }
     }
 
-    DBState.db.characterOrder = db.characterOrder
+    DBState.db.characterOrder = [...db.characterOrder]
     checkCharOrder()
   }
 
@@ -315,8 +315,354 @@
       }
     }
 
-    DBState.db.characterOrder = db.characterOrder
+    DBState.db.characterOrder = [...db.characterOrder]
     checkCharOrder()
+  }
+
+  // ==================== Android / Mobile Touch Long-Press Drag & Folder Creation ====================
+  let charListEl: HTMLDivElement | null = $state(null);
+
+  type TouchDropAction =
+    | { kind: 'insert'; target: DragData; highlightEl: HTMLElement }
+    | { kind: 'folder'; target: DragData; highlightEl: HTMLElement };
+
+  interface TouchDragState {
+    data: DragData;
+    isFolderItem: boolean;
+    element: HTMLElement;
+    ghost: HTMLElement | null;
+    ghostHalfW: number;
+    ghostHalfH: number;
+    activeDrop: TouchDropAction | null;
+    moved: boolean;
+    lastClientX: number;
+    lastClientY: number;
+    autoScrollRaf: number;
+  }
+
+  let touchDrag: TouchDragState | null = null;
+  let touchHoldTimer = 0;
+  let touchStartPos = { x: 0, y: 0 };
+  let suppressClickUntil = 0;
+
+  async function openFolderContextMenu(ind: number, folderName: string) {
+    const sel = parseInt(await alertSelect([language.renameFolder, language.changeFolderColor, language.changeFolderImage, language.cancel]))
+    if (sel === 0) {
+      const v = await alertInput(language.changeFolderName, [], folderName)
+      const db = DBState.db
+      if (v) {
+        const oder = db.characterOrder[ind]
+        if (typeof (oder) === 'string') {
+          return
+        }
+        oder.name = v
+        db.characterOrder[ind] = oder
+        DBState.db.characterOrder = [...db.characterOrder]
+      }
+    }
+    else if (sel === 1) {
+      const colors = ["red", "green", "blue", "yellow", "indigo", "purple", "pink", "default"]
+      const colorSel = parseInt(await alertSelect(colors))
+      const db = DBState.db
+      const oder = db.characterOrder[ind]
+      if (typeof (oder) === 'string' || Number.isNaN(colorSel) || !colors[colorSel]) {
+        return
+      }
+      oder.color = colors[colorSel].toLocaleLowerCase()
+      db.characterOrder[ind] = oder
+      DBState.db.characterOrder = [...db.characterOrder]
+    }
+    else if (sel === 2) {
+      const imgSel = parseInt(await alertSelect(['Reset to Default Image', 'Select Image File']))
+      const db = DBState.db
+      const oder = db.characterOrder[ind]
+      if (typeof (oder) === 'string') {
+        return
+      }
+
+      switch (imgSel) {
+        case 0:
+          oder.imgFile = null
+          oder.img = ''
+          db.characterOrder[ind] = oder
+          DBState.db.characterOrder = [...db.characterOrder]
+          break;
+
+        case 1: {
+          const folderImage = await selectSingleFile(['png', 'jpg', 'webp'])
+          if (!folderImage) {
+            return
+          }
+          const folderImageData = await saveAsset(folderImage.data)
+          oder.imgFile = folderImageData
+          oder.img = await getFileSrc(folderImageData)
+          db.characterOrder[ind] = oder
+          DBState.db.characterOrder = [...db.characterOrder]
+          break;
+        }
+      }
+    }
+  }
+
+  function clearTouchDropHighlight(state: TouchDragState) {
+    if (!state.activeDrop) return;
+    state.activeDrop.highlightEl.classList.remove(
+      'bg-green-500',
+      'rounded-full',
+      'ring-2',
+      'ring-green-400',
+      'scale-105',
+      'rounded-lg'
+    );
+    state.activeDrop = null;
+  }
+
+  function findSpacerElement(index: number, folderId?: string): HTMLElement | null {
+    if (!charListEl) return null;
+    const spacers = charListEl.querySelectorAll<HTMLElement>('[data-spacer-index]');
+    for (const sp of spacers) {
+      const spIdx = parseInt(sp.dataset.spacerIndex ?? '', 10);
+      const spFolder = sp.dataset.spacerFolder || undefined;
+      if (spIdx === index && spFolder === folderId) {
+        return sp;
+      }
+    }
+    return null;
+  }
+
+  function updateTouchDropTarget(clientX: number, clientY: number) {
+    if (!touchDrag) return;
+    if (touchDrag.ghost) touchDrag.ghost.style.display = 'none';
+    const hit = document.elementFromPoint(clientX, clientY);
+    if (touchDrag.ghost) touchDrag.ghost.style.display = '';
+
+    clearTouchDropHighlight(touchDrag);
+    if (!hit) return;
+
+    const spacerEl = hit.closest<HTMLElement>('[data-spacer-index]');
+    if (spacerEl) {
+      const idx = parseInt(spacerEl.dataset.spacerIndex ?? '', 10);
+      const folderId = spacerEl.dataset.spacerFolder || undefined;
+      // Folders cannot be placed inside another folder
+      if (!Number.isNaN(idx) && !(touchDrag.isFolderItem && folderId)) {
+        spacerEl.classList.add('bg-green-500', 'rounded-full');
+        touchDrag.activeDrop = {
+          kind: 'insert',
+          target: folderId ? { index: idx, folder: folderId } : { index: idx },
+          highlightEl: spacerEl,
+        };
+      }
+      return;
+    }
+
+    const dragEl = hit.closest<HTMLElement>('[data-drag-index]');
+    if (!dragEl || dragEl === touchDrag.element) return;
+
+    const idx = parseInt(dragEl.dataset.dragIndex ?? '', 10);
+    const folderId = dragEl.dataset.dragFolder || undefined;
+    if (Number.isNaN(idx)) return;
+
+    const rect = dragEl.getBoundingClientRect();
+    const relY = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+
+    // Top 22% or bottom 22% of an icon -> reorder above/below; or always reorder if dragging a folder or into a folder item
+    const forceInsert = touchDrag.isFolderItem || !!folderId;
+    if (forceInsert || relY < 0.22 || relY > 0.78) {
+      // Cannot drop a folder into a folder
+      if (touchDrag.isFolderItem && folderId) return;
+      const insertIdx = relY < 0.5 ? idx : idx + 1;
+      const spacer = findSpacerElement(insertIdx, folderId);
+      const highlightEl = spacer ?? dragEl;
+      if (spacer) {
+        spacer.classList.add('bg-green-500', 'rounded-full');
+      } else {
+        dragEl.classList.add('ring-2', 'ring-green-400', 'rounded-lg');
+      }
+      touchDrag.activeDrop = {
+        kind: 'insert',
+        target: folderId ? { index: insertIdx, folder: folderId } : { index: insertIdx },
+        highlightEl,
+      };
+      return;
+    }
+
+    // Center zone on a top-level character or folder -> create folder / add into folder
+    dragEl.classList.add('ring-2', 'ring-green-400', 'scale-105', 'rounded-lg');
+    touchDrag.activeDrop = {
+      kind: 'folder',
+      target: { index: idx },
+      highlightEl: dragEl,
+    };
+  }
+
+  function runTouchAutoScroll() {
+    if (!touchDrag || !charListEl) return;
+    const rect = charListEl.getBoundingClientRect();
+    const edgeZone = 52;
+    let delta = 0;
+    if (touchDrag.lastClientY < rect.top + edgeZone) {
+      const ratio = Math.min(1, (rect.top + edgeZone - touchDrag.lastClientY) / edgeZone);
+      delta = -Math.ceil(ratio * 10);
+    } else if (touchDrag.lastClientY > rect.bottom - edgeZone) {
+      const ratio = Math.min(1, (touchDrag.lastClientY - (rect.bottom - edgeZone)) / edgeZone);
+      delta = Math.ceil(ratio * 10);
+    }
+    if (delta !== 0) {
+      charListEl.scrollTop += delta;
+      updateTouchDropTarget(touchDrag.lastClientX, touchDrag.lastClientY);
+    }
+    touchDrag.autoScrollRaf = requestAnimationFrame(runTouchAutoScroll);
+  }
+
+  function cancelTouchDrag() {
+    if (touchHoldTimer) {
+      clearTimeout(touchHoldTimer);
+      touchHoldTimer = 0;
+    }
+    if (!touchDrag) return;
+    if (touchDrag.autoScrollRaf) {
+      cancelAnimationFrame(touchDrag.autoScrollRaf);
+    }
+    clearTouchDropHighlight(touchDrag);
+    touchDrag.element.style.opacity = '';
+    if (touchDrag.ghost) {
+      touchDrag.ghost.remove();
+    }
+    touchDrag = null;
+  }
+
+  function handleAvatarTouchStart(ind: DragData, isFolderItem: boolean, e: TouchEvent) {
+    if (e.touches.length !== 1) {
+      cancelTouchDrag();
+      return;
+    }
+    const touch = e.touches[0];
+    touchStartPos = { x: touch.clientX, y: touch.clientY };
+    const targetEl = e.currentTarget as HTMLElement;
+    if (touchHoldTimer) {
+      clearTimeout(touchHoldTimer);
+      touchHoldTimer = 0;
+    }
+    touchHoldTimer = window.setTimeout(() => {
+      touchHoldTimer = 0;
+      const rect = targetEl.getBoundingClientRect();
+      const ghost = targetEl.cloneNode(true) as HTMLElement;
+      const halfW = rect.width / 2;
+      const halfH = rect.height / 2;
+      ghost.style.cssText =
+        `position:fixed;pointer-events:none;z-index:9999;opacity:0.85;transform:scale(1.08);` +
+        `width:${rect.width}px;height:${rect.height}px;` +
+        `left:${touchStartPos.x - halfW}px;top:${touchStartPos.y - halfH}px;` +
+        `filter:drop-shadow(0 8px 16px rgba(0,0,0,0.55));`;
+      document.body.appendChild(ghost);
+      targetEl.style.opacity = '0.35';
+      try {
+        navigator.vibrate?.(25);
+      } catch {}
+      touchDrag = {
+        data: ind,
+        isFolderItem,
+        element: targetEl,
+        ghost,
+        ghostHalfW: halfW,
+        ghostHalfH: halfH,
+        activeDrop: null,
+        moved: false,
+        lastClientX: touchStartPos.x,
+        lastClientY: touchStartPos.y,
+        autoScrollRaf: 0,
+      };
+      touchDrag.autoScrollRaf = requestAnimationFrame(runTouchAutoScroll);
+    }, 350);
+  }
+
+  function handleCharListTouchMove(e: TouchEvent) {
+    if (e.touches.length === 0) return;
+    const touch = e.touches[0];
+    if (!touchDrag) {
+      const dx = Math.abs(touch.clientX - touchStartPos.x);
+      const dy = Math.abs(touch.clientY - touchStartPos.y);
+      if (dx > 10 || dy > 10) {
+        if (touchHoldTimer) {
+          clearTimeout(touchHoldTimer);
+          touchHoldTimer = 0;
+        }
+      }
+      return;
+    }
+
+    // Active drag: take over scrolling so the avatar follows the finger cleanly
+    e.preventDefault();
+    touchDrag.lastClientX = touch.clientX;
+    touchDrag.lastClientY = touch.clientY;
+    if (
+      !touchDrag.moved &&
+      (Math.abs(touch.clientX - touchStartPos.x) > 10 || Math.abs(touch.clientY - touchStartPos.y) > 10)
+    ) {
+      touchDrag.moved = true;
+    }
+    if (touchDrag.ghost) {
+      touchDrag.ghost.style.left = `${touch.clientX - touchDrag.ghostHalfW}px`;
+      touchDrag.ghost.style.top = `${touch.clientY - touchDrag.ghostHalfH}px`;
+    }
+    updateTouchDropTarget(touch.clientX, touch.clientY);
+  }
+
+  function handleCharListTouchEnd(e: TouchEvent) {
+    if (touchHoldTimer) {
+      clearTimeout(touchHoldTimer);
+      touchHoldTimer = 0;
+    }
+    if (!touchDrag) return;
+
+    const state = touchDrag;
+    const touch = e.changedTouches[0];
+    if (touch && state.moved) {
+      updateTouchDropTarget(touch.clientX, touch.clientY);
+    }
+    const dropAction = state.activeDrop;
+    const dragData = state.data;
+    const wasFolderItem = state.isFolderItem;
+    const didMove = state.moved;
+
+    cancelTouchDrag();
+    suppressClickUntil = performance.now() + 380;
+
+    if (dropAction) {
+      try {
+        if (dropAction.kind === 'insert') {
+          inserter(dragData, dropAction.target);
+        } else {
+          createFolder(dragData, dropAction.target);
+        }
+      } catch (err) {
+        console.error('Touch drag drop error:', err);
+      }
+    } else if (wasFolderItem && !didMove) {
+      // Long-pressed a folder without dragging -> open folder rename/color/image menu on mobile
+      const folderEntry = charImages[dragData.index];
+      if (folderEntry && folderEntry.type === 'folder') {
+        void openFolderContextMenu(dragData.index, folderEntry.name);
+      }
+    }
+  }
+
+  function handleCharListTouchCancel() {
+    cancelTouchDrag();
+  }
+
+  function attachTouchDrag(node: HTMLDivElement) {
+    node.addEventListener('touchmove', handleCharListTouchMove, { passive: false });
+    node.addEventListener('touchend', handleCharListTouchEnd);
+    node.addEventListener('touchcancel', handleCharListTouchCancel);
+    return {
+      destroy() {
+        cancelTouchDrag();
+        node.removeEventListener('touchmove', handleCharListTouchMove);
+        node.removeEventListener('touchend', handleCharListTouchEnd);
+        node.removeEventListener('touchcancel', handleCharListTouchCancel);
+      }
+    };
   }
 
   type DragEv = DragEvent & {
@@ -545,8 +891,13 @@
   >
     <LayoutGridIcon size={18} />
   </button>
-  <div class="flex grow w-full flex-col items-center overflow-x-hidden overflow-y-auto pr-0">
-    <div class="h-4 min-h-4 w-14" role="listitem" ondragover={(e) => {
+  <div
+    bind:this={charListEl}
+    use:attachTouchDrag
+    class="flex grow w-full flex-col items-center overflow-x-hidden overflow-y-auto pr-0 select-none"
+    style="-webkit-touch-callout: none; -webkit-user-select: none;"
+  >
+    <div class="h-4 min-h-4 w-14 transition-colors" role="listitem" data-spacer-index="0" ondragover={(e) => {
       if(!getCurrentSidebarDrag(e)){ return }
       e.preventDefault()
       e.stopPropagation()
@@ -567,9 +918,12 @@
       }
     }} ondragenter={preventAll}></div>
     {#each charImages as char, ind}
-      <div class="group relative flex items-center px-2"
+      <div class="group relative flex items-center px-2 transition-transform"
         role="listitem"
         draggable="true"
+        data-drag-index={ind}
+        ontouchstart={(e) => { handleAvatarTouchStart({index: ind}, char.type === 'folder', e) }}
+        oncontextmenu={(e) => { if (touchDrag || performance.now() < suppressClickUntil) { e.preventDefault(); e.stopPropagation(); } }}
         ondragstart={(e) => {avatarDragStart({index:ind}, e)}}
         ondragend={clearCurrentDrag}
         ondragover={avatarDragOver}
@@ -583,6 +937,7 @@
         <div
             role="button" tabindex="0"
             onclick={() => {
+              if (performance.now() < suppressClickUntil) return;
               if(char.type === "normal"){
                 changeChar(char.index, {reseter});
               }
@@ -609,65 +964,11 @@
               <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.img ? getCharImage(char.img, "plain") : ""}
               oncontextmenu={async (e) => {
                 e.preventDefault()
-                const sel = parseInt(await alertSelect([language.renameFolder,language.changeFolderColor,language.changeFolderImage,language.cancel]))
-                if(sel === 0){
-                  const v = await alertInput(language.changeFolderName, [], char.name)
-                  const db = DBState.db
-                  if(v){
-                    const oder = db.characterOrder[ind]
-                    if(typeof(oder) === 'string'){
-                      return
-                    }
-                    oder.name = v
-                    db.characterOrder[ind] = oder
-                  }
-                }
-                else if(sel === 1){
-                  const colors = ["red","green","blue","yellow","indigo","purple","pink","default"]
-                  const sel = parseInt(await alertSelect(colors))
-                  const db = DBState.db
-                  const oder = db.characterOrder[ind]
-                  if(typeof(oder) === 'string'){
-                    return
-                  }
-                  oder.color = colors[sel].toLocaleLowerCase()
-                  db.characterOrder[ind] = oder
-                }
-                else if(sel === 2) {
-                  const sel = parseInt(await alertSelect(['Reset to Default Image', 'Select Image File']))
-                  const db = DBState.db
-                  const oder = db.characterOrder[ind]
-                  if(typeof(oder) === 'string'){
-                    return
-                  }
-
-                  switch (sel) {
-                    case 0:
-                      oder.imgFile = null
-                      oder.img = ''
-                      break;
-                  
-                    case 1:
-                      const folderImage = await selectSingleFile([
-                        'png',
-                        'jpg',
-                        'webp',
-                      ])
-
-                      if(!folderImage) {
-                        return
-                      }
-
-                      const folderImageData = await saveAsset(folderImage.data)
-
-                      oder.imgFile = folderImageData
-                      oder.img = await getFileSrc(folderImageData)
-                      db.characterOrder[ind] = oder
-                      break;
-                  }
-                }
+                if (touchDrag || performance.now() < suppressClickUntil) return;
+                await openFolderContextMenu(ind, char.name)
               }}
               onClick={() => {
+                if (performance.now() < suppressClickUntil) return;
                 if(char.type !== 'folder'){
                   return
                 }
@@ -707,7 +1008,7 @@
             char.color === 'pink' ? 'bg-pink-700/20' :
             'bg-darkbg/20'
           }"></div>
-          <div class="h-4 min-h-4 w-14 relative z-10" role="listitem" ondragover={(e) => {
+          <div class="h-4 min-h-4 w-14 relative z-10 transition-colors" role="listitem" data-spacer-index="0" data-spacer-folder={char.id} ondragover={(e) => {
             if(!getCurrentSidebarDrag(e)){ return }
             e.preventDefault()
             e.stopPropagation()
@@ -730,9 +1031,13 @@
             }
           }} ondragenter={preventAll}></div>
           {#each char.folder as char2, ind}
-              <div class="group relative flex items-center px-2 z-10"
+              <div class="group relative flex items-center px-2 z-10 transition-transform"
               role="listitem"
               draggable="true"
+              data-drag-index={ind}
+              data-drag-folder={char.id}
+              ontouchstart={(e) => { if (char.type === 'folder') { handleAvatarTouchStart({index: ind, folder: char.id}, false, e) } }}
+              oncontextmenu={(e) => { if (touchDrag || performance.now() < suppressClickUntil) { e.preventDefault(); e.stopPropagation(); } }}
               ondragstart={(e) => {if(char.type === 'folder'){avatarDragStart({index: ind, folder:char.id}, e)}}}
               ondragend={clearCurrentDrag}
               ondragover={avatarDragOver}
@@ -746,6 +1051,7 @@
               <div
                   role="button" tabindex="0"
                   onclick={() => {
+                    if (performance.now() < suppressClickUntil) return;
                     if(char2.type === "normal"){
                       changeChar(char2.index, {reseter});
                     }
@@ -767,7 +1073,7 @@
                 />
               </div>
             </div>
-            <div class="h-4 min-h-4 w-14 relative z-20" role="listitem" ondragover={(e) => {
+            <div class="h-4 min-h-4 w-14 relative z-20 transition-colors" role="listitem" data-spacer-index={ind + 1} data-spacer-folder={char.id} ondragover={(e) => {
               if(!getCurrentSidebarDrag(e)){ return }
               e.preventDefault()
               e.stopPropagation()
@@ -793,7 +1099,7 @@
         </div>
         {/key}
       {/if}
-      <div class="h-4 min-h-4 w-14" role="listitem" ondragover={((e) => {
+      <div class="h-4 min-h-4 w-14 transition-colors" role="listitem" data-spacer-index={ind + 1} ondragover={((e) => {
         if(!getCurrentSidebarDrag(e)){ return }
         e.preventDefault()
         e.stopPropagation()

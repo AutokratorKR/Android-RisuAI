@@ -99,7 +99,8 @@
       {:then img}
         <img
           src={img}
-          class="bg-skin-border sidebar-avatar rounded-md object-cover object-top"
+          draggable="false"
+          class="bg-skin-border sidebar-avatar rounded-md object-cover object-top select-none pointer-events-none"
           style:width={size + "px"}
           style:height={size + "px"}
           style:minWidth={size + "px"}
