@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onDestroy, onMount, tick } from 'svelte';
+    import { fade, fly } from 'svelte/transition';
+    import { cubicOut } from 'svelte/easing';
     import {
         CheckIcon,
         ChevronLeftIcon,
@@ -22,11 +24,26 @@
     let scrollRaf = 0;
     // Lock scroll-listener feedback while jumping programmatically so it never overwrites activeIdx
     let ignoreScrollUntil = 0;
+    // Position carousel ONCE on lightbox open (never hijack scrollLeft mid-swipe when activeIdx updates!)
+    let lightboxPositioned = false;
 
-    // Inline asset rename state inside preview lightbox
+    // Inline asset rename state & feedback inside preview lightbox
     let editingName = $state(false);
     let editNameDraft = $state('');
     let renameInputEl: HTMLInputElement | null = $state(null);
+    let justRenamed = $state(false);
+    let toastMessage = $state('');
+    let renamePulseTimer: ReturnType<typeof setTimeout> | null = null;
+    let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function showLightboxToast(msg: string) {
+        toastMessage = msg;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+            toastMessage = '';
+            toastTimer = null;
+        }, 1800);
+    }
 
     $effect(() => {
         const items = assetViewerStore.items;
@@ -65,15 +82,22 @@
     function openLightboxAt(idx: number) {
         if (idx < 0 || idx >= filteredItems.length) return;
         editingName = false;
-        ignoreScrollUntil = performance.now() + 450;
+        lightboxPositioned = false;
+        ignoreScrollUntil = performance.now() + 400;
         activeIdx = idx;
+    }
+
+    function closeLightbox() {
+        editingName = false;
+        lightboxPositioned = false;
+        activeIdx = -1;
     }
 
     function scrollToSlide(index: number, smooth = true) {
         if (!carouselEl || index < 0 || index >= filteredItems.length) return;
         editingName = false;
         activeIdx = index;
-        ignoreScrollUntil = performance.now() + (smooth ? 550 : 250);
+        ignoreScrollUntil = performance.now() + (smooth ? 480 : 220);
         const left = index * carouselEl.clientWidth;
         if (smooth && typeof carouselEl.scrollTo === 'function') {
             carouselEl.scrollTo({ left, behavior: 'smooth' });
@@ -101,22 +125,25 @@
         });
     }
 
-    // Whenever lightbox opens or carouselEl mounts, jump instantaneously to exact activeIdx
+    // Position carousel ONCE when lightbox opens (never snap scrollLeft during user touch swipes!)
     $effect(() => {
-        if (activeIdx >= 0 && carouselEl) {
-            const targetIdx = activeIdx;
-            ignoreScrollUntil = performance.now() + 350;
-            tick().then(() => {
-                requestAnimationFrame(() => {
-                    if (carouselEl && carouselEl.clientWidth > 0) {
-                        const expected = targetIdx * carouselEl.clientWidth;
-                        if (Math.abs(carouselEl.scrollLeft - expected) > 2) {
-                            carouselEl.scrollLeft = expected;
-                        }
-                    }
-                });
-            });
+        if (activeIdx < 0 || !carouselEl) {
+            lightboxPositioned = false;
+            return;
         }
+        if (lightboxPositioned) {
+            return;
+        }
+        lightboxPositioned = true;
+        const targetIdx = activeIdx;
+        ignoreScrollUntil = performance.now() + 300;
+        tick().then(() => {
+            requestAnimationFrame(() => {
+                if (carouselEl && carouselEl.clientWidth > 0) {
+                    carouselEl.scrollLeft = targetIdx * carouselEl.clientWidth;
+                }
+            });
+        });
     });
 
     function startRename() {
@@ -137,7 +164,13 @@
         const trimmed = editNameDraft.trim();
         if (trimmed && trimmed !== activeItem.name) {
             renameAssetInViewer(activeItem.origIndex, trimmed);
-            alertNormal(`에셋 이름이 "${trimmed}"(으)로 변경되었습니다.`);
+            justRenamed = true;
+            if (renamePulseTimer) clearTimeout(renamePulseTimer);
+            renamePulseTimer = setTimeout(() => {
+                justRenamed = false;
+                renamePulseTimer = null;
+            }, 750);
+            showLightboxToast(`이름 변경됨: ${trimmed}`);
         }
         editingName = false;
     }
@@ -188,7 +221,7 @@
         }
         if (e.key === 'Escape') {
             if (activeIdx >= 0) {
-                activeIdx = -1;
+                closeLightbox();
             } else {
                 closeAssetViewer();
             }
@@ -205,6 +238,8 @@
 
     onDestroy(() => {
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
+        if (renamePulseTimer) clearTimeout(renamePulseTimer);
+        if (toastTimer) clearTimeout(toastTimer);
         document.removeEventListener('keydown', handleKeydown);
     });
 </script>
@@ -293,69 +328,92 @@
 
 <!-- Fullscreen Swipe Lightbox when an asset is tapped -->
 {#if activeIdx >= 0 && activeItem}
-    <div class="fixed inset-0 z-[980] bg-black/97 text-white flex flex-col w-full h-full">
+    <div
+        class="fixed inset-0 z-[980] bg-black text-white flex flex-col w-full h-full"
+        transition:fade={{ duration: 150, easing: cubicOut }}
+    >
         <!-- Lightbox Header -->
-        <div class="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-white/15 bg-black/80 shrink-0">
+        <div class="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-white/15 bg-black shrink-0 min-h-[58px]">
             <div class="flex flex-col min-w-0 grow">
-                {#if editingName}
-                    <div class="flex items-center gap-1.5">
-                        <input
-                            bind:this={renameInputEl}
-                            type="text"
-                            bind:value={editNameDraft}
-                            placeholder="에셋 이름 입력"
-                            class="w-full min-w-0 bg-white/15 border border-blue-400 rounded px-2 py-1 text-sm text-white focus:outline-hidden"
-                            onkeydown={(e) => {
-                                if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    commitRename();
-                                } else if (e.key === 'Escape') {
-                                    e.preventDefault();
-                                    cancelRename();
-                                }
-                            }}
-                        />
-                        <button
-                            type="button"
-                            class="p-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white shrink-0"
-                            title="이름 저장"
-                            onclick={commitRename}
+                <div class="grid grid-cols-1 items-center min-h-[32px] w-full">
+                    {#if editingName}
+                        <div
+                            class="col-start-1 row-start-1 flex items-center gap-1.5 w-full"
+                            in:fly={{ y: -8, duration: 200, easing: cubicOut }}
+                            out:fade={{ duration: 110 }}
                         >
-                            <CheckIcon size={15} />
-                        </button>
-                        <button
-                            type="button"
-                            class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white shrink-0"
-                            title="취소"
-                            onclick={cancelRename}
-                        >
-                            <XIcon size={15} />
-                        </button>
-                    </div>
-                {:else}
-                    <div class="flex items-center gap-1.5 min-w-0">
-                        <span class="text-sm font-semibold truncate">{activeItem.name}</span>
-                        {#if assetViewerStore.onRename}
+                            <input
+                                bind:this={renameInputEl}
+                                type="text"
+                                bind:value={editNameDraft}
+                                placeholder="에셋 이름 입력"
+                                class="w-full min-w-0 bg-white/15 border border-blue-400 ring-2 ring-blue-400/35 rounded-md px-2.5 py-1 text-sm text-white placeholder:text-white/40 focus:outline-hidden transition-all duration-200"
+                                onkeydown={(e) => {
+                                    if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        commitRename();
+                                    } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        cancelRename();
+                                    }
+                                }}
+                            />
                             <button
                                 type="button"
-                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 text-white/80 hover:text-white shrink-0 transition-colors"
-                                title="에셋 이름 변경"
-                                aria-label="에셋 이름 변경"
-                                onclick={startRename}
+                                class="p-1.5 rounded-md bg-blue-600 hover:bg-blue-500 active:scale-90 text-white shrink-0 transition-all duration-150"
+                                title="이름 저장"
+                                onclick={commitRename}
                             >
-                                <PencilIcon size={12} />
+                                <CheckIcon size={15} />
                             </button>
-                        {/if}
-                    </div>
-                {/if}
+                            <button
+                                type="button"
+                                class="p-1.5 rounded-md bg-white/10 hover:bg-white/20 active:scale-90 text-white shrink-0 transition-all duration-150"
+                                title="취소"
+                                onclick={cancelRename}
+                            >
+                                <XIcon size={15} />
+                            </button>
+                        </div>
+                    {:else}
+                        <div
+                            class="col-start-1 row-start-1 flex items-center gap-1.5 min-w-0 w-full"
+                            in:fly={{ y: 6, duration: 190, easing: cubicOut }}
+                            out:fade={{ duration: 100 }}
+                        >
+                            <span
+                                class={`text-sm font-semibold truncate transition-colors duration-500 ${
+                                    justRenamed ? 'text-emerald-300' : 'text-white'
+                                }`}
+                            >
+                                {activeItem.name}
+                            </span>
+                            {#if assetViewerStore.onRename}
+                                <button
+                                    type="button"
+                                    class="p-1 rounded-md bg-white/10 hover:bg-blue-600/80 active:scale-90 text-white/80 hover:text-white shrink-0 transition-all duration-150"
+                                    title="에셋 이름 변경"
+                                    aria-label="에셋 이름 변경"
+                                    onclick={startRename}
+                                >
+                                    <PencilIcon size={12} />
+                                </button>
+                            {/if}
+                        </div>
+                    {/if}
+                </div>
                 <span class="text-xs text-white/60 tabular-nums">{activeIdx + 1} / {filteredItems.length}</span>
             </div>
 
             {#if !editingName}
-                <div class="flex items-center gap-1.5 shrink-0">
+                <div
+                    class="flex items-center gap-1.5 shrink-0"
+                    in:fade={{ duration: 180, easing: cubicOut }}
+                    out:fade={{ duration: 100 }}
+                >
                     <button
                         type="button"
-                        class="flex items-center gap-1 px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs text-white"
+                        class="flex items-center gap-1 px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-xs text-white transition-all duration-150"
                         title="이미지 태그 복사"
                         onclick={() => copyAssetSyntax(activeItem.name)}
                     >
@@ -364,7 +422,7 @@
                     </button>
                     <button
                         type="button"
-                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
+                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white transition-all duration-150"
                         title="다운로드"
                         onclick={() => saveAssetToDownloads(activeItem)}
                     >
@@ -372,12 +430,9 @@
                     </button>
                     <button
                         type="button"
-                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
+                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white transition-all duration-150"
                         title="목록으로 돌아가기"
-                        onclick={() => {
-                            editingName = false;
-                            activeIdx = -1;
-                        }}
+                        onclick={closeLightbox}
                     >
                         <XIcon size={18} />
                     </button>
@@ -385,12 +440,12 @@
             {/if}
         </div>
 
-        <!-- Swipeable Carousel (NO scroll-smooth class so programmatic jump lands instantaneously!) -->
-        <div class="relative flex-1 min-h-0 flex items-center">
+        <!-- Swipeable Carousel (opaque slides + isolated GPU layers eliminate ghosting/afterimage) -->
+        <div class="relative flex-1 min-h-0 flex items-center bg-black overflow-hidden">
             {#if hasPrev}
                 <button
                     type="button"
-                    class="absolute left-2 z-20 p-2 rounded-full bg-black/60 hover:bg-black/85 border border-white/20 text-white"
+                    class="absolute left-2 z-20 p-2 rounded-full bg-black/70 hover:bg-black/90 active:scale-90 border border-white/20 text-white transition-all duration-150"
                     title="이전 에셋"
                     onclick={() => stepSlide(-1)}
                 >
@@ -400,12 +455,16 @@
 
             <div
                 bind:this={carouselEl}
-                class="w-full h-full flex overflow-x-auto snap-x snap-mandatory"
+                class="w-full h-full flex overflow-x-auto overflow-y-hidden snap-x snap-mandatory bg-black"
+                style="overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch;"
                 onscroll={handleCarouselScroll}
             >
                 {#each filteredItems as item, idx (item.origIndex)}
-                    <div class="w-full h-full shrink-0 snap-center flex items-start justify-center px-3 pt-4 pb-12 overflow-y-auto">
-                        {#if Math.abs(idx - activeIdx) <= 1 && resolvedUrls[item.origIndex]}
+                    <div
+                        class="w-full h-full shrink-0 snap-center snap-always bg-black flex items-start justify-center px-3 pt-4 pb-12 overflow-y-auto overflow-x-hidden"
+                        style="transform: translateZ(0); backface-visibility: hidden;"
+                    >
+                        {#if Math.abs(idx - activeIdx) <= 2 && resolvedUrls[item.origIndex]}
                             {#if item.isVideo}
                                 <!-- svelte-ignore a11y_media_has_caption -->
                                 <video
@@ -418,6 +477,8 @@
                                 <img
                                     src={resolvedUrls[item.origIndex]}
                                     alt={item.name}
+                                    decoding="sync"
+                                    draggable="false"
                                     class="max-w-full max-h-[82vh] object-contain object-top select-none"
                                 />
                             {/if}
@@ -429,12 +490,22 @@
             {#if hasNext}
                 <button
                     type="button"
-                    class="absolute right-2 z-20 p-2 rounded-full bg-black/60 hover:bg-black/85 border border-white/20 text-white"
+                    class="absolute right-2 z-20 p-2 rounded-full bg-black/70 hover:bg-black/90 active:scale-90 border border-white/20 text-white transition-all duration-150"
                     title="다음 에셋"
                     onclick={() => stepSlide(1)}
                 >
                     <ChevronRightIcon size={22} />
                 </button>
+            {/if}
+
+            {#if toastMessage}
+                <div
+                    class="pointer-events-none fixed bottom-6 left-1/2 -translate-x-1/2 z-30 px-3.5 py-2 rounded-full bg-emerald-600/95 text-white text-xs font-medium shadow-lg border border-emerald-400/40 whitespace-nowrap"
+                    in:fly={{ y: 14, duration: 220, easing: cubicOut }}
+                    out:fade={{ duration: 180 }}
+                >
+                    {toastMessage}
+                </div>
             {/if}
         </div>
     </div>

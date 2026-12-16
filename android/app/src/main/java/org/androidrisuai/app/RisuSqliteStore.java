@@ -73,6 +73,16 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         }
     }
 
+    public static class BatchItem {
+        public final String key;
+        public final byte[] data;
+
+        public BatchItem(String key, byte[] data) {
+            this.key = key;
+            this.data = data != null ? data : new byte[0];
+        }
+    }
+
     private static class StagingHandle {
         final String key;
         final File tempFile;
@@ -389,6 +399,84 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
 
             db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
             cleanupObsoleteFile(oldEntry, newType, newFileName);
+        }
+    }
+
+    /**
+     * Writes multiple key/value entries inside a single SQLite transaction.
+     * Massively accelerates local backup restores and bulk asset imports.
+     */
+    public void putBatch(List<BatchItem> items) throws IOException {
+        if (items == null || items.isEmpty()) return;
+
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            List<OldEntry> obsoleteOldEntries = new ArrayList<>();
+            List<Integer> obsoleteNewTypes = new ArrayList<>();
+            List<String> obsoleteNewFiles = new ArrayList<>();
+
+            // Stage file-backed payloads atomically on disk before starting DB transaction
+            int count = items.size();
+            int[] newTypes = new int[count];
+            String[] newFileNames = new String[count];
+
+            for (int i = 0; i < count; i++) {
+                BatchItem item = items.get(i);
+                if (item == null || item.key == null || item.key.isEmpty()) continue;
+                byte[] safeData = item.data != null ? item.data : new byte[0];
+                String assetBase = extractDirectAssetBasename(item.key);
+                if (assetBase != null) {
+                    newTypes[i] = TYPE_ASSET;
+                    newFileNames[i] = assetBase;
+                    ensureDir(assetsDir);
+                    writeBytesAtomically(new File(assetsDir, assetBase), safeData, false);
+                } else if (safeData.length <= INLINE_THRESHOLD) {
+                    newTypes[i] = TYPE_INLINE;
+                    newFileNames[i] = null;
+                } else {
+                    newTypes[i] = TYPE_FILE;
+                    String blobName = blobFileNameForKey(item.key);
+                    newFileNames[i] = blobName;
+                    ensureDir(blobsDir);
+                    writeBytesAtomically(new File(blobsDir, blobName), safeData, isCriticalDatabaseKey(item.key));
+                }
+            }
+
+            long now = System.currentTimeMillis();
+            db.beginTransaction();
+            try {
+                for (int i = 0; i < count; i++) {
+                    BatchItem item = items.get(i);
+                    if (item == null || item.key == null || item.key.isEmpty()) continue;
+                    byte[] safeData = item.data != null ? item.data : new byte[0];
+                    OldEntry oldEntry = queryOldEntryLocked(db, item.key);
+                    if (oldEntry != null) {
+                        obsoleteOldEntries.add(oldEntry);
+                        obsoleteNewTypes.add(newTypes[i]);
+                        obsoleteNewFiles.add(newFileNames[i]);
+                    }
+                    ContentValues cv = new ContentValues();
+                    cv.put("k", item.key);
+                    cv.put("size", safeData.length);
+                    cv.put("updated_at", now);
+                    cv.put("storage_type", newTypes[i]);
+                    if (newTypes[i] == TYPE_INLINE) {
+                        cv.put("v", safeData);
+                        cv.putNull("file_name");
+                    } else {
+                        cv.putNull("v");
+                        cv.put("file_name", newFileNames[i]);
+                    }
+                    db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+
+            for (int i = 0; i < obsoleteOldEntries.size(); i++) {
+                cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
+            }
         }
     }
 

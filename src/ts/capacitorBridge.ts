@@ -137,6 +137,11 @@ export interface RisuNativePluginInterface {
 
     openDownloadStream(options: { fileName: string; mimeType?: string }): Promise<{ streamId: string; path: string }>
     writeDownloadChunk(options: { streamId: string; chunkBase64: string }): Promise<void>
+    writeBackupKeysBatch(options: { streamId: string; keys: string[] }): Promise<{
+        writtenCount: number
+        bytesWritten: number
+        missingKeys: string[]
+    }>
     closeDownloadStream(options: { streamId: string }): Promise<{ path: string }>
 
     openExternalUrl(options: { url: string }): Promise<void>
@@ -147,6 +152,7 @@ export interface RisuNativePluginInterface {
     copyImageToClipboard(options: { dataBase64: string; fileName?: string }): Promise<{ ok: boolean }>
 
     sqliteSet(options: { key: string; dataBase64: string }): Promise<void>
+    sqliteSetBatch(options: { items: { key: string; dataBase64: string }[] }): Promise<{ count: number }>
     sqliteWriteOpen(options: { key: string }): Promise<{ streamId: string }>
     sqliteWriteChunk(options: { streamId: string; chunkBase64: string }): Promise<void>
     sqliteWriteCommit(options: { streamId: string }): Promise<void>
@@ -205,8 +211,8 @@ export async function capacitorSaveFileToDownloads(fileName: string, data: Uint8
         })
         streamId = opened.streamId
 
-        // Use 128 KB chunks so the progress bar updates smoothly while staying fast
-        const CHUNK_SIZE = 128 * 1024
+        // Use 512 KB chunks for fast native MediaStore writes with smooth progress updates
+        const CHUNK_SIZE = 512 * 1024
         let written = 0
         for (let offset = 0; offset < totalBytes; offset += CHUNK_SIZE) {
             const slice = data.subarray(offset, Math.min(offset + CHUNK_SIZE, totalBytes))
@@ -243,7 +249,7 @@ export class CapacitorDownloadWriter {
     private pendingLen = 0
     private totalWritten = 0
     private savedPath = ''
-    private readonly FLUSH_THRESHOLD = 192 * 1024
+    private readonly FLUSH_THRESHOLD = 768 * 1024
 
     constructor(fileName: string) {
         this.fileName = fileName
@@ -282,7 +288,7 @@ export class CapacitorDownloadWriter {
         this.pendingBuf = []
         this.pendingLen = 0
 
-        const CHUNK_SIZE = 256 * 1024
+        const CHUNK_SIZE = 768 * 1024
         for (let i = 0; i < merged.length; i += CHUNK_SIZE) {
             const slice = merged.subarray(i, Math.min(i + CHUNK_SIZE, merged.length))
             await plugin.writeDownloadChunk({
@@ -291,6 +297,35 @@ export class CapacitorDownloadWriter {
             })
             this.totalWritten += slice.byteLength
             updateDownloadProgress(this.totalWritten, null)
+        }
+    }
+
+    async writeBackupKeysBatch(keys: string[]): Promise<{ writtenCount: number; missingKeys: string[] }> {
+        if (!this.streamId || !keys || keys.length === 0) {
+            return { writtenCount: 0, missingKeys: [] }
+        }
+        const plugin = getRisuNativePlugin()
+        if (!plugin) {
+            throw new Error('RisuNative plugin unavailable')
+        }
+        await this.flushPending()
+        try {
+            const res = await plugin.writeBackupKeysBatch({
+                streamId: this.streamId,
+                keys,
+            })
+            const bytesWritten = Number(res?.bytesWritten ?? 0)
+            if (bytesWritten > 0) {
+                this.totalWritten += bytesWritten
+                updateDownloadProgress(this.totalWritten, null)
+            }
+            return {
+                writtenCount: Number(res?.writtenCount ?? 0),
+                missingKeys: Array.isArray(res?.missingKeys) ? res.missingKeys : [],
+            }
+        } catch (err) {
+            failDownloadProgress(this.fileName, err instanceof Error ? err.message : String(err))
+            throw err
         }
     }
 

@@ -70,6 +70,59 @@ export class CapacitorSqliteStorage {
         }
     }
 
+    /**
+     * Writes multiple items in grouped native SQLite transactions for fast backup restores.
+     */
+    async setItemsBatch(entries: { key: string; value: Uint8Array }[]): Promise<void> {
+        if (!entries || entries.length === 0) return
+        const plugin = getRisuNativePlugin()
+        if (!plugin) {
+            throw new Error("RisuNative plugin unavailable")
+        }
+
+        const MAX_SINGLE_BATCH_ITEM = 512 * 1024 // 512 KB
+        const MAX_BATCH_BYTES = 1536 * 1024 // 1.5 MB raw (~2 MB base64)
+        const MAX_BATCH_COUNT = 24
+
+        let currentBatch: { key: string; dataBase64: string }[] = []
+        let currentBatchBytes = 0
+
+        const flush = async () => {
+            if (currentBatch.length === 0) return
+            const toSend = currentBatch
+            currentBatch = []
+            currentBatchBytes = 0
+            await plugin.sqliteSetBatch({ items: toSend })
+            for (const item of toSend) {
+                if (item.key.startsWith("assets/")) {
+                    markCapacitorAssetCached(item.key)
+                }
+            }
+        }
+
+        for (const entry of entries) {
+            const bytes = toUint8Array(entry.value)
+            if (bytes.byteLength > MAX_SINGLE_BATCH_ITEM) {
+                await flush()
+                await this.setItem(entry.key, bytes)
+                continue
+            }
+            if (
+                currentBatch.length >= MAX_BATCH_COUNT ||
+                (currentBatch.length > 0 && currentBatchBytes + bytes.byteLength > MAX_BATCH_BYTES)
+            ) {
+                await flush()
+            }
+            currentBatch.push({
+                key: entry.key,
+                dataBase64: bytes.byteLength > 0 ? uint8ToBase64(bytes) : "",
+            })
+            currentBatchBytes += bytes.byteLength
+        }
+
+        await flush()
+    }
+
     async getItem(key: string): Promise<Buffer | null> {
         const hex = utf8ToHex(key)
         const res = await fetch(`/__risu_sqlite__/get/${hex}`, {

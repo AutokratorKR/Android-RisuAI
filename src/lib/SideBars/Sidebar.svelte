@@ -528,17 +528,23 @@
           </BarIcon
         >
       {/each}
-      <div class="mt-2"></div>
-      <BarIcon
-        onClick={() => {
-          reseter();
-          openGrid();
-        }}><LayoutGridIcon /></BarIcon
-      >
     </div>
     {/if}
   </div>
   {/if}
+  <!-- PocketRisu-style pinned Character Grid button right above character icons -->
+  <button
+    type="button"
+    class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer mt-2 items-center justify-center rounded-md border border-darkborderc bg-darkbg/60 text-textcolor transition-colors hover:border-blue-500 hover:text-blue-400"
+    title={language.character || '캐릭터 그리드'}
+    aria-label={language.character || '캐릭터 그리드'}
+    onclick={() => {
+      reseter();
+      openGrid();
+    }}
+  >
+    <LayoutGridIcon size={18} />
+  </button>
   <div class="flex grow w-full flex-col items-center overflow-x-hidden overflow-y-auto pr-0">
     <div class="h-4 min-h-4 w-14" role="listitem" ondragover={(e) => {
       if(!getCurrentSidebarDrag(e)){ return }
@@ -872,13 +878,6 @@
           </BarIcon
         >
       {/each}
-      <div class="mt-2"></div>
-      <BarIcon
-        onClick={() => {
-          reseter();
-          openGrid();
-        }}><LayoutGridIcon /></BarIcon
-      >
     </div>
     {/if}
   </div>

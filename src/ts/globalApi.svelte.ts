@@ -1605,6 +1605,17 @@ export class LocalWriter {
         await this.writer.write(data)
     }
 
+    canUseNativeBackupBatch(): boolean {
+        return this.writer instanceof CapacitorDownloadWriter
+    }
+
+    async writeBackupKeysBatch(keys: string[]): Promise<{ writtenCount: number; missingKeys: string[] }> {
+        if (this.writer instanceof CapacitorDownloadWriter) {
+            return await this.writer.writeBackupKeysBatch(keys)
+        }
+        throw new Error('Native backup batch writer unavailable')
+    }
+
     /**
      * Writes data to the file.
      * 

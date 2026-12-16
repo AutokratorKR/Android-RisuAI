@@ -106,6 +106,30 @@ export async function SaveLocalBackup(){
             }
         }
     }
+    else if (!forageStorage.isAccount && forageStorage.isCapacitorSqlite && writer.canUseNativeBackupBatch()) {
+        // Ultra-fast zero-copy native Android backup export: streams assets straight from native disk to MediaStore
+        const assetKeys = (await forageStorage.keysWithPrefix('assets/'))
+            .filter((k) => !!k && k.endsWith('.png'))
+        const BATCH_SIZE = 40
+        const total = assetKeys.length
+        for (let i = 0; i < total; i += BATCH_SIZE) {
+            const batch = assetKeys.slice(i, i + BATCH_SIZE)
+            const doneCount = Math.min(i + batch.length, total)
+            let message = `Saving local Backup... (${doneCount} / ${total})`
+            if (missingAssets.length > 0) {
+                const skippedItems = missingAssets.map(key => {
+                    const assetInfo = assetMap.get(key);
+                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
+                }).join(', ');
+                message += `\n(Skipping... ${skippedItems})`;
+            }
+            alertWait(message)
+            const res = await writer.writeBackupKeysBatch(batch)
+            if (res.missingKeys.length > 0) {
+                missingAssets.push(...res.missingKeys)
+            }
+        }
+    }
     else{
         const keys = await forageStorage.keys()
 
@@ -328,8 +352,29 @@ export async function SavePartialLocalBackup(){
             }
         }
     }
+    else if (!forageStorage.isAccount && forageStorage.isCapacitorSqlite && writer.canUseNativeBackupBatch()) {
+        const assetKeys = Array.from(assetMap.keys()).filter((k) => !!k && k.endsWith('.png'))
+        const BATCH_SIZE = 40
+        const total = assetKeys.length
+        for (let i = 0; i < total; i += BATCH_SIZE) {
+            const batch = assetKeys.slice(i, i + BATCH_SIZE)
+            const doneCount = Math.min(i + batch.length, total)
+            let message = `Saving partial local backup... (${doneCount} / ${total})`
+            if (missingAssets.length > 0) {
+                const skippedItems = missingAssets.map(key => {
+                    const assetInfo = assetMap.get(key);
+                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
+                }).join(', ');
+                message += `\n(Skipping... ${skippedItems})`;
+            }
+            alertWait(message)
+            const res = await writer.writeBackupKeysBatch(batch)
+            if (res.missingKeys.length > 0) {
+                missingAssets.push(...res.missingKeys)
+            }
+        }
+    }
     else{
-        const keys = await forageStorage.keys()
         const assetKeys = Array.from(assetMap.keys())
 
         for(let i=0;i<assetKeys.length;i++){
@@ -424,14 +469,30 @@ export function LoadLocalBackup(){
             input.remove();
 
             const reader = file.stream().getReader();
-            const CHUNK_SIZE = 1024 * 1024; // 1MB chunk size
+            const textDecoder = new TextDecoder();
             let bytesRead = 0;
-            let remainingBuffer = new Uint8Array();
+            let remainingBuffer = new Uint8Array(0);
             let pendingDatabase: Uint8Array | null = null;
             const restoredColdStorageKeys = new Set<string>();
             //items that don't look like character/chat data may be pluginStorage values,
             //which can only be identified once the database (written last) is decoded
             const pendingPluginColdStorage = new Map<string, unknown>();
+
+            const useBatchRestore = !isTauri && !forageStorage.isAccount && forageStorage.isCapacitorSqlite;
+            let pendingAssetBatch: { key: string; value: Uint8Array }[] = [];
+            let pendingAssetBatchBytes = 0;
+            const BATCH_MAX_ITEMS = 24;
+            const BATCH_MAX_BYTES = 1536 * 1024;
+            let lastUiUpdateAt = 0;
+            let restoredAssetsCount = 0;
+
+            const flushAssetBatch = async () => {
+                if (pendingAssetBatch.length === 0) return;
+                const toWrite = pendingAssetBatch;
+                pendingAssetBatch = [];
+                pendingAssetBatchBytes = 0;
+                await forageStorage.setItemsBatch(toWrite);
+            };
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -440,37 +501,50 @@ export function LoadLocalBackup(){
                 }
 
                 bytesRead += value.length;
-                const progress = ((bytesRead / file.size) * 100).toFixed(2);
-                alertWait(`Loading local Backup... (${progress}%)`);
+                const now = performance.now();
+                if (now - lastUiUpdateAt >= 100 || bytesRead >= file.size) {
+                    lastUiUpdateAt = now;
+                    const progress = file.size > 0 ? ((bytesRead / file.size) * 100).toFixed(1) : '0.0';
+                    alertWait(`Loading local Backup... (${progress}% · 에셋 ${restoredAssetsCount}개)`);
+                }
 
-                const newBuffer = new Uint8Array(remainingBuffer.length + value.length);
-                newBuffer.set(remainingBuffer);
-                newBuffer.set(value, remainingBuffer.length);
-                remainingBuffer = newBuffer;
+                if (remainingBuffer.length === 0) {
+                    remainingBuffer = value;
+                } else {
+                    const newBuffer = new Uint8Array(remainingBuffer.length + value.length);
+                    newBuffer.set(remainingBuffer);
+                    newBuffer.set(value, remainingBuffer.length);
+                    remainingBuffer = newBuffer;
+                }
 
+                const view = new DataView(
+                    remainingBuffer.buffer,
+                    remainingBuffer.byteOffset,
+                    remainingBuffer.byteLength
+                );
                 let offset = 0;
                 while (offset + 4 <= remainingBuffer.length) {
-                    const nameLength = new Uint32Array(remainingBuffer.slice(offset, offset + 4).buffer)[0];
+                    const nameLength = view.getUint32(offset, true);
 
                     if (offset + 4 + nameLength > remainingBuffer.length) {
                         break;
                     }
-                    const nameBuffer = remainingBuffer.slice(offset + 4, offset + 4 + nameLength);
-                    const name = new TextDecoder().decode(nameBuffer);
+                    const name = textDecoder.decode(remainingBuffer.subarray(offset + 4, offset + 4 + nameLength));
 
                     if (offset + 4 + nameLength + 4 > remainingBuffer.length) {
                         break;
                     }
-                    const dataLength = new Uint32Array(remainingBuffer.slice(offset + 4 + nameLength, offset + 4 + nameLength + 4).buffer)[0];
+                    const dataLength = view.getUint32(offset + 4 + nameLength, true);
+                    const dataStart = offset + 4 + nameLength + 4;
 
-                    if (offset + 4 + nameLength + 4 + dataLength > remainingBuffer.length) {
+                    if (dataStart + dataLength > remainingBuffer.length) {
                         break;
                     }
-                    const data = remainingBuffer.slice(offset + 4 + nameLength + 4, offset + 4 + nameLength + 4 + dataLength);
+                    const dataView = remainingBuffer.subarray(dataStart, dataStart + dataLength);
 
-                    if( name === 'encryption.risudat') {
+                    if (name === 'encryption.risudat') {
                         try {
-                            const meta = JSON.parse(new TextDecoder().decode(data)) as typeof encryptionMeta
+                            const meta = JSON.parse(textDecoder.decode(dataView)) as typeof encryptionMeta
                             if (meta.type === 'account' && meta.time) {
                                 encryptionMeta.type = 'account'
                                 encryptionMeta.time = meta.time
@@ -479,12 +553,12 @@ export function LoadLocalBackup(){
                             }
                         } catch (e) {
                             console.error('Failed to parse encryption metadata:', e)
-                            alertError('Failed to parse encryption metadata, will attempt to load database backup without decryption.')
+                            alertError('Invalid encryption metadata, will attempt to load database backup without decryption.')
                         }
                     }
 
                     else if (name === 'database.risudat') {
-                        pendingDatabase = new Uint8Array(data);
+                        pendingDatabase = remainingBuffer.slice(dataStart, dataStart + dataLength);
                     }
                     
                     else {
@@ -494,7 +568,7 @@ export function LoadLocalBackup(){
                         if (coldStorageKey) {
                             handledAsColdStorage = true
                             try {
-                                const text = new TextDecoder().decode(data)
+                                const text = textDecoder.decode(dataView)
                                 const jsonData = JSON.parse(text)
 
                                 if (isColdStorageBackupData(jsonData)) {
@@ -512,22 +586,46 @@ export function LoadLocalBackup(){
                         }
 
                         if (!handledAsColdStorage) {
+                            restoredAssetsCount += 1;
                             if (isTauri) {
-                                await writeFile(`assets/` + name, data, { baseDir: BaseDirectory.AppData });
+                                await writeFile(`assets/` + name, dataView, { baseDir: BaseDirectory.AppData });
+                            } else if (useBatchRestore) {
+                                const dataCopy = remainingBuffer.slice(dataStart, dataStart + dataLength);
+                                if (dataCopy.byteLength > 512 * 1024) {
+                                    await flushAssetBatch();
+                                    await forageStorage.setItem('assets/' + name, dataCopy);
+                                } else {
+                                    pendingAssetBatch.push({ key: 'assets/' + name, value: dataCopy });
+                                    pendingAssetBatchBytes += dataCopy.byteLength;
+                                    if (
+                                        pendingAssetBatch.length >= BATCH_MAX_ITEMS ||
+                                        pendingAssetBatchBytes >= BATCH_MAX_BYTES
+                                    ) {
+                                        await flushAssetBatch();
+                                    }
+                                }
                             } else {
-                                await forageStorage.setItem('assets/' + name, data);
+                                const dataCopy = remainingBuffer.slice(dataStart, dataStart + dataLength);
+                                await forageStorage.setItem('assets/' + name, dataCopy);
                             }
                         }
                     }
-                    await sleep(10);
                     if (forageStorage.isAccount) {
                         await sleep(1000);
+                    } else if (!useBatchRestore) {
+                        const loopNow = performance.now();
+                        if (loopNow - lastUiUpdateAt >= 60) {
+                            await sleep(0);
+                        }
                     }
 
-                    offset += 4 + nameLength + 4 + dataLength;
+                    offset = dataStart + dataLength;
                 }
-                remainingBuffer = remainingBuffer.slice(offset);
+                remainingBuffer = offset < remainingBuffer.length ? remainingBuffer.slice(offset) : new Uint8Array(0);
             }
+
+            await flushAssetBatch();
+            alertWait('Loading local Backup... (데이터베이스 복원 중...)');
 
             if(!pendingDatabase){
                 alertError('Failed, Is file corrupted?')

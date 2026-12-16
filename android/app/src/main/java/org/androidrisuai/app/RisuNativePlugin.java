@@ -21,6 +21,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -29,6 +30,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +47,7 @@ public class RisuNativePlugin extends Plugin {
     private static final String TAG = "RisuNative";
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ExecutorService sqliteWriteExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, DownloadHandle> downloadHandles = new ConcurrentHashMap<>();
 
@@ -447,7 +451,7 @@ public class RisuNativePlugin extends Plugin {
                 displayPath = outFile.getAbsolutePath();
             }
 
-            downloadHandles.put(streamId, new DownloadHandle(os, mediaUri, displayPath));
+            downloadHandles.put(streamId, new DownloadHandle(new BufferedOutputStream(os, 256 * 1024), mediaUri, displayPath));
             JSObject ret = new JSObject();
             ret.put("streamId", streamId);
             ret.put("path", displayPath);
@@ -471,16 +475,114 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Unknown streamId");
             return;
         }
-        try {
-            if (!chunkBase64.isEmpty()) {
-                byte[] bytes = Base64.decode(chunkBase64, Base64.DEFAULT);
-                handle.outputStream.write(bytes);
+        downloadExecutor.execute(() -> {
+            try {
+                if (chunkBase64 != null && !chunkBase64.isEmpty()) {
+                    byte[] bytes = Base64.decode(chunkBase64, Base64.DEFAULT);
+                    handle.outputStream.write(bytes);
+                }
+                call.resolve();
+            } catch (Exception e) {
+                Log.e(TAG, "writeDownloadChunk failed", e);
+                call.reject("Failed to write chunk: " + e.getMessage());
             }
-            call.resolve();
-        } catch (Exception e) {
-            Log.e(TAG, "writeDownloadChunk failed", e);
-            call.reject("Failed to write chunk: " + e.getMessage());
+        });
+    }
+
+    private static void writeUint32LE(OutputStream out, long value) throws IOException {
+        out.write((int) (value & 0xFF));
+        out.write((int) ((value >>> 8) & 0xFF));
+        out.write((int) ((value >>> 16) & 0xFF));
+        out.write((int) ((value >>> 24) & 0xFF));
+    }
+
+    private static String extractBackupBasename(String key) {
+        if (key == null) return "";
+        String norm = key.replace('\\', '/');
+        int slash = norm.lastIndexOf('/');
+        return slash >= 0 ? norm.substring(slash + 1) : norm;
+    }
+
+    /**
+     * Streams a batch of keys directly from native RisuSqliteStore into the active backup download stream
+     * in exact RisuAI LocalWriter.writeBackup binary format:
+     *   [uint32LE nameLen][utf8 basename][uint32LE dataLen][raw bytes]
+     * Eliminates JS HTTP fetch + Base64 encode/decode + Capacitor JSON bridge overhead.
+     */
+    @PluginMethod
+    public void writeBackupKeysBatch(PluginCall call) {
+        String streamId = call.getString("streamId");
+        com.getcapacitor.JSArray keysArr = call.getArray("keys");
+        if (streamId == null || keysArr == null) {
+            call.reject("Missing streamId or keys");
+            return;
         }
+        DownloadHandle handle = downloadHandles.get(streamId);
+        if (handle == null) {
+            call.reject("Unknown streamId");
+            return;
+        }
+        List<String> keys = new ArrayList<>();
+        try {
+            for (int i = 0; i < keysArr.length(); i++) {
+                String k = keysArr.getString(i);
+                if (k != null && !k.isEmpty()) {
+                    keys.add(k);
+                }
+            }
+        } catch (Exception e) {
+            call.reject("Invalid keys array: " + e.getMessage());
+            return;
+        }
+
+        downloadExecutor.execute(() -> {
+            RisuSqliteStore store = getSqliteStore();
+            com.getcapacitor.JSArray missingKeys = new com.getcapacitor.JSArray();
+            byte[] copyBuf = new byte[65536];
+            long totalBytesWritten = 0L;
+            int writtenCount = 0;
+
+            try {
+                for (String key : keys) {
+                    RisuSqliteStore.ReadResult res = store.openRead(key);
+                    if (res == null || res.stream == null) {
+                        missingKeys.put(key);
+                        continue;
+                    }
+                    try (InputStream is = res.stream) {
+                        long dataLen = res.size;
+                        if (dataLen < 0 || dataLen > 0xFFFFFFFFL) {
+                            throw new IOException("Backup entry exceeds 4GB limit: " + key);
+                        }
+                        byte[] nameBytes = extractBackupBasename(key).getBytes(StandardCharsets.UTF_8);
+                        writeUint32LE(handle.outputStream, nameBytes.length);
+                        handle.outputStream.write(nameBytes);
+                        writeUint32LE(handle.outputStream, dataLen);
+
+                        long remaining = dataLen;
+                        while (remaining > 0) {
+                            int toRead = (int) Math.min(copyBuf.length, remaining);
+                            int n = is.read(copyBuf, 0, toRead);
+                            if (n == -1) {
+                                throw new IOException("Unexpected EOF while reading backup entry: " + key);
+                            }
+                            handle.outputStream.write(copyBuf, 0, n);
+                            remaining -= n;
+                        }
+                        totalBytesWritten += 8L + nameBytes.length + dataLen;
+                        writtenCount += 1;
+                    }
+                }
+                JSObject ret = new JSObject();
+                ret.put("writtenCount", writtenCount);
+                ret.put("bytesWritten", totalBytesWritten);
+                ret.put("missingKeys", missingKeys);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "writeBackupKeysBatch failed", e);
+                call.reject("writeBackupKeysBatch failed: " + e.getMessage());
+            }
+        });
     }
 
     @PluginMethod
@@ -495,21 +597,23 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(new JSObject());
             return;
         }
-        try {
-            handle.outputStream.flush();
-            handle.outputStream.close();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && handle.mediaStoreUri != null) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.IS_PENDING, 0);
-                getContext().getContentResolver().update(handle.mediaStoreUri, values, null, null);
+        downloadExecutor.execute(() -> {
+            try {
+                handle.outputStream.flush();
+                handle.outputStream.close();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && handle.mediaStoreUri != null) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContext().getContentResolver().update(handle.mediaStoreUri, values, null, null);
+                }
+                JSObject ret = new JSObject();
+                ret.put("path", handle.displayPath);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "closeDownloadStream failed", e);
+                call.reject("Failed to close download stream: " + e.getMessage());
             }
-            JSObject ret = new JSObject();
-            ret.put("path", handle.displayPath);
-            call.resolve(ret);
-        } catch (Exception e) {
-            Log.e(TAG, "closeDownloadStream failed", e);
-            call.reject("Failed to close download stream: " + e.getMessage());
-        }
+        });
     }
 
     @PluginMethod
@@ -718,6 +822,42 @@ public class RisuNativePlugin extends Plugin {
             } catch (Exception e) {
                 Log.e(TAG, "sqliteSet failed for key: " + key, e);
                 call.reject("sqliteSet failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteSetBatch(PluginCall call) {
+        com.getcapacitor.JSArray itemsArr = call.getArray("items");
+        if (itemsArr == null) {
+            call.reject("Missing items");
+            return;
+        }
+        List<RisuSqliteStore.BatchItem> batch = new ArrayList<>(itemsArr.length());
+        try {
+            for (int i = 0; i < itemsArr.length(); i++) {
+                org.json.JSONObject obj = itemsArr.getJSONObject(i);
+                String key = obj.optString("key", "");
+                String b64 = obj.optString("dataBase64", "");
+                if (key == null || key.isEmpty()) continue;
+                byte[] bytes = (b64 != null && !b64.isEmpty())
+                    ? Base64.decode(b64, Base64.DEFAULT)
+                    : new byte[0];
+                batch.add(new RisuSqliteStore.BatchItem(key, bytes));
+            }
+        } catch (Exception e) {
+            call.reject("Invalid batch payload: " + e.getMessage());
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                getSqliteStore().putBatch(batch);
+                JSObject ret = new JSObject();
+                ret.put("count", batch.size());
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteSetBatch failed", e);
+                call.reject("sqliteSetBatch failed: " + e.getMessage());
             }
         });
     }
