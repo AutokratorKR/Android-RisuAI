@@ -136,19 +136,45 @@
         {/each}
     </div>
     {#if expandable && height !== '20'}
-        <button
-            type="button"
-            class="absolute top-1.5 right-1.5 z-60 p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
-            title="큰 화면으로 편집 (줄 번호 · 찾기)"
-            aria-label="큰 화면으로 편집"
-            onclick={openLargeEditor}
-        >
-            <Maximize2Icon size={13} />
-        </button>
+        <div class="absolute top-1.5 right-1.5 z-60 flex items-center gap-1">
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
+                title={copied ? '복사됨' : '내용 복사'}
+                aria-label="내용 복사"
+                onclick={copyFieldValue}
+            >
+                {#if copied}
+                    <CheckIcon size={13} class="text-green-400" />
+                {:else}
+                    <CopyIcon size={13} />
+                {/if}
+            </button>
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-red-400 hover:border-red-500/70 transition-colors disabled:opacity-35"
+                disabled={!value}
+                title="입력란 비우기"
+                aria-label="입력란 비우기"
+                onclick={clearFieldValue}
+            >
+                <EraserIcon size={13} />
+            </button>
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
+                title="큰 화면으로 편집 (줄 번호 · 찾기)"
+                aria-label="큰 화면으로 편집"
+                onclick={openLargeEditor}
+            >
+                <Maximize2Icon size={13} />
+            </button>
+        </div>
     {/if}
 </div>
 <script lang="ts">
-    import { Maximize2Icon } from '@lucide/svelte';
+    import { CheckIcon, CopyIcon, EraserIcon, Maximize2Icon } from '@lucide/svelte';
+    import { alertConfirm } from 'src/ts/alert';
     import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
     import { textAreaSize, textAreaTextSize } from 'src/ts/gui/guisize'
     import { highlighter, getNewHighlightId, removeHighlight, AllCBS } from 'src/ts/gui/highlight'
@@ -197,6 +223,56 @@
         expandable = true
     }: Props = $props();
 
+    let copied = $state(false);
+    let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function notifyTextChanged() {
+        onInput();
+        try {
+            const target = inputDom ?? (highlightDom?.querySelector('textarea') as HTMLTextAreaElement | null);
+            if (target) {
+                onchange({ currentTarget: target });
+            }
+        } catch {}
+    }
+
+    async function copyFieldValue(e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        const text = value ?? '';
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
+            copied = true;
+            if (copyTimer) clearTimeout(copyTimer);
+            copyTimer = setTimeout(() => {
+                copied = false;
+                copyTimer = null;
+            }, 1500);
+        } catch {}
+    }
+
+    async function clearFieldValue(e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!value) return;
+        const ok = await alertConfirm('이 입력란의 내용을 모두 지울까요?');
+        if (!ok) return;
+        value = '';
+        notifyTextChanged();
+    }
+
     function openLargeEditor(e: MouseEvent) {
         e.preventDefault();
         e.stopPropagation();
@@ -206,13 +282,7 @@
             language: popupLanguage,
             onApply: (nextValue: string) => {
                 value = nextValue;
-                onInput();
-                try {
-                    const target = inputDom ?? (highlightDom?.querySelector('textarea') as HTMLTextAreaElement | null);
-                    if (target) {
-                        onchange({ currentTarget: target });
-                    }
-                } catch {}
+                notifyTextChanged();
             }
         });
     }

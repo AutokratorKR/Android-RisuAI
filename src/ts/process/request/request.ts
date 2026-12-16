@@ -1,6 +1,7 @@
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
 import { fetchNative, globalFetch } from "../../globalApi.svelte";
+import { isCapacitor } from "../../platform";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
 import { pluginProcess, pluginV2 } from "../../plugins/plugins.svelte";
@@ -1123,23 +1124,25 @@ async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDat
     const ollamaModel = isCloud ? db.ollamaCloudModel : db.ollamaModel
     const ollamaThinkMode = getOllamaThinkMode(db.ollamaThinkingMode)
 
+    const cleanOllamaApiKey = (db.ollamaApiKey ?? '').trim().replace(/[\r\n]+/g, '')
+
     if(isCloud && requestFormat === LLMFormat.OpenAICompatible){
         arg.customURL = 'https://ollama.com/v1/chat/completions'
-        arg.key = db.ollamaApiKey
+        arg.key = cleanOllamaApiKey
         arg.modelInfo.internalID = ollamaModel
         return requestOpenAI(arg)
     }
 
     if(isCloud && requestFormat === LLMFormat.OpenAIResponseAPI){
         arg.customURL = 'https://ollama.com/v1/responses'
-        arg.key = db.ollamaApiKey
+        arg.key = cleanOllamaApiKey
         arg.modelInfo.internalID = ollamaModel
         return requestOpenAIResponseAPI(arg)
     }
 
     if(isCloud && requestFormat === LLMFormat.Anthropic){
         arg.customURL = 'https://ollama.com/v1/messages'
-        arg.key = db.ollamaApiKey
+        arg.key = cleanOllamaApiKey
         arg.modelInfo = {
             ...arg.modelInfo,
             internalID: ollamaModel,
@@ -1158,7 +1161,7 @@ async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDat
         }
     }
 
-    let customHeaders: Record<string, string> = isCloud && db.ollamaApiKey ? { Authorization: 'Bearer ' + db.ollamaApiKey } : {}
+    let customHeaders: Record<string, string> = isCloud && cleanOllamaApiKey ? { Authorization: 'Bearer ' + cleanOllamaApiKey } : {}
 
     let requestBody: any = {
         model: ollamaModel,
@@ -1187,7 +1190,7 @@ async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDat
     const ollama = new Ollama({
         host: isCloud ? 'https://ollama.com' : db.ollamaURL,
         headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
-        fetch: isCloud ? ollamaCloudFetch : undefined
+        fetch: (isCloud || isCapacitor) ? ollamaCloudFetch : undefined
     })
 
     if(!arg.useStreaming){

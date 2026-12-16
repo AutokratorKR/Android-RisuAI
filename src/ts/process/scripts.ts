@@ -38,6 +38,21 @@ export function exportRegex(s?:customscript[]){
     alertNormal(language.successExport)
 }
 
+export function exportSingleRegex(script: customscript){
+    if(!script) return
+    const safeName = (script.comment || 'unnamed_script')
+        .trim()
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\s+/g, '_')
+        .slice(0, 64) || 'unnamed_script'
+    const data = Buffer.from(JSON.stringify({
+        type: 'regex',
+        data: [script]
+    }, null, 2), 'utf-8')
+    downloadFile(`${safeName}_regex.json`, data)
+    alertNormal(language.successExport)
+}
+
 export async function importRegex(o?:customscript[]):Promise<customscript[]>{
     o = o ?? []
     const filedata = (await selectSingleFile(['json'])).data

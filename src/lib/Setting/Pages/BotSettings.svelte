@@ -24,6 +24,7 @@
     import { getOpenRouterModels, toModelGridItem as orToGridItem } from "src/ts/model/openrouter";
     import { getNanoGPTModels, getNanoGPTSubscriptionModels, toModelGridItem as ngToGridItem } from "src/ts/model/nanogpt";
     import { getOllamaModels } from "src/ts/model/ollama";
+    import { RefreshCwIcon } from "@lucide/svelte";
     import ModelGrid from "src/lib/UI/ModelGrid.svelte";
     import NanoGPTDashboard from "src/lib/UI/NanoGPTDashboard.svelte";
     import NanoGPTProviderPicker from "src/lib/UI/NanoGPTProviderPicker.svelte";
@@ -136,6 +137,7 @@
 
     let usesOllamaLocal = $derived(DBState.db.aiModel === 'ollama-hosted' || DBState.db.subModel === 'ollama-hosted')
     let usesOllamaCloud = $derived(DBState.db.aiModel === 'ollama-cloud' || DBState.db.subModel === 'ollama-cloud')
+    let ollamaRefreshKey = $state(0)
 </script>
 <h2 class="mb-2 text-2xl font-bold mt-2">{language.chatBot}</h2>
 
@@ -300,7 +302,19 @@
         {/if}
 
         {#if usesOllamaCloud}
-        <span class="text-textcolor mt-4">Ollama {language.model}</span>
+        <div class="flex items-center justify-between mt-4">
+            <span class="text-textcolor">Ollama {language.model}</span>
+            {#if DBState.db.ollamaInputMode !== 'manual'}
+                <button
+                    type="button"
+                    class="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-darkborderc bg-darkbg text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
+                    onclick={() => { ollamaRefreshKey += 1 }}
+                >
+                    <RefreshCwIcon size={12} />
+                    <span>목록 새로고침</span>
+                </button>
+            {/if}
+        </div>
         <SegmentedControl
             bind:value={DBState.db.ollamaInputMode}
             options={[
@@ -313,19 +327,24 @@
         {#if DBState.db.ollamaInputMode === 'manual'}
             <TextInput marginBottom={false} size={"sm"} bind:value={DBState.db.ollamaCloudModel} placeholder="Model" oninput={() => DBState.db.ollamaCloudModelName = ''} />
         {:else}
-            {#await getOllamaModels(DBState.db.ollamaURL, 'cloud', DBState.db.ollamaApiKey)}
-                <ModelGrid bind:value={DBState.db.ollamaCloudModel} loading={true} />
-            {:then cloudModels}
-                <ModelGrid
-                    bind:value={DBState.db.ollamaCloudModel}
-                    items={cloudModels ?? []}
-                    selectedLabelOverride={DBState.db.ollamaCloudModel ? `Cloud / ${DBState.db.ollamaCloudModelName || DBState.db.ollamaCloudModel}` : undefined}
-                    onselect={(_id, name) => {
-                        DBState.db.ollamaModelSource = 'cloud'
-                        DBState.db.ollamaCloudModelName = name
-                    }}
-                />
-            {/await}
+            {#key ollamaRefreshKey}
+                {#await getOllamaModels(DBState.db.ollamaURL, 'cloud', DBState.db.ollamaApiKey)}
+                    <ModelGrid bind:value={DBState.db.ollamaCloudModel} loading={true} />
+                {:then cloudModels}
+                    <ModelGrid
+                        bind:value={DBState.db.ollamaCloudModel}
+                        items={cloudModels ?? []}
+                        selectedLabelOverride={DBState.db.ollamaCloudModel ? `Cloud / ${DBState.db.ollamaCloudModelName || DBState.db.ollamaCloudModel}` : undefined}
+                        onselect={(_id, name) => {
+                            DBState.db.ollamaModelSource = 'cloud'
+                            DBState.db.ollamaCloudModelName = name
+                        }}
+                    />
+                    {#if !cloudModels || cloudModels.length === 0}
+                        <span class="text-xs text-amber-400">모델 목록을 불러오지 못했습니다. 네트워크 상태를 확인하거나 "목록 새로고침"을 눌러 다시 시도하세요.</span>
+                    {/if}
+                {/await}
+            {/key}
         {/if}
 
             <span class="text-textcolor mt-4">Ollama {language.apiKey}</span>

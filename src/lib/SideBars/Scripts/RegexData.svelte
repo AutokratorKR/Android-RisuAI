@@ -1,6 +1,7 @@
 <script lang="ts">
-    import { Maximize2Icon, XIcon } from "@lucide/svelte";
+    import { CheckIcon, CopyIcon, DownloadIcon, EraserIcon, Maximize2Icon, XIcon } from "@lucide/svelte";
     import { openFullscreenEditor } from "src/ts/gui/fullscreenEditorStore.svelte";
+    import { exportSingleRegex } from "src/ts/process/scripts";
     import { language } from "src/lang";
     import { ReloadGUIPointer } from "src/ts/stores.svelte";
     import { alertConfirm } from "src/ts/alert";
@@ -80,6 +81,34 @@ interface Props {
     ]
 
     let open = $state(false)
+    let copiedIn = $state(false)
+    async function copyRegexIn() {
+        const text = value.in ?? ''
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text)
+            } else {
+                const ta = document.createElement('textarea')
+                ta.value = text
+                ta.style.position = 'fixed'
+                ta.style.opacity = '0'
+                document.body.appendChild(ta)
+                ta.focus()
+                ta.select()
+                document.execCommand('copy')
+                document.body.removeChild(ta)
+            }
+            copiedIn = true
+            setTimeout(() => { copiedIn = false }, 1500)
+        } catch {}
+    }
+    async function clearRegexIn() {
+        if (!value.in) return
+        if (await alertConfirm('이 입력란의 내용을 모두 지울까요?')) {
+            value.in = ''
+            $ReloadGUIPointer += 1
+        }
+    }
 </script>
 
 <div class="w-full flex flex-col pt-2 mt-2 border-t border-t-selected first:pt-0 first:mt-0 first:border-0" data-risu-idx={idx}>
@@ -94,6 +123,17 @@ interface Props {
             }
         }}>
             <span>{value.comment.length === 0 ? 'Unnamed Script' : value.comment}</span>
+        </button>
+        <button
+            class="valuer mr-1"
+            title="이 정규식 스크립트 개별 다운로드"
+            aria-label="이 정규식 스크립트 개별 다운로드"
+            onclick={(e) => {
+                e.stopPropagation()
+                exportSingleRegex($state.snapshot(value))
+            }}
+        >
+            <DownloadIcon size={18} />
         </button>
         <button class="valuer" onclick={async () => {
             const d = await alertConfirm(language.removeConfirm + value.comment)
@@ -126,24 +166,47 @@ interface Props {
             </SelectInput>
             <div class="flex items-center justify-between mt-6">
                 <span class="text-textcolor">IN:</span>
-                <button
-                    type="button"
-                    class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-textcolor hover:border-blue-500"
-                    title="정규식 IN 큰 화면으로 편집"
-                    onclick={() => {
-                        openFullscreenEditor({
-                            title: `${value.comment || language.regexScript} (IN)`,
-                            value: value.in ?? '',
-                            language: 'regex',
-                            onApply: (nextVal) => {
-                                value.in = nextVal
-                                $ReloadGUIPointer += 1
-                            }
-                        })
-                    }}
-                >
-                    <Maximize2Icon size={13} />
-                </button>
+                <div class="flex items-center gap-1">
+                    <button
+                        type="button"
+                        class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-textcolor hover:border-blue-500"
+                        title={copiedIn ? '복사됨' : 'IN 복사'}
+                        onclick={copyRegexIn}
+                    >
+                        {#if copiedIn}
+                            <CheckIcon size={13} class="text-green-400" />
+                        {:else}
+                            <CopyIcon size={13} />
+                        {/if}
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-red-400 hover:border-red-500/70 disabled:opacity-35"
+                        disabled={!value.in}
+                        title="IN 비우기"
+                        onclick={clearRegexIn}
+                    >
+                        <EraserIcon size={13} />
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-textcolor hover:border-blue-500"
+                        title="정규식 IN 큰 화면으로 편집"
+                        onclick={() => {
+                            openFullscreenEditor({
+                                title: `${value.comment || language.regexScript} (IN)`,
+                                value: value.in ?? '',
+                                language: 'regex',
+                                onApply: (nextVal) => {
+                                    value.in = nextVal
+                                    $ReloadGUIPointer += 1
+                                }
+                            })
+                        }}
+                    >
+                        <Maximize2Icon size={13} />
+                    </button>
+                </div>
             </div>
             <TextInput size="sm" bind:value={value.in} />
             <span class="text-textcolor mt-6">OUT:</span>
