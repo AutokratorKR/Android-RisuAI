@@ -12,9 +12,9 @@
 ### 1. 원작자 존중 · 출처 명시 및 비공식 포크 안내
 `Android RisuAI`는 **Kwaroran 및 RisuAI 커뮤니티 기여자분들**이 개발한 오픈소스 프로젝트 [RisuAI](https://github.com/kwaroran/RisuAI)(GNU GPL v3.0)의 방대한 핵심 엔진과 기반 위에 안드로이드 모바일 사용성을 더해 빌드한 **비공식 포크**입니다. 훌륭한 소프트웨어를 자유 소프트웨어로 공개해 주신 원작자 Kwaroran님과 모든 기여자분들께 깊은 존경과 감사를 표합니다.
 
-또한 모바일 환경에서의 편의를 높여 주는 주요 UX 구성(고아 미디어·데이터 정리, 채팅 일괄 삭제, 디스플레이 테마/CSS 프리셋 및 화면 분리, 챗봇 설정 화면 분리, 추가 에셋 갤러리 뷰어 등)은 오픈소스 프로젝트 [PocketRisu](https://github.com/PocketRisu/PocketRisu)(GNU GPL v3.0)의 뛰어난 설계와 아이디어에서 깊은 영감을 받아 참고·구현하였습니다. 모바일 리스 생태계를 발전시켜 주신 **PocketRisu 제작자 및 기여자분들**께도 진심으로 감사드립니다.
+또한 모바일 환경에서의 편의를 높여 주는 주요 UX 구성(고아 미디어·데이터 정리, 채팅 일괄 삭제, 디스플레이 테마/CSS 프리셋 및 화면 분리, 챗봇 설정 화면 분리, 추가 에셋 갤러리 뷰어, 사이드바 격자 버튼 및 터치 드래그 등)은 오픈소스 프로젝트 [PocketRisu](https://github.com/PocketRisu/PocketRisu)(GNU GPL v3.0)의 뛰어난 설계와 아이디어에서 깊은 영감을 받아 참고·구현하였으며, 안드로이드 네이티브 SQLite 기반 저장소 구조 및 최적화 방향은 [해적리스(HaejeokRisuai)](https://github.com/nevaeh5379/HaejeokRisuai)의 아이디어를 참고하였습니다. 생태계를 발전시켜 주신 **PocketRisu 및 HaejeokRisuai 제작자·기여자분들**께도 진심으로 감사드립니다.
 
-본 포크는 원본 프로젝트의 권리와 공로를 전적으로 존중하며, 원본 RisuAI(Kwaroran / Sionyw) 또는 PocketRisu와 공식적인 제휴·보증 관계가 없는 독립 배포판입니다. 원작자분들께 불필요한 부담이 가지 않도록, 본 앱의 안드로이드 패키징 및 수정 기능과 관련된 오류나 문의는 원본 프로젝트가 아닌 본 포크 저장소로 전달해 주시기 바랍니다. 원본 RisuAI와 PocketRisu 공식 프로젝트에도 많은 관심과 응원을 부탁드립니다.
+본 포크는 원본 프로젝트의 권리와 공로를 전적으로 존중하며, 원본 RisuAI(Kwaroran / Sionyw), PocketRisu, 또는 HaejeokRisuai와 공식적인 제휴·보증 관계가 없는 독립 배포판입니다. 원작자분들께 불필요한 부담이 가지 않도록, 본 앱의 안드로이드 패키징 및 수정 기능과 관련된 오류나 문의는 원본 프로젝트가 아닌 본 포크 저장소로 전달해 주시기 바랍니다. 원본 프로젝트들에도 많은 관심과 응원을 부탁드립니다.
 
 ### 2. 오픈소스 라이선스 (GNU GPL v3.0) 및 아이콘 출처
 `Android RisuAI`는 원작자의 라이선스 정신을 존중하여 원본 프로젝트와 동일하게 **GNU General Public License v3.0 (GPL-3.0)** 라이선스로 배포되며, 수정된 전체 소스코드가 함께 공개됩니다. 라이선스 전문은 저장소의 [`LICENSE`](./LICENSE) 파일에서 확인할 수 있습니다.
@@ -41,9 +41,9 @@ GNU GPL v3.0 제15조 및 제16조에 따라 본 소프트웨어는 어떠한 �
 ### 1. Upstream Attribution, Respect & Unofficial Fork Notice
 `Android RisuAI` is an **unofficial Android fork** built upon the core engine and foundation of [RisuAI](https://github.com/kwaroran/RisuAI) (GNU GPL v3.0), created by **Kwaroran and the RisuAI contributors**. We express our sincere gratitude and respect to Kwaroran and all upstream contributors for creating and sharing RisuAI as free open-source software.
 
-Key mobile UX workflows in this fork — including orphan media/data cleanup, bulk message deletion, display theme/CSS presets and split display settings, split chat-bot settings, and the additional assets gallery viewer — were deeply inspired by the thoughtful design of [PocketRisu](https://github.com/PocketRisu/PocketRisu) (GNU GPL v3.0). We are equally grateful to the **PocketRisu creators and contributors** for pioneering these mobile experiences.
+Key mobile UX workflows in this fork — including orphan media/data cleanup, bulk message deletion, display theme/CSS presets and split display settings, split chat-bot settings, the additional assets gallery viewer, pinned grid button, and touch drag-and-drop — were deeply inspired by the thoughtful design of [PocketRisu](https://github.com/PocketRisu/PocketRisu) (GNU GPL v3.0), and the native SQLite-backed storage optimization direction was inspired by [HaejeokRisuai](https://github.com/nevaeh5379/HaejeokRisuai). We are equally grateful to the **PocketRisu and HaejeokRisuai creators and contributors** for pioneering these improvements.
 
-This fork fully respects the authorship and contributions of both upstream projects and is not officially affiliated with, endorsed by, or maintained by Kwaroran, Sionyw, or the PocketRisu team. To avoid burdening upstream maintainers, please report issues related to Android packaging or fork modifications to this fork's repository rather than upstream. We encourage users to visit, star, and support both original RisuAI and PocketRisu.
+This fork fully respects the authorship and contributions of all upstream and referenced projects and is not officially affiliated with, endorsed by, or maintained by Kwaroran, Sionyw, PocketRisu, or HaejeokRisuai. To avoid burdening their maintainers, please report issues related to Android packaging or fork modifications to this fork's repository rather than upstream. We encourage users to visit, star, and support the original projects.
 
 ### 2. Open-Source License (GNU GPL v3.0) & Icon Attribution
 In full respect of the upstream license, `Android RisuAI` is distributed under the **GNU General Public License v3.0 (GPL-3.0)** with its complete corresponding modified source code made publicly available. See [`LICENSE`](./LICENSE) for the full text.
