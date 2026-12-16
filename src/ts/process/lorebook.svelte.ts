@@ -769,3 +769,43 @@ export async function exportLoreBook(mode:'global'|'local'|'sglobal'){
         alertError(error)
     }
 }
+
+export async function exportSingleLoreBook(book: loreBook, allLoreBooks?: loreBook[]){
+    try {
+        if(!book) return
+        const items: loreBook[] = []
+        if (book.mode === 'folder') {
+            items.push({ ...book })
+            if (Array.isArray(allLoreBooks)) {
+                for (const entry of allLoreBooks) {
+                    if (entry && entry.folder === book.key) {
+                        items.push({ ...entry })
+                    }
+                }
+            }
+        } else {
+            const singleCopy: loreBook = { ...book }
+            // Detach folder id for standalone single-entry export so importing into another character doesn't hide it
+            delete singleCopy.folder
+            items.push(singleCopy)
+        }
+
+        const rawName = book.comment || book.key || (book.mode === 'folder' ? 'lorebook_folder' : 'lorebook_entry')
+        const safeName = rawName
+            .trim()
+            .replace(/[\\/:*?"<>|]/g, '_')
+            .replace(/\s+/g, '_')
+            .slice(0, 64) || 'lorebook_entry'
+
+        const payload = Buffer.from(JSON.stringify({
+            type: 'risu',
+            ver: 1,
+            data: items
+        }, null, 2), 'utf-8')
+
+        await downloadFile(`${safeName}_lorebook.json`, payload)
+        alertNormal(language.successExport)
+    } catch (error) {
+        alertError(error)
+    }
+}

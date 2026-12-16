@@ -1,14 +1,16 @@
 <script lang="ts">
     import { onDestroy, onMount, tick } from 'svelte';
     import {
+        CheckIcon,
         ChevronLeftIcon,
         ChevronRightIcon,
         CopyIcon,
         DownloadIcon,
+        PencilIcon,
         SearchIcon,
         XIcon,
     } from '@lucide/svelte';
-    import { assetViewerStore, closeAssetViewer } from 'src/ts/gui/assetViewerStore.svelte';
+    import { assetViewerStore, closeAssetViewer, renameAssetInViewer } from 'src/ts/gui/assetViewerStore.svelte';
     import { downloadFile, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
     import { alertNormal } from 'src/ts/alert';
     import { language } from 'src/lang';
@@ -18,6 +20,13 @@
     let resolvedUrls = $state<string[]>([]);
     let carouselEl: HTMLDivElement | null = $state(null);
     let scrollRaf = 0;
+    // Lock scroll-listener feedback while jumping programmatically so it never overwrites activeIdx
+    let ignoreScrollUntil = 0;
+
+    // Inline asset rename state inside preview lightbox
+    let editingName = $state(false);
+    let editNameDraft = $state('');
+    let renameInputEl: HTMLInputElement | null = $state(null);
 
     $effect(() => {
         const items = assetViewerStore.items;
@@ -53,46 +62,106 @@
     let hasPrev = $derived(activeIdx > 0);
     let hasNext = $derived(activeIdx >= 0 && activeIdx < filteredItems.length - 1);
 
-    function scrollToSlide(index: number) {
+    function openLightboxAt(idx: number) {
+        if (idx < 0 || idx >= filteredItems.length) return;
+        editingName = false;
+        ignoreScrollUntil = performance.now() + 450;
+        activeIdx = idx;
+    }
+
+    function scrollToSlide(index: number, smooth = true) {
         if (!carouselEl || index < 0 || index >= filteredItems.length) return;
+        editingName = false;
         activeIdx = index;
-        carouselEl.scrollLeft = index * carouselEl.clientWidth;
+        ignoreScrollUntil = performance.now() + (smooth ? 550 : 250);
+        const left = index * carouselEl.clientWidth;
+        if (smooth && typeof carouselEl.scrollTo === 'function') {
+            carouselEl.scrollTo({ left, behavior: 'smooth' });
+        } else {
+            carouselEl.scrollLeft = left;
+        }
     }
 
     function stepSlide(delta: number) {
-        scrollToSlide(activeIdx + delta);
+        scrollToSlide(activeIdx + delta, true);
     }
 
     function handleCarouselScroll() {
+        if (performance.now() < ignoreScrollUntil) return;
         if (scrollRaf) return;
         scrollRaf = requestAnimationFrame(() => {
             scrollRaf = 0;
+            if (performance.now() < ignoreScrollUntil) return;
             if (!carouselEl || !carouselEl.clientWidth) return;
             const next = Math.round(carouselEl.scrollLeft / carouselEl.clientWidth);
             if (next >= 0 && next < filteredItems.length && next !== activeIdx) {
+                editingName = false;
                 activeIdx = next;
             }
         });
     }
 
+    // Whenever lightbox opens or carouselEl mounts, jump instantaneously to exact activeIdx
     $effect(() => {
         if (activeIdx >= 0 && carouselEl) {
             const targetIdx = activeIdx;
+            ignoreScrollUntil = performance.now() + 350;
             tick().then(() => {
-                if (carouselEl && carouselEl.clientWidth > 0) {
-                    const expected = targetIdx * carouselEl.clientWidth;
-                    if (Math.abs(carouselEl.scrollLeft - expected) > 4) {
-                        carouselEl.scrollLeft = expected;
+                requestAnimationFrame(() => {
+                    if (carouselEl && carouselEl.clientWidth > 0) {
+                        const expected = targetIdx * carouselEl.clientWidth;
+                        if (Math.abs(carouselEl.scrollLeft - expected) > 2) {
+                            carouselEl.scrollLeft = expected;
+                        }
                     }
-                }
+                });
             });
         }
     });
 
+    function startRename() {
+        if (!activeItem || !assetViewerStore.onRename) return;
+        editNameDraft = activeItem.name;
+        editingName = true;
+        tick().then(() => {
+            renameInputEl?.focus();
+            renameInputEl?.select();
+        });
+    }
+
+    function commitRename() {
+        if (!activeItem) {
+            editingName = false;
+            return;
+        }
+        const trimmed = editNameDraft.trim();
+        if (trimmed && trimmed !== activeItem.name) {
+            renameAssetInViewer(activeItem.origIndex, trimmed);
+            alertNormal(`에셋 이름이 "${trimmed}"(으)로 변경되었습니다.`);
+        }
+        editingName = false;
+    }
+
+    function cancelRename() {
+        editingName = false;
+    }
+
     async function copyAssetSyntax(name: string) {
         const tag = `{{img::${name}}}`;
         try {
-            await navigator.clipboard.writeText(tag);
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(tag);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = tag;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
             alertNormal(`${tag} 복사됨`);
         } catch {}
     }
@@ -110,6 +179,13 @@
 
     function handleKeydown(e: KeyboardEvent) {
         if (!assetViewerStore.open) return;
+        if (editingName) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelRename();
+            }
+            return;
+        }
         if (e.key === 'Escape') {
             if (activeIdx >= 0) {
                 activeIdx = -1;
@@ -176,7 +252,7 @@
                     <button
                         type="button"
                         class="group flex flex-col justify-start items-stretch rounded-lg overflow-hidden border border-white/15 bg-white/5 hover:border-blue-400 transition-colors text-left"
-                        onclick={() => (activeIdx = idx)}
+                        onclick={() => openLightboxAt(idx)}
                     >
                         <div class="w-full aspect-square bg-black/50 flex items-start justify-center overflow-hidden relative">
                             {#if resolvedUrls[item.origIndex]}
@@ -221,40 +297,95 @@
         <!-- Lightbox Header -->
         <div class="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-white/15 bg-black/80 shrink-0">
             <div class="flex flex-col min-w-0 grow">
-                <span class="text-sm font-semibold truncate">{activeItem.name}</span>
+                {#if editingName}
+                    <div class="flex items-center gap-1.5">
+                        <input
+                            bind:this={renameInputEl}
+                            type="text"
+                            bind:value={editNameDraft}
+                            placeholder="에셋 이름 입력"
+                            class="w-full min-w-0 bg-white/15 border border-blue-400 rounded px-2 py-1 text-sm text-white focus:outline-hidden"
+                            onkeydown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitRename();
+                                } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    cancelRename();
+                                }
+                            }}
+                        />
+                        <button
+                            type="button"
+                            class="p-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white shrink-0"
+                            title="이름 저장"
+                            onclick={commitRename}
+                        >
+                            <CheckIcon size={15} />
+                        </button>
+                        <button
+                            type="button"
+                            class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white shrink-0"
+                            title="취소"
+                            onclick={cancelRename}
+                        >
+                            <XIcon size={15} />
+                        </button>
+                    </div>
+                {:else}
+                    <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="text-sm font-semibold truncate">{activeItem.name}</span>
+                        {#if assetViewerStore.onRename}
+                            <button
+                                type="button"
+                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 text-white/80 hover:text-white shrink-0 transition-colors"
+                                title="에셋 이름 변경"
+                                aria-label="에셋 이름 변경"
+                                onclick={startRename}
+                            >
+                                <PencilIcon size={12} />
+                            </button>
+                        {/if}
+                    </div>
+                {/if}
                 <span class="text-xs text-white/60 tabular-nums">{activeIdx + 1} / {filteredItems.length}</span>
             </div>
 
-            <div class="flex items-center gap-1.5 shrink-0">
-                <button
-                    type="button"
-                    class="flex items-center gap-1 px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs text-white"
-                    title="이미지 태그 복사"
-                    onclick={() => copyAssetSyntax(activeItem.name)}
-                >
-                    <CopyIcon size={14} />
-                    <span class="hidden sm:inline">태그 복사</span>
-                </button>
-                <button
-                    type="button"
-                    class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
-                    title="다운로드"
-                    onclick={() => saveAssetToDownloads(activeItem)}
-                >
-                    <DownloadIcon size={16} />
-                </button>
-                <button
-                    type="button"
-                    class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
-                    title="목록으로 돌아가기"
-                    onclick={() => (activeIdx = -1)}
-                >
-                    <XIcon size={18} />
-                </button>
-            </div>
+            {#if !editingName}
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                        type="button"
+                        class="flex items-center gap-1 px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs text-white"
+                        title="이미지 태그 복사"
+                        onclick={() => copyAssetSyntax(activeItem.name)}
+                    >
+                        <CopyIcon size={14} />
+                        <span class="hidden sm:inline">태그 복사</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
+                        title="다운로드"
+                        onclick={() => saveAssetToDownloads(activeItem)}
+                    >
+                        <DownloadIcon size={16} />
+                    </button>
+                    <button
+                        type="button"
+                        class="p-1.5 rounded bg-white/10 hover:bg-white/20 text-white"
+                        title="목록으로 돌아가기"
+                        onclick={() => {
+                            editingName = false;
+                            activeIdx = -1;
+                        }}
+                    >
+                        <XIcon size={18} />
+                    </button>
+                </div>
+            {/if}
         </div>
 
-        <!-- Swipeable Carousel -->
+        <!-- Swipeable Carousel (NO scroll-smooth class so programmatic jump lands instantaneously!) -->
         <div class="relative flex-1 min-h-0 flex items-center">
             {#if hasPrev}
                 <button
@@ -269,7 +400,7 @@
 
             <div
                 bind:this={carouselEl}
-                class="w-full h-full flex overflow-x-auto snap-x snap-mandatory scroll-smooth"
+                class="w-full h-full flex overflow-x-auto snap-x snap-mandatory"
                 onscroll={handleCarouselScroll}
             >
                 {#each filteredItems as item, idx (item.origIndex)}

@@ -1,5 +1,6 @@
 <script lang="ts">
-    import { XIcon, LinkIcon, SunIcon, BookCopyIcon, FolderIcon, FolderOpen, PlusIcon } from "@lucide/svelte";
+    import { XIcon, LinkIcon, SunIcon, BookCopyIcon, FolderIcon, FolderOpen, PlusIcon, DownloadIcon } from "@lucide/svelte";
+    import { exportSingleLoreBook } from "src/ts/process/lorebook.svelte";
     import { v4 } from "uuid";
     import { language } from "../../../lang";
     import { getCurrentCharacter, getCurrentChat, type loreBook } from "../../../ts/storage/database.svelte";
@@ -151,6 +152,20 @@
             {:else}
                 <LinkIcon size={20} />
             {/if}
+        </button>
+        <button
+            class="valuer mr-1 text-textcolor2 hover:text-green-500"
+            title={value.mode === 'folder' ? '이 로어북 폴더 다운로드' : '이 로어북 개별 다운로드'}
+            aria-label="로어북 개별 다운로드"
+            onclick={(e) => {
+                e.stopPropagation();
+                exportSingleLoreBook(
+                    $state.snapshot(value),
+                    externalLoreBooks ? $state.snapshot(externalLoreBooks) : undefined
+                );
+            }}
+        >
+            <DownloadIcon size={18} />
         </button>
         <button class="valuer" onclick={async () => {
             let shouldRemove = true;

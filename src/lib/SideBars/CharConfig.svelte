@@ -600,7 +600,12 @@
                     className="mb-2 flex items-center justify-center gap-2"
                     onclick={() => {
                         const ch = DBState.db.characters[$selectedCharID] as character;
-                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets);
+                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets, undefined, (rawIdx, newName) => {
+                            if (ch.additionalAssets?.[rawIdx]) {
+                                ch.additionalAssets[rawIdx][0] = newName;
+                                ch.additionalAssets = ch.additionalAssets;
+                            }
+                        });
                     }}
                 >
                     <ImageIcon size={16} />
@@ -666,7 +671,12 @@
                                                     title="크게 보기"
                                                     onclick={() => {
                                                         const ch = DBState.db.characters[$selectedCharID] as character;
-                                                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets, assets[1]);
+                                                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets, i, (rawIdx, newName) => {
+                                                            if (ch.additionalAssets?.[rawIdx]) {
+                                                                ch.additionalAssets[rawIdx][0] = newName;
+                                                                ch.additionalAssets = ch.additionalAssets;
+                                                            }
+                                                        });
                                                     }}
                                                 >
                                                     <img src={assetFilePath[i]} class="block w-16 h-16 rounded-md object-cover object-top" alt={assets[0]}/>

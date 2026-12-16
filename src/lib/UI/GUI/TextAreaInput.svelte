@@ -1,5 +1,5 @@
 <div 
-    class={"border border-darkborderc relative n-scroll focus-within:border-borderc rounded-md shadow-xs text-textcolor bg-transparent focus-within:ring-borderc focus-within:ring-2 focus-within:outline-hidden transition-colors duration-200 z-20 focus-within:z-40" + ((className) ? (' ' + className) : '')} 
+    class={"border border-darkborderc relative n-scroll flex flex-col overflow-hidden focus-within:border-borderc rounded-md shadow-xs text-textcolor bg-transparent focus-within:ring-borderc focus-within:ring-2 focus-within:outline-hidden transition-colors duration-200 z-20 focus-within:z-40" + ((className) ? (' ' + className) : '')} 
     class:text-sm={size === 'sm' || (size === 'default' && $textAreaTextSize === 1)}
     class:text-md={size === 'md' || (size === 'default' && $textAreaTextSize === 2)}
     class:text-lg={size === 'lg' || (size === 'default' && $textAreaTextSize === 3)}
@@ -38,6 +38,43 @@
         hideAutoComplete()
     }}
 >
+    {#if expandable && height !== '20'}
+        <div class="shrink-0 flex items-center justify-end gap-1 px-1.5 py-1 border-b border-darkborderc/80 bg-darkbg/60 z-60">
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/90 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
+                title={copied ? '복사됨' : '내용 복사'}
+                aria-label="내용 복사"
+                onclick={copyFieldValue}
+            >
+                {#if copied}
+                    <CheckIcon size={13} class="text-green-400" />
+                {:else}
+                    <CopyIcon size={13} />
+                {/if}
+            </button>
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/90 border border-darkborderc/80 text-textcolor2 hover:text-red-400 hover:border-red-500/70 transition-colors disabled:opacity-35"
+                disabled={!value}
+                title="입력란 비우기"
+                aria-label="입력란 비우기"
+                onclick={clearFieldValue}
+            >
+                <EraserIcon size={13} />
+            </button>
+            <button
+                type="button"
+                class="p-1 rounded bg-darkbg/90 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
+                title="큰 화면으로 편집 (줄 번호 · 찾기)"
+                aria-label="큰 화면으로 편집"
+                onclick={openLargeEditor}
+            >
+                <Maximize2Icon size={13} />
+            </button>
+        </div>
+    {/if}
+    <div class="relative flex-1 min-h-0 w-full">
     {#if !highlight || $disableHighlight}
         <textarea
             class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto"
@@ -135,42 +172,7 @@
             }}>{content}</button>
         {/each}
     </div>
-    {#if expandable && height !== '20'}
-        <div class="absolute top-1.5 right-1.5 z-60 flex items-center gap-1">
-            <button
-                type="button"
-                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
-                title={copied ? '복사됨' : '내용 복사'}
-                aria-label="내용 복사"
-                onclick={copyFieldValue}
-            >
-                {#if copied}
-                    <CheckIcon size={13} class="text-green-400" />
-                {:else}
-                    <CopyIcon size={13} />
-                {/if}
-            </button>
-            <button
-                type="button"
-                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-red-400 hover:border-red-500/70 transition-colors disabled:opacity-35"
-                disabled={!value}
-                title="입력란 비우기"
-                aria-label="입력란 비우기"
-                onclick={clearFieldValue}
-            >
-                <EraserIcon size={13} />
-            </button>
-            <button
-                type="button"
-                class="p-1 rounded bg-darkbg/85 border border-darkborderc/80 text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
-                title="큰 화면으로 편집 (줄 번호 · 찾기)"
-                aria-label="큰 화면으로 편집"
-                onclick={openLargeEditor}
-            >
-                <Maximize2Icon size={13} />
-            </button>
-        </div>
-    {/if}
+    </div>
 </div>
 <script lang="ts">
     import { CheckIcon, CopyIcon, EraserIcon, Maximize2Icon } from '@lucide/svelte';
