@@ -320,7 +320,7 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
     else {
         let form = `assets/${id}.${fileExtension}`
         const replacer = await forageStorage.setItem(form, data)
-        if (isCapacitor && !replacer) {
+        if (isCapacitor && !replacer && !forageStorage.isCapacitorSqlite) {
             void mirrorCapacitorAsset(form, data)
         }
         if (replacer) {
@@ -358,6 +358,25 @@ export let saving = $state({
 export let requiresFullEncoderReload = $state({
     state: false
 })
+
+let notifyDbChangedHook: ((chaId?: string) => void) | null = null
+
+export function markDbChanged(chaId?: string) {
+    if (notifyDbChangedHook) {
+        notifyDbChangedHook(chaId)
+    }
+}
+
+function hashBytesFnv1a(data: Uint8Array): number {
+    let hash = 0x811c9dc5
+    const len = data.length
+    for (let i = 0; i < len; i++) {
+        hash ^= data[i]
+        hash = Math.imul(hash, 0x01000193)
+    }
+    return hash >>> 0
+}
+
 export async function saveDb() {
     let changed = false
     syncDrive()
@@ -391,7 +410,9 @@ export async function saveDb() {
         pluginCustomStorage: false
     }
 
-    let encoder = new RisuSaveEncoder()
+    // On Android native SQLite WAL storage, skip redundant per-block IndexedDB cache writes
+    // (database.bin is written atomically and backed up cleanly without IndexedDB thrash)
+    let encoder = new RisuSaveEncoder({ cache: !isCapacitor })
     await encoder.init(getDatabase(), {
         compression: forageStorage.isAccount,
         kv: saveKV
@@ -401,7 +422,7 @@ export async function saveDb() {
 
         let selIdState = $state(0)
 
-        const debounceTime = 500; // 500 milliseconds
+        const debounceTime = isCapacitor ? 1200 : 500;
         let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 
         selectedCharID.subscribe((v) => {
@@ -413,8 +434,35 @@ export async function saveDb() {
                 clearTimeout(saveTimeout);
             }
             saveTimeout = setTimeout(() => {
+                saveTimeout = null;
                 changed = true;
             }, debounceTime);
+        }
+
+        function flushPendingSaveNow() {
+            if (saveTimeout) {
+                clearTimeout(saveTimeout);
+                saveTimeout = null;
+                changed = true;
+            }
+        }
+
+        notifyDbChangedHook = (chaId?: string) => {
+            if (chaId && changeTracker.character[0] !== chaId) {
+                changeTracker.character.unshift(chaId)
+            }
+            saveTimeoutExecute()
+        }
+
+        if (isCapacitor && typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') {
+                    flushPendingSaveNow()
+                }
+            })
+            window.addEventListener('pagehide', () => {
+                flushPendingSaveNow()
+            })
         }
 
         $effect(() => {
@@ -452,21 +500,48 @@ export async function saveDb() {
                     $state.snapshot(DBState.db[key])
                 }
             }
-            if (DBState?.db?.characters?.[selIdState]) {
-                for (const key in DBState.db.characters[selIdState]) {
+            const activeChar = DBState?.db?.characters?.[selIdState]
+            if (activeChar) {
+                for (const key in activeChar) {
                     if (key !== 'chats') {
-                        $state.snapshot(DBState.db.characters[selIdState][key])
+                        $state.snapshot(activeChar[key])
                     }
                 }
-                $state.snapshot(DBState.db.characters[selIdState].chats)
-                if (changeTracker.character[0] !== DBState.db.characters[selIdState]?.chaId) {
-                    changeTracker.character.unshift(DBState.db.characters[selIdState]?.chaId)
+                if (isCapacitor && Array.isArray(activeChar.chats)) {
+                    // Track lightweight metadata for all chats and deep-snapshot ONLY the active chat
+                    // (avoids cloning 20+ inactive chats on every keystroke or streaming token)
+                    const chats = activeChar.chats
+                    chats.length
+                    for (let ci = 0; ci < chats.length; ci++) {
+                        const c = chats[ci]
+                        if (c) {
+                            c.id
+                            c.name
+                            c.folderId
+                            c.note
+                            c.lastDate
+                            c.message?.length
+                        }
+                    }
+                    const activeChat = chats[activeChar.chatPage]
+                    if (activeChat) {
+                        $state.snapshot(activeChat)
+                    }
+                } else {
+                    $state.snapshot(activeChar.chats)
                 }
+                if (changeTracker.character[0] !== activeChar?.chaId) {
+                    changeTracker.character.unshift(activeChar?.chaId)
+                }
+                const activeChatId = activeChar?.chats?.[activeChar?.chatPage]?.id
                 if (
-                    changeTracker.chat[0]?.[0] !== DBState.db.characters[selIdState]?.chaId ||
-                    changeTracker.chat[0]?.[1] !== DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id
+                    activeChatId &&
+                    (
+                        changeTracker.chat[0]?.[0] !== activeChar?.chaId ||
+                        changeTracker.chat[0]?.[1] !== activeChatId
+                    )
                 ) {
-                    changeTracker.chat.unshift([DBState.db.characters[selIdState]?.chaId, DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id])
+                    changeTracker.chat.unshift([activeChar?.chaId, activeChatId])
                 }
             }
             saveTimeoutExecute()
@@ -474,7 +549,10 @@ export async function saveDb() {
     })
 
     let savetrys = 0
-    let lastDbData = new Uint8Array(0)
+    let lastSavedLen = -1
+    let lastSavedHash = 0
+    let lastBackupAt = 0
+    const CAPACITOR_BACKUP_INTERVAL_MS = 60_000
     await sleep(1000)
     while (true) {
         //SaveKV is not reactive: it reports its own changes
@@ -489,13 +567,14 @@ export async function saveDb() {
         try {
 
             if (requiresFullEncoderReload.state) {
-                encoder = new RisuSaveEncoder()
+                encoder = new RisuSaveEncoder({ cache: !isCapacitor })
                 await encoder.init(getDatabase(), {
                     compression: forageStorage.isAccount,
                     skipRemoteSavingOnCharacters: false,
                     kv: saveKV
                 })
                 requiresFullEncoderReload.state = false
+                lastSavedLen = -1
             }
 
             let toSave = safeStructuredClone(changeTracker)
@@ -527,21 +606,43 @@ export async function saveDb() {
                 continue
             }
             const dbData = new Uint8Array(encoded)
+            const currentHash = hashBytesFnv1a(dbData)
+            const isIdenticalToLastSave = (
+                dbData.byteLength === lastSavedLen &&
+                currentHash === lastSavedHash &&
+                kvDirty.length === 0
+            )
+            if (isIdenticalToLastSave) {
+                savetrys = 0
+                saving.state = false
+                await sleep(500)
+                continue
+            }
+
             if (isTauri) {
                 await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
                 await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
             }
             else {
-
                 await forageStorage.setItem('database/database.bin', dbData)
                 if (!forageStorage.isAccount) {
-                    await forageStorage.setItem(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData)
+                    const now = Date.now()
+                    const shouldWriteBackup = !isCapacitor
+                        || lastBackupAt === 0
+                        || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
+                    if (shouldWriteBackup) {
+                        await forageStorage.setItem(`database/dbbackup-${(now / 100).toFixed()}.bin`, dbData)
+                        lastBackupAt = now
+                        await getDbBackups()
+                    }
                 }
                 if (forageStorage.isAccount) {
                     await sleep(3000)
                 }
             }
-            if (!forageStorage.isAccount) {
+            lastSavedLen = dbData.byteLength
+            lastSavedHash = currentHash
+            if (isTauri && !forageStorage.isAccount) {
                 await getDbBackups()
             }
             savetrys = 0
@@ -591,14 +692,16 @@ export async function getDbBackups() {
         return backups
     }
     else {
-        const keys = await forageStorage.keys()
+        const keys = await forageStorage.keysWithPrefix('database/dbbackup-')
+        const maxBackups = isCapacitor ? 8 : 20
 
         const backups = keys
             .filter(key => key.startsWith('database/dbbackup-'))
             .map(key => parseInt(key.slice(18, -4)))
+            .filter(ts => !Number.isNaN(ts))
             .sort((a, b) => b - a);
 
-        while (backups.length > 20) {
+        while (backups.length > maxBackups) {
             const last = backups.pop()
             await forageStorage.removeItem(`database/dbbackup-${last}.bin`)
         }
@@ -2281,7 +2384,7 @@ export async function loadInternalBackup() {
 
     const keys = isTauri ? (await readDir('database', { baseDir: BaseDirectory.AppData })).map((v) => {
         return v.name
-    }) : (await forageStorage.keys())
+    }) : (await forageStorage.keysWithPrefix('database/dbbackup-'))
     let internalBackups: string[] = []
     for (const key of keys) {
         if (key.includes('dbbackup-')) {

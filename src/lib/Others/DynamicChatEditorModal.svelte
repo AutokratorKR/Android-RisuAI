@@ -25,6 +25,7 @@
     import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
     import { openChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
     import { alertConfirm, alertNormal } from 'src/ts/alert';
+    import { markDbChanged } from 'src/ts/globalApi.svelte';
     import type { LogExportMessageItem } from 'src/ts/gui/chatLogExporter';
     import LineNumberTextArea, { type TextMatchRange } from './LineNumberTextArea.svelte';
 
@@ -494,6 +495,7 @@
         }
 
         $ReloadGUIPointer += 1;
+        markDbChanged(targetChar.chaId);
         dirty = false;
         alertNormal('다이나믹 편집 내용이 저장되었습니다.');
         closeDynamicChatEditor();

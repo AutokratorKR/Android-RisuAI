@@ -434,6 +434,7 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
     const allAssetItems: { key: string; bytes: number }[] = []
     const allRemoteItems: { key: string; bytes: number }[] = []
     const allArchiveItems: { key: string; bytes: number }[] = []
+    const sqliteSizeMap = new Map<string, number>()
 
     if (isTauri) {
         try {
@@ -484,36 +485,67 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
             }
         } catch {}
     } else if (!forageStorage.isAccount) {
-        const keys = await forageStorage.keys()
-        for (const key of keys) {
-            let size = 0
-            try {
-                const val = await forageStorage.getItem(key)
-                size = getValueByteLength(val)
-            } catch {}
+        const sqliteEntries = await forageStorage.listKeysWithSizes()
+        if (sqliteEntries) {
+            // Instant metadata-only scan via SQLite index (zero asset bytes loaded into RAM)
+            for (const { key, size } of sqliteEntries) {
+                sqliteSizeMap.set(key, size)
+                if (key === "database/database.bin") {
+                    summary.dbBytes += size
+                } else if (key.startsWith("database/dbbackup-")) {
+                    summary.backupsCount++
+                    summary.backupsBytes += size
+                } else if (key.startsWith("assets/")) {
+                    allAssetItems.push({ key, bytes: size })
+                    summary.assetsCount++
+                    summary.assetsBytes += size
+                } else if (key.startsWith("remotes/")) {
+                    allRemoteItems.push({ key, bytes: size })
+                    summary.remotesCount++
+                    summary.remotesBytes += size
+                } else if (key.startsWith("archive/") || key.startsWith("archive-meta/")) {
+                    allArchiveItems.push({ key, bytes: size })
+                    summary.otherCount++
+                    summary.otherBytes += size
+                } else if (key.startsWith("coldstorage/")) {
+                    // handled below via listColdStorageItems
+                } else {
+                    summary.otherCount++
+                    summary.otherBytes += size
+                }
+            }
+        } else {
+            const keys = await forageStorage.keys()
+            for (const key of keys) {
+                let size = 0
+                try {
+                    const val = await forageStorage.getItem(key)
+                    size = getValueByteLength(val)
+                } catch {}
 
-            if (key === "database/database.bin") {
-                summary.dbBytes += size
-            } else if (key.startsWith("database/dbbackup-")) {
-                summary.backupsCount++
-                summary.backupsBytes += size
-            } else if (key.startsWith("assets/")) {
-                allAssetItems.push({ key, bytes: size })
-                summary.assetsCount++
-                summary.assetsBytes += size
-            } else if (key.startsWith("remotes/")) {
-                allRemoteItems.push({ key, bytes: size })
-                summary.remotesCount++
-                summary.remotesBytes += size
-            } else if (key.startsWith("archive/") || key.startsWith("archive-meta/")) {
-                allArchiveItems.push({ key, bytes: size })
-                summary.otherCount++
-                summary.otherBytes += size
-            } else if (key.startsWith("coldstorage/")) {
-                // handled below via listColdStorageItems
-            } else {
-                summary.otherCount++
-                summary.otherBytes += size
+                if (key === "database/database.bin") {
+                    summary.dbBytes += size
+                } else if (key.startsWith("database/dbbackup-")) {
+                    summary.backupsCount++
+                    summary.backupsBytes += size
+                } else if (key.startsWith("assets/")) {
+                    allAssetItems.push({ key, bytes: size })
+                    summary.assetsCount++
+                    summary.assetsBytes += size
+                } else if (key.startsWith("remotes/")) {
+                    allRemoteItems.push({ key, bytes: size })
+                    summary.remotesCount++
+                    summary.remotesBytes += size
+                } else if (key.startsWith("archive/") || key.startsWith("archive-meta/")) {
+                    allArchiveItems.push({ key, bytes: size })
+                    summary.otherCount++
+                    summary.otherBytes += size
+                } else if (key.startsWith("coldstorage/")) {
+                    // handled below via listColdStorageItems
+                } else {
+                    summary.otherCount++
+                    summary.otherBytes += size
+                }
             }
         }
     }
@@ -613,7 +645,8 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
             ])
 
             for (const key of allColdKeys) {
-                const size = await getColdItemSize(key)
+                const cachedSize = sqliteSizeMap.get("coldstorage/" + key)
+                const size = cachedSize !== undefined ? cachedSize : await getColdItemSize(key)
                 summary.coldCount++
                 summary.coldBytes += size
                 if (dataSafe && !usedColdKeys.has(key)) {

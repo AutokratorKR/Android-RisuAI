@@ -146,6 +146,16 @@ export interface RisuNativePluginInterface {
     deleteCachedAsset(options: { key: string }): Promise<void>
     copyImageToClipboard(options: { dataBase64: string; fileName?: string }): Promise<{ ok: boolean }>
 
+    sqliteSet(options: { key: string; dataBase64: string }): Promise<void>
+    sqliteWriteOpen(options: { key: string }): Promise<{ streamId: string }>
+    sqliteWriteChunk(options: { streamId: string; chunkBase64: string }): Promise<void>
+    sqliteWriteCommit(options: { streamId: string }): Promise<void>
+    sqliteWriteAbort(options: { streamId: string }): Promise<void>
+    sqliteRemove(options: { key: string }): Promise<void>
+    sqliteHas(options: { key: string }): Promise<{ exists: boolean }>
+    sqliteKeys(options?: { prefix?: string }): Promise<{ items: string[] }>
+    sqliteListWithSizes(options?: { prefix?: string }): Promise<{ items: { key: string; size: number }[] }>
+
     addListener(
         eventName: 'streamed_fetch',
         listenerFunc: (data: RisuNativeStreamChunk) => void
@@ -497,4 +507,18 @@ export async function ensureCapacitorAssetUrl(
     return task
 }
 
-export { uint8ToBase64, base64ToUint8 }
+export function markCapacitorAssetCached(loc: string) {
+    const base = assetBasename(loc)
+    if (base) {
+        cachedNativeAssetNames.add(base)
+    }
+}
+
+export function unmarkCapacitorAssetCached(loc: string) {
+    const base = assetBasename(loc)
+    if (base) {
+        cachedNativeAssetNames.delete(base)
+    }
+}
+
+export { uint8ToBase64, base64ToUint8, utf8ToHex }

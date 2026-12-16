@@ -1,0 +1,640 @@
+package org.androidrisuai.app;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import android.util.Log;
+
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * High-performance Android native SQLite (WAL mode) + persistent file-backed BLOB store.
+ *
+ * Storage tiers (transparent to RisuAI; 100% compatible with original RisuAI save formats):
+ *  - TYPE_INLINE (0): Non-asset values <= 256 KB stored directly inside SQLite WAL BLOB rows.
+ *  - TYPE_FILE   (1): Large non-asset values > 256 KB (e.g. database.bin, backups) stored atomically
+ *                     in getFilesDir()/risu_blobs/ and indexed in SQLite. Avoids Android's 2 MB
+ *                     CursorWindow SQLiteBlobTooBigException and enables zero-copy FileInputStream reads.
+ *  - TYPE_ASSET  (2): assets/<filename> entries stored directly in getFilesDir()/risu_assets/<filename>
+ *                     and indexed in SQLite. Eliminates double storage and lets MainActivity stream
+ *                     /api/asset/<hex> directly from disk with zero Base64 overhead.
+ */
+public class RisuSqliteStore extends SQLiteOpenHelper {
+
+    private static final String TAG = "RisuSqliteStore";
+    private static final String DB_NAME = "risuai_store.db";
+    private static final int DB_VERSION = 1;
+
+    public static final int TYPE_INLINE = 0;
+    public static final int TYPE_FILE = 1;
+    public static final int TYPE_ASSET = 2;
+
+    // Keep inline BLOBs well below Android's 2 MB CursorWindow limit.
+    public static final int INLINE_THRESHOLD = 256 * 1024;
+
+    private static volatile RisuSqliteStore instance;
+
+    private final Object writeLock = new Object();
+    private final File assetsDir;
+    private final File blobsDir;
+    private final File stagingDir;
+    private final ConcurrentHashMap<String, StagingHandle> activeWrites = new ConcurrentHashMap<>();
+
+    public static class ReadResult {
+        public final InputStream stream;
+        public final long size;
+
+        public ReadResult(InputStream stream, long size) {
+            this.stream = stream;
+            this.size = size;
+        }
+    }
+
+    public static class KeySize {
+        public final String key;
+        public final long size;
+
+        public KeySize(String key, long size) {
+            this.key = key;
+            this.size = size;
+        }
+    }
+
+    private static class StagingHandle {
+        final String key;
+        final File tempFile;
+        final FileOutputStream out;
+        long totalBytes = 0L;
+
+        StagingHandle(String key, File tempFile, FileOutputStream out) {
+            this.key = key;
+            this.tempFile = tempFile;
+            this.out = out;
+        }
+    }
+
+    private RisuSqliteStore(Context context) {
+        super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
+        Context appCtx = context.getApplicationContext();
+        this.assetsDir = new File(appCtx.getFilesDir(), "risu_assets");
+        this.blobsDir = new File(appCtx.getFilesDir(), "risu_blobs");
+        this.stagingDir = new File(appCtx.getFilesDir(), "risu_staging");
+        ensureDir(assetsDir);
+        ensureDir(blobsDir);
+        ensureDir(stagingDir);
+        cleanupStaleStagingFiles();
+        setWriteAheadLoggingEnabled(true);
+    }
+
+    public static RisuSqliteStore getInstance(Context context) {
+        if (instance == null) {
+            synchronized (RisuSqliteStore.class) {
+                if (instance == null) {
+                    instance = new RisuSqliteStore(context);
+                }
+            }
+        }
+        return instance;
+    }
+
+    private static void ensureDir(File dir) {
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+    }
+
+    private void cleanupStaleStagingFiles() {
+        try {
+            File[] files = stagingDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile()) {
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        try {
+            db.enableWriteAheadLogging();
+        } catch (Exception e) {
+            Log.w(TAG, "enableWriteAheadLogging failed", e);
+        }
+    }
+
+    @Override
+    public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        if (!db.isReadOnly()) {
+            execPragma(db, "PRAGMA synchronous=NORMAL;");
+            execPragma(db, "PRAGMA temp_store=MEMORY;");
+            execPragma(db, "PRAGMA cache_size=-16000;");
+            execPragma(db, "PRAGMA busy_timeout=5000;");
+        }
+    }
+
+    private static void execPragma(SQLiteDatabase db, String sql) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery(sql, null);
+            if (c != null) {
+                c.moveToFirst();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Pragma failed: " + sql, e);
+        } finally {
+            if (c != null) {
+                try { c.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase db) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS kv_store (" +
+            "k TEXT PRIMARY KEY NOT NULL, " +
+            "storage_type INTEGER NOT NULL, " +
+            "v BLOB, " +
+            "file_name TEXT, " +
+            "size INTEGER NOT NULL DEFAULT 0, " +
+            "updated_at INTEGER NOT NULL DEFAULT 0" +
+            ");"
+        );
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        // Schema v1
+    }
+
+    /**
+     * Returns safe basename if key is a direct "assets/<filename>" entry (no subdirectories).
+     */
+    public static String extractDirectAssetBasename(String key) {
+        if (key == null || !key.startsWith("assets/")) return null;
+        String base = key.substring("assets/".length());
+        if (base.isEmpty()
+            || base.equals(".")
+            || base.equals("..")
+            || base.contains("/")
+            || base.contains("\\")) {
+            return null;
+        }
+        return base;
+    }
+
+    private static String blobFileNameForKey(String key) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2 + 4);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            sb.append(".bin");
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(key.hashCode()) + "_" + Math.abs(key.length()) + ".bin";
+        }
+    }
+
+    private static void atomicMoveFile(File source, File target) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        if (source.renameTo(target)) {
+            return;
+        }
+        // Fallback: copy into a sibling temp file then rename, or direct overwrite
+        File siblingTmp = new File(parent, target.getName() + ".tmp." + UUID.randomUUID().toString());
+        try (FileInputStream fis = new FileInputStream(source);
+             FileOutputStream fos = new FileOutputStream(siblingTmp)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                fos.write(buf, 0, n);
+            }
+            fos.flush();
+        }
+        if (!siblingTmp.renameTo(target)) {
+            try (FileInputStream fis = new FileInputStream(siblingTmp);
+                 FileOutputStream fos = new FileOutputStream(target)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+            } finally {
+                siblingTmp.delete();
+            }
+        }
+        source.delete();
+    }
+
+    private static void writeBytesAtomically(File stagingDir, File target, byte[] data) throws IOException {
+        ensureDir(stagingDir);
+        File tmp = new File(stagingDir, "put_" + UUID.randomUUID().toString() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            if (data != null && data.length > 0) {
+                fos.write(data);
+            }
+            fos.flush();
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        }
+        try {
+            atomicMoveFile(tmp, target);
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        }
+    }
+
+    private static class OldEntry {
+        final int type;
+        final String fileName;
+
+        OldEntry(int type, String fileName) {
+            this.type = type;
+            this.fileName = fileName;
+        }
+    }
+
+    private OldEntry queryOldEntryLocked(SQLiteDatabase db, String key) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT storage_type, file_name FROM kv_store WHERE k = ?", new String[]{key});
+            if (c.moveToFirst()) {
+                return new OldEntry(c.getInt(0), c.isNull(1) ? null : c.getString(1));
+            }
+        } finally {
+            if (c != null) c.close();
+        }
+        return null;
+    }
+
+    private void cleanupObsoleteFile(OldEntry oldEntry, int newType, String newFileName) {
+        if (oldEntry == null || oldEntry.fileName == null || oldEntry.fileName.isEmpty()) {
+            return;
+        }
+        if (oldEntry.type == newType && oldEntry.fileName.equals(newFileName)) {
+            return;
+        }
+        try {
+            if (oldEntry.type == TYPE_FILE) {
+                File oldFile = new File(blobsDir, oldEntry.fileName);
+                if (oldFile.exists()) oldFile.delete();
+            } else if (oldEntry.type == TYPE_ASSET) {
+                File oldFile = new File(assetsDir, oldEntry.fileName);
+                if (oldFile.exists()) oldFile.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void putBytes(String key, byte[] data) throws IOException {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("Key is empty");
+        }
+        byte[] safeData = data != null ? data : new byte[0];
+        String assetBase = extractDirectAssetBasename(key);
+
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            OldEntry oldEntry = queryOldEntryLocked(db, key);
+            ContentValues cv = new ContentValues();
+            cv.put("k", key);
+            cv.put("size", safeData.length);
+            cv.put("updated_at", System.currentTimeMillis());
+
+            int newType;
+            String newFileName = null;
+
+            if (assetBase != null) {
+                newType = TYPE_ASSET;
+                newFileName = assetBase;
+                ensureDir(assetsDir);
+                writeBytesAtomically(stagingDir, new File(assetsDir, assetBase), safeData);
+                cv.put("storage_type", TYPE_ASSET);
+                cv.putNull("v");
+                cv.put("file_name", assetBase);
+            } else if (safeData.length <= INLINE_THRESHOLD) {
+                newType = TYPE_INLINE;
+                cv.put("storage_type", TYPE_INLINE);
+                cv.put("v", safeData);
+                cv.putNull("file_name");
+            } else {
+                newType = TYPE_FILE;
+                newFileName = blobFileNameForKey(key);
+                ensureDir(blobsDir);
+                writeBytesAtomically(stagingDir, new File(blobsDir, newFileName), safeData);
+                cv.put("storage_type", TYPE_FILE);
+                cv.putNull("v");
+                cv.put("file_name", newFileName);
+            }
+
+            db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            cleanupObsoleteFile(oldEntry, newType, newFileName);
+        }
+    }
+
+    public String openWriteStream(String key) throws IOException {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("Key is empty");
+        }
+        ensureDir(stagingDir);
+        String streamId = UUID.randomUUID().toString();
+        File tmp = new File(stagingDir, "stream_" + streamId + ".tmp");
+        FileOutputStream fos = new FileOutputStream(tmp);
+        activeWrites.put(streamId, new StagingHandle(key, tmp, fos));
+        return streamId;
+    }
+
+    public void appendWriteStream(String streamId, byte[] chunk) throws IOException {
+        StagingHandle handle = activeWrites.get(streamId);
+        if (handle == null) {
+            throw new IOException("Unknown SQLite write stream: " + streamId);
+        }
+        if (chunk != null && chunk.length > 0) {
+            synchronized (handle) {
+                handle.out.write(chunk);
+                handle.totalBytes += chunk.length;
+            }
+        }
+    }
+
+    public void commitWriteStream(String streamId) throws IOException {
+        StagingHandle handle = activeWrites.remove(streamId);
+        if (handle == null) {
+            throw new IOException("Unknown SQLite write stream: " + streamId);
+        }
+        long totalBytes;
+        synchronized (handle) {
+            try {
+                handle.out.flush();
+            } finally {
+                handle.out.close();
+            }
+            totalBytes = handle.totalBytes;
+        }
+
+        String key = handle.key;
+        String assetBase = extractDirectAssetBasename(key);
+
+        try {
+            synchronized (writeLock) {
+                SQLiteDatabase db = getWritableDatabase();
+                OldEntry oldEntry = queryOldEntryLocked(db, key);
+                ContentValues cv = new ContentValues();
+                cv.put("k", key);
+                cv.put("size", totalBytes);
+                cv.put("updated_at", System.currentTimeMillis());
+
+                int newType;
+                String newFileName = null;
+
+                if (assetBase != null) {
+                    newType = TYPE_ASSET;
+                    newFileName = assetBase;
+                    ensureDir(assetsDir);
+                    atomicMoveFile(handle.tempFile, new File(assetsDir, assetBase));
+                    cv.put("storage_type", TYPE_ASSET);
+                    cv.putNull("v");
+                    cv.put("file_name", assetBase);
+                } else if (totalBytes <= INLINE_THRESHOLD) {
+                    newType = TYPE_INLINE;
+                    byte[] bytes = new byte[(int) totalBytes];
+                    if (totalBytes > 0) {
+                        try (FileInputStream fis = new FileInputStream(handle.tempFile)) {
+                            int offset = 0;
+                            while (offset < bytes.length) {
+                                int n = fis.read(bytes, offset, bytes.length - offset);
+                                if (n == -1) break;
+                                offset += n;
+                            }
+                        }
+                    }
+                    handle.tempFile.delete();
+                    cv.put("storage_type", TYPE_INLINE);
+                    cv.put("v", bytes);
+                    cv.putNull("file_name");
+                } else {
+                    newType = TYPE_FILE;
+                    newFileName = blobFileNameForKey(key);
+                    ensureDir(blobsDir);
+                    atomicMoveFile(handle.tempFile, new File(blobsDir, newFileName));
+                    cv.put("storage_type", TYPE_FILE);
+                    cv.putNull("v");
+                    cv.put("file_name", newFileName);
+                }
+
+                db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                cleanupObsoleteFile(oldEntry, newType, newFileName);
+            }
+        } catch (IOException | RuntimeException e) {
+            handle.tempFile.delete();
+            throw e;
+        }
+    }
+
+    public void abortWriteStream(String streamId) {
+        StagingHandle handle = activeWrites.remove(streamId);
+        if (handle == null) return;
+        synchronized (handle) {
+            try {
+                handle.out.close();
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            handle.tempFile.delete();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public ReadResult openRead(String key) {
+        if (key == null || key.isEmpty()) return null;
+        SQLiteDatabase db = getReadableDatabase();
+        Cursor c = null;
+        try {
+            c = db.rawQuery(
+                "SELECT storage_type, file_name, size, CASE WHEN storage_type = 0 THEN v ELSE NULL END " +
+                "FROM kv_store WHERE k = ?",
+                new String[]{key}
+            );
+            if (!c.moveToFirst()) {
+                return null;
+            }
+            int type = c.getInt(0);
+            String fileName = c.isNull(1) ? null : c.getString(1);
+            long size = c.getLong(2);
+
+            if (type == TYPE_INLINE) {
+                byte[] data = c.isNull(3) ? new byte[0] : c.getBlob(3);
+                return new ReadResult(new ByteArrayInputStream(data), data.length);
+            } else if (type == TYPE_FILE && fileName != null) {
+                File f = new File(blobsDir, fileName);
+                if (f.exists() && f.isFile()) {
+                    return new ReadResult(new FileInputStream(f), f.length());
+                }
+                return null;
+            } else if (type == TYPE_ASSET && fileName != null) {
+                File f = new File(assetsDir, fileName);
+                if (f.exists() && f.isFile()) {
+                    return new ReadResult(new FileInputStream(f), f.length());
+                }
+                return null;
+            }
+            return null;
+        } catch (Exception e) {
+            Log.e(TAG, "openRead failed for key: " + key, e);
+            return null;
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    public boolean hasKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        SQLiteDatabase db = getReadableDatabase();
+        Cursor c = null;
+        try {
+            c = db.rawQuery("SELECT storage_type, file_name FROM kv_store WHERE k = ?", new String[]{key});
+            if (!c.moveToFirst()) {
+                return false;
+            }
+            int type = c.getInt(0);
+            String fileName = c.isNull(1) ? null : c.getString(1);
+            if (type == TYPE_INLINE) return true;
+            if (type == TYPE_FILE && fileName != null) {
+                return new File(blobsDir, fileName).isFile();
+            }
+            if (type == TYPE_ASSET && fileName != null) {
+                return new File(assetsDir, fileName).isFile();
+            }
+            return false;
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static String computePrefixUpperBound(String prefix) {
+        if (prefix == null || prefix.isEmpty()) return null;
+        int len = prefix.length();
+        char last = prefix.charAt(len - 1);
+        if (last == Character.MAX_VALUE) {
+            return null;
+        }
+        return prefix.substring(0, len - 1) + (char) (last + 1);
+    }
+
+    public List<String> listKeys(String prefix) {
+        List<String> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        Cursor c = null;
+        try {
+            if (prefix == null || prefix.isEmpty()) {
+                c = db.rawQuery("SELECT k FROM kv_store", null);
+                while (c.moveToNext()) {
+                    out.add(c.getString(0));
+                }
+            } else {
+                String upper = computePrefixUpperBound(prefix);
+                if (upper != null) {
+                    c = db.rawQuery("SELECT k FROM kv_store WHERE k >= ? AND k < ?", new String[]{prefix, upper});
+                    while (c.moveToNext()) {
+                        out.add(c.getString(0));
+                    }
+                } else {
+                    c = db.rawQuery("SELECT k FROM kv_store WHERE k >= ?", new String[]{prefix});
+                    while (c.moveToNext()) {
+                        String k = c.getString(0);
+                        if (k != null && k.startsWith(prefix)) {
+                            out.add(k);
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (c != null) c.close();
+        }
+        return out;
+    }
+
+    public List<KeySize> listKeysWithSizes(String prefix) {
+        List<KeySize> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        Cursor c = null;
+        try {
+            if (prefix == null || prefix.isEmpty()) {
+                c = db.rawQuery("SELECT k, size FROM kv_store", null);
+                while (c.moveToNext()) {
+                    out.add(new KeySize(c.getString(0), c.getLong(1)));
+                }
+            } else {
+                String upper = computePrefixUpperBound(prefix);
+                if (upper != null) {
+                    c = db.rawQuery("SELECT k, size FROM kv_store WHERE k >= ? AND k < ?", new String[]{prefix, upper});
+                    while (c.moveToNext()) {
+                        out.add(new KeySize(c.getString(0), c.getLong(1)));
+                    }
+                } else {
+                    c = db.rawQuery("SELECT k, size FROM kv_store WHERE k >= ?", new String[]{prefix});
+                    while (c.moveToNext()) {
+                        String k = c.getString(0);
+                        if (k != null && k.startsWith(prefix)) {
+                            out.add(new KeySize(k, c.getLong(1)));
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (c != null) c.close();
+        }
+        return out;
+    }
+
+    public void remove(String key) {
+        if (key == null || key.isEmpty()) return;
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            OldEntry oldEntry = queryOldEntryLocked(db, key);
+            db.delete("kv_store", "k = ?", new String[]{key});
+            if (oldEntry != null && oldEntry.fileName != null) {
+                try {
+                    if (oldEntry.type == TYPE_FILE) {
+                        File f = new File(blobsDir, oldEntry.fileName);
+                        if (f.exists()) f.delete();
+                    } else if (oldEntry.type == TYPE_ASSET) {
+                        File f = new File(assetsDir, oldEntry.fileName);
+                        if (f.exists()) f.delete();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+}

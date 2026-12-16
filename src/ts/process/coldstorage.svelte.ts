@@ -264,7 +264,7 @@ export async function listColdStorageItems():Promise<{items:string[]}> {
         }
     }
     else if(!canUseOpfsWritable()){
-        const fullKeys = await forageStorage.keys()
+        const fullKeys = await forageStorage.keysWithPrefix('coldstorage/')
         const keys = fullKeys.filter(k => k.startsWith('coldstorage/')).map(k => k.slice('coldstorage/'.length))
         return {
             items: keys

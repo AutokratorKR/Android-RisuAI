@@ -43,6 +43,7 @@ public class RisuNativePlugin extends Plugin {
 
     private static final String TAG = "RisuNative";
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService sqliteWriteExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, DownloadHandle> downloadHandles = new ConcurrentHashMap<>();
 
@@ -689,6 +690,195 @@ public class RisuNativePlugin extends Plugin {
             } catch (Exception e) {
                 Log.e(TAG, "copyImageToClipboard failed", e);
                 call.reject("Failed to copy image: " + e.getMessage());
+            }
+        });
+    }
+
+    // ==================== Native SQLite WAL Storage Methods ====================
+
+    private RisuSqliteStore getSqliteStore() {
+        return RisuSqliteStore.getInstance(getContext());
+    }
+
+    @PluginMethod
+    public void sqliteSet(PluginCall call) {
+        String key = call.getString("key");
+        String dataBase64 = call.getString("dataBase64", "");
+        if (key == null || key.isEmpty()) {
+            call.reject("Missing key");
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                byte[] bytes = (dataBase64 != null && !dataBase64.isEmpty())
+                    ? Base64.decode(dataBase64, Base64.DEFAULT)
+                    : new byte[0];
+                getSqliteStore().putBytes(key, bytes);
+                call.resolve();
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteSet failed for key: " + key, e);
+                call.reject("sqliteSet failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteWriteOpen(PluginCall call) {
+        String key = call.getString("key");
+        if (key == null || key.isEmpty()) {
+            call.reject("Missing key");
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                String streamId = getSqliteStore().openWriteStream(key);
+                JSObject ret = new JSObject();
+                ret.put("streamId", streamId);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteWriteOpen failed for key: " + key, e);
+                call.reject("sqliteWriteOpen failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteWriteChunk(PluginCall call) {
+        String streamId = call.getString("streamId");
+        String chunkBase64 = call.getString("chunkBase64", "");
+        if (streamId == null || streamId.isEmpty()) {
+            call.reject("Missing streamId");
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                if (chunkBase64 != null && !chunkBase64.isEmpty()) {
+                    byte[] bytes = Base64.decode(chunkBase64, Base64.DEFAULT);
+                    getSqliteStore().appendWriteStream(streamId, bytes);
+                }
+                call.resolve();
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteWriteChunk failed: " + streamId, e);
+                call.reject("sqliteWriteChunk failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteWriteCommit(PluginCall call) {
+        String streamId = call.getString("streamId");
+        if (streamId == null || streamId.isEmpty()) {
+            call.reject("Missing streamId");
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                getSqliteStore().commitWriteStream(streamId);
+                call.resolve();
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteWriteCommit failed: " + streamId, e);
+                call.reject("sqliteWriteCommit failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteWriteAbort(PluginCall call) {
+        String streamId = call.getString("streamId");
+        if (streamId == null || streamId.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                getSqliteStore().abortWriteStream(streamId);
+            } catch (Exception ignored) {
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void sqliteRemove(PluginCall call) {
+        String key = call.getString("key");
+        if (key == null || key.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                getSqliteStore().remove(key);
+                call.resolve();
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteRemove failed for key: " + key, e);
+                call.reject("sqliteRemove failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteHas(PluginCall call) {
+        String key = call.getString("key");
+        if (key == null || key.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("exists", false);
+            call.resolve(ret);
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                boolean exists = getSqliteStore().hasKey(key);
+                JSObject ret = new JSObject();
+                ret.put("exists", exists);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteHas failed for key: " + key, e);
+                JSObject ret = new JSObject();
+                ret.put("exists", false);
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteKeys(PluginCall call) {
+        String prefix = call.getString("prefix", "");
+        executor.execute(() -> {
+            try {
+                List<String> keys = getSqliteStore().listKeys(prefix);
+                com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
+                for (String k : keys) {
+                    arr.put(k);
+                }
+                JSObject ret = new JSObject();
+                ret.put("items", arr);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteKeys failed", e);
+                call.reject("sqliteKeys failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteListWithSizes(PluginCall call) {
+        String prefix = call.getString("prefix", "");
+        executor.execute(() -> {
+            try {
+                List<RisuSqliteStore.KeySize> list = getSqliteStore().listKeysWithSizes(prefix);
+                com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
+                for (RisuSqliteStore.KeySize item : list) {
+                    JSObject obj = new JSObject();
+                    obj.put("key", item.key);
+                    obj.put("size", item.size);
+                    arr.put(obj);
+                }
+                JSObject ret = new JSObject();
+                ret.put("items", arr);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteListWithSizes failed", e);
+                call.reject("sqliteListWithSizes failed: " + e.getMessage());
             }
         });
     }

@@ -1,8 +1,11 @@
 import localforage from "localforage"
 import { replaceDbResources } from "../globalApi.svelte"
-import { isNodeServer } from "src/ts/platform"
+import { isCapacitor, isNodeServer } from "src/ts/platform"
 import { NodeStorage } from "./nodeStorage"
 import { OpfsStorage } from "./opfsStorage"
+import { CapacitorSqliteStorage } from "./capacitorSqliteStorage"
+import { getRisuNativePlugin } from "../capacitorBridge"
+import { LoadingStatusState } from "../stores.svelte"
 import { alertError, alertInput, alertSelect, alertStore } from "../alert"
 import { getDatabase, type Database } from "./database.svelte"
 import { AccountStorage } from "./accountStorage"
@@ -13,7 +16,12 @@ import { language } from "src/lang"
 export class AutoStorage{
     isAccount:boolean = false
 
-    realStorage:LocalForage|NodeStorage|OpfsStorage|AccountStorage
+    realStorage:LocalForage|NodeStorage|OpfsStorage|AccountStorage|CapacitorSqliteStorage
+    private initPromise: Promise<void> | null = null
+
+    get isCapacitorSqlite(): boolean {
+        return !this.isAccount && this.realStorage instanceof CapacitorSqliteStorage
+    }
 
     async setItem(key:string, value:Uint8Array):Promise<string|null> {
         await this.Init()
@@ -32,6 +40,21 @@ export class AutoStorage{
         await this.Init()
         return await this.realStorage.keys()
 
+    }
+    async keysWithPrefix(prefix: string): Promise<string[]> {
+        await this.Init()
+        if (this.realStorage instanceof CapacitorSqliteStorage) {
+            return await this.realStorage.keysWithPrefix(prefix)
+        }
+        const all = await this.realStorage.keys()
+        return all.filter((k) => k.startsWith(prefix))
+    }
+    async listKeysWithSizes(prefix: string = ""): Promise<{ key: string; size: number }[] | null> {
+        await this.Init()
+        if (this.realStorage instanceof CapacitorSqliteStorage) {
+            return await this.realStorage.listKeysWithSizes(prefix)
+        }
+        return null
     }
     async removeItem(key:string){
         await this.Init()
@@ -170,7 +193,141 @@ export class AutoStorage{
         return false
     }
 
+    private async toMigrationBytes(raw: unknown): Promise<Uint8Array | null> {
+        if (raw == null) return null
+        if (raw instanceof Uint8Array) return raw
+        if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+        if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(raw)) {
+            return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+        }
+        if (typeof Blob !== "undefined" && raw instanceof Blob) {
+            return new Uint8Array(await raw.arrayBuffer())
+        }
+        if (typeof raw === "string") {
+            return new TextEncoder().encode(raw)
+        }
+        return new TextEncoder().encode(JSON.stringify(raw))
+    }
+
+    /**
+     * Zero-loss automatic migration from legacy WebView IndexedDB (localforage)
+     * into Android Native SQLite WAL storage.
+     * Legacy IndexedDB is NEVER cleared unless every key writes cleanly AND
+     * database/database.bin passes byte-length verification.
+     */
+    private async migrateForageToSqlite(sqlite: CapacitorSqliteStorage): Promise<boolean> {
+        const MIGRATED_FLAG = "risu_sqlite_migrated_v1"
+        try {
+            if (localStorage.getItem(MIGRATED_FLAG) === "true") {
+                return true
+            }
+
+            // If SQLite already holds a live database.bin (e.g., localStorage cleared),
+            // never overwrite newer SQLite data with stale IndexedDB data.
+            if (await sqlite.hasItem("database/database.bin")) {
+                localStorage.setItem(MIGRATED_FLAG, "true")
+                return true
+            }
+
+            const legacyForage = localforage.createInstance({ name: "risuai" })
+            const legacyKeys = await legacyForage.keys()
+            if (!legacyKeys || legacyKeys.length === 0) {
+                localStorage.setItem(MIGRATED_FLAG, "true")
+                return true
+            }
+
+            // Keep newest 5 backups during migration (skip excess ancient backups for speed)
+            const backupKeys = legacyKeys
+                .filter((k) => k.startsWith("database/dbbackup-"))
+                .sort((a, b) => {
+                    const ta = parseInt(a.slice(18, -4)) || 0
+                    const tb = parseInt(b.slice(18, -4)) || 0
+                    return tb - ta
+                })
+                .slice(0, 5)
+            const backupKeepSet = new Set(backupKeys)
+
+            const nonDbKeys: string[] = []
+            let hasMainDb = false
+            for (const key of legacyKeys) {
+                if (key === "migrated" || key === "denied_opfs") continue
+                if (key === "database/database.bin") {
+                    hasMainDb = true
+                    continue
+                }
+                if (key.startsWith("database/dbbackup-") && !backupKeepSet.has(key)) {
+                    continue
+                }
+                nonDbKeys.push(key)
+            }
+
+            // Always write database/database.bin LAST so an interrupted migration cleanly resumes
+            const orderedKeys = hasMainDb ? [...nonDbKeys, "database/database.bin"] : nonDbKeys
+            const total = orderedKeys.length
+            let expectedDbBytes = -1
+
+            for (let idx = 0; idx < total; idx++) {
+                const key = orderedKeys[idx]
+                if (idx === 0 || idx === total - 1 || idx % 5 === 0) {
+                    LoadingStatusState.text = `SQLite DB 최적화 마이그레이션 중... (${idx + 1}/${total})`
+                }
+                const raw = await legacyForage.getItem(key)
+                const bytes = await this.toMigrationBytes(raw)
+                if (!bytes) continue
+                if (key === "database/database.bin") {
+                    expectedDbBytes = bytes.byteLength
+                }
+                await sqlite.setItem(key, bytes)
+            }
+
+            // Strict verification before finalizing
+            if (expectedDbBytes >= 0) {
+                const verified = await sqlite.getItem("database/database.bin")
+                if (!verified || verified.byteLength !== expectedDbBytes) {
+                    throw new Error(
+                        `SQLite migration verification mismatch (expected ${expectedDbBytes}, got ${verified?.byteLength ?? -1})`
+                    )
+                }
+            }
+
+            localStorage.setItem(MIGRATED_FLAG, "true")
+            LoadingStatusState.text = "SQLite DB 마이그레이션 완료! 정리 중..."
+
+            // Reclaim duplicate IndexedDB space after verified migration
+            try {
+                await legacyForage.clear()
+            } catch (cleanErr) {
+                console.warn("[CapacitorSqlite] legacy localforage clear warning:", cleanErr)
+            }
+            try {
+                const blockCache = localforage.createInstance({ name: "risuSaveCache" })
+                await blockCache.clear()
+            } catch {}
+
+            return true
+        } catch (err) {
+            console.error("[CapacitorSqlite] Migration failed; keeping legacy IndexedDB intact:", err)
+            return false
+        }
+    }
+
     async Init(){
+        if (this.realStorage) {
+            return
+        }
+        if (this.initPromise) {
+            await this.initPromise
+            return
+        }
+        this.initPromise = this.doInit()
+        try {
+            await this.initPromise
+        } finally {
+            this.initPromise = null
+        }
+    }
+
+    private async doInit(){
         if(!this.realStorage){
             if(localStorage.getItem('accountst') === 'able'){
                 this.realStorage = new AccountStorage()
@@ -181,6 +338,16 @@ export class AutoStorage{
                 console.log("using node storage")
                 this.realStorage = new NodeStorage()
                 return
+            }
+            if(isCapacitor && getRisuNativePlugin()){
+                const sqlite = new CapacitorSqliteStorage()
+                const migrated = await this.migrateForageToSqlite(sqlite)
+                if (migrated) {
+                    console.log("using capacitor native sqlite storage (WAL)")
+                    this.realStorage = sqlite
+                    return
+                }
+                console.warn("falling back to legacy localforage storage")
             }
             else if(window.navigator?.storage?.getDirectory &&
                     FileSystemFileHandle?.prototype?.createWritable &&

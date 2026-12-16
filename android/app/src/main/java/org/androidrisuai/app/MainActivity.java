@@ -33,6 +33,7 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
@@ -198,14 +199,51 @@ public class MainActivity extends BridgeActivity {
             settings.setDisplayZoomControls(false);
             settings.setUseWideViewPort(true);
 
-            // Fast native streaming for /api/asset/<hex> directly from internal file cache
-            // (eliminates slow base64 encoding & huge data: URIs in DOM while remaining 100% compatible with Clean Log & plugins)
+            // Fast native streaming for /api/asset/<hex> and /__risu_sqlite__/get/<hex>
+            // (eliminates slow base64 encoding & huge data: URIs while remaining 100% compatible with Clean Log & plugins)
             File assetCacheDir = new File(getFilesDir(), "risu_assets");
+            RisuSqliteStore sqliteStore = RisuSqliteStore.getInstance(MainActivity.this);
             webView.setWebViewClient(new BridgeWebViewClient(this.bridge) {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                     Uri reqUri = request != null ? request.getUrl() : null;
                     String path = reqUri != null ? reqUri.getPath() : null;
+                    String host = reqUri != null ? reqUri.getHost() : null;
+                    boolean isLocalHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host);
+
+                    if (isLocalHost && path != null && path.startsWith("/__risu_sqlite__/get/")) {
+                        String hex = path.substring("/__risu_sqlite__/get/".length());
+                        int q = hex.indexOf('?');
+                        if (q >= 0) hex = hex.substring(0, q);
+                        String decodedKey = decodeHexToUtf8(hex);
+                        Map<String, String> headers = new HashMap<>();
+                        headers.put("Cache-Control", "no-store, no-cache, must-revalidate");
+                        headers.put("Pragma", "no-cache");
+                        headers.put("Access-Control-Allow-Origin", "*");
+                        if (decodedKey != null && !decodedKey.isEmpty()) {
+                            RisuSqliteStore.ReadResult res = sqliteStore.openRead(decodedKey);
+                            if (res != null && res.stream != null) {
+                                headers.put("Content-Length", String.valueOf(res.size));
+                                return new WebResourceResponse(
+                                    "application/octet-stream",
+                                    null,
+                                    200,
+                                    "OK",
+                                    headers,
+                                    res.stream
+                                );
+                            }
+                        }
+                        return new WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            404,
+                            "Not Found",
+                            headers,
+                            new ByteArrayInputStream(new byte[0])
+                        );
+                    }
+
                     if (path != null && path.startsWith("/api/asset/")) {
                         String hex = path.substring("/api/asset/".length());
                         int q = hex.indexOf('?');
@@ -234,6 +272,21 @@ public class MainActivity extends BridgeActivity {
                                     } catch (Exception ignored) {
                                     }
                                 }
+                            }
+                            // Fallback to SQLite store for any non-standard asset key path
+                            RisuSqliteStore.ReadResult res = sqliteStore.openRead(norm);
+                            if (res != null && res.stream != null) {
+                                Map<String, String> headers = new HashMap<>();
+                                headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                                headers.put("Access-Control-Allow-Origin", "*");
+                                return new WebResourceResponse(
+                                    "application/octet-stream",
+                                    null,
+                                    200,
+                                    "OK",
+                                    headers,
+                                    res.stream
+                                );
                             }
                         }
                     }
