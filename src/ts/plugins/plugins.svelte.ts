@@ -4,7 +4,7 @@ import { getCurrentCharacter, getDatabase, setDatabase, setDatabaseLite } from "
 import { alertConfirm, alertError, alertPluginConfirm } from "../alert";
 import { selectSingleFile, sleep } from "../util";
 import type { OpenAIChat } from "../process/index.svelte";
-import { fetchNative, globalFetch, readImage, saveAsset, toGetter } from "../globalApi.svelte";
+import { fetchNative, globalFetch, markDbChanged, readImage, saveAsset, toGetter } from "../globalApi.svelte";
 import { isCapacitor } from "../platform";
 import { DBState, hotReloading, pluginAlertModalStore, selectedCharID } from "../stores.svelte";
 import type { ScriptMode } from "../process/scripts";
@@ -525,6 +525,7 @@ export const getV2PluginAPIs = () => {
             const charid = get(selectedCharID)
             db.characters[charid] = char
             setDatabaseLite(db)
+            markDbChanged(char?.chaId)
         },
         addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string }>, options?: PluginV2ProviderOptions) => {
             let provs = get(customProviderStore)
@@ -774,6 +775,7 @@ export const getV2PluginAPIs = () => {
                 }
             }
             DBState.db = db;
+            markDbChanged(undefined, { fullReload: Array.isArray(newDb?.characters) });
         },
         setDatabase: async (newDb: any) => {
             const db = getDatabase();
@@ -806,6 +808,7 @@ export const getV2PluginAPIs = () => {
                 }
             }
             setDatabase(db);
+            markDbChanged(undefined, { fullReload: Array.isArray(newDb?.characters) });
         },
         SafeFunction: new Proxy(Function, {
             construct(target, args) {

@@ -33,18 +33,23 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends BridgeActivity {
 
     private static final int SYSTEM_BAR_BG = Color.parseColor("#18191c");
+    private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor();
     private ValueCallback<Uri[]> pendingFilePathCallback;
     private ActivityResultLauncher<Intent> externalFileChooserLauncher;
     private long lastBackPressTime = 0L;
@@ -66,13 +71,7 @@ public class MainActivity extends BridgeActivity {
         return new String(out, StandardCharsets.UTF_8);
     }
 
-    private static String detectAssetMime(File file) {
-        byte[] head = new byte[12];
-        int read = 0;
-        try (FileInputStream fis = new FileInputStream(file)) {
-            read = fis.read(head);
-        } catch (Exception ignored) {
-        }
+    private static String detectMimeFromBytesAndName(byte[] head, int read, String name) {
         if (read >= 12) {
             if ((head[0] & 0xFF) == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47) return "image/png";
             if ((head[0] & 0xFF) == 0xFF && (head[1] & 0xFF) == 0xD8 && (head[2] & 0xFF) == 0xFF) return "image/jpeg";
@@ -82,7 +81,7 @@ public class MainActivity extends BridgeActivity {
             if (head[4] == 0x66 && head[5] == 0x74 && head[6] == 0x79 && head[7] == 0x70
                 && head[8] == 0x61 && head[9] == 0x76 && head[10] == 0x69) return "image/avif";
         }
-        String lower = file.getName().toLowerCase();
+        String lower = name != null ? name.toLowerCase() : "";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".webp")) return "image/webp";
         if (lower.endsWith(".gif")) return "image/gif";
@@ -94,6 +93,16 @@ public class MainActivity extends BridgeActivity {
         if (lower.endsWith(".mp4")) return "video/mp4";
         if (lower.endsWith(".webm")) return "video/webm";
         return "image/png";
+    }
+
+    private static String detectAssetMime(File file) {
+        byte[] head = new byte[12];
+        int read = 0;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            read = fis.read(head);
+        } catch (Exception ignored) {
+        }
+        return detectMimeFromBytesAndName(head, read, file.getName());
     }
 
     @Override
@@ -276,17 +285,27 @@ public class MainActivity extends BridgeActivity {
                             // Fallback to SQLite store for any non-standard asset key path
                             RisuSqliteStore.ReadResult res = sqliteStore.openRead(norm);
                             if (res != null && res.stream != null) {
-                                Map<String, String> headers = new HashMap<>();
-                                headers.put("Cache-Control", "public, max-age=31536000, immutable");
-                                headers.put("Access-Control-Allow-Origin", "*");
-                                return new WebResourceResponse(
-                                    "application/octet-stream",
-                                    null,
-                                    200,
-                                    "OK",
-                                    headers,
-                                    res.stream
-                                );
+                                try {
+                                    BufferedInputStream bis = new BufferedInputStream(res.stream, 16384);
+                                    bis.mark(16);
+                                    byte[] head = new byte[12];
+                                    int read = bis.read(head);
+                                    bis.reset();
+                                    String mime = detectMimeFromBytesAndName(head, read, norm);
+                                    Map<String, String> headers = new HashMap<>();
+                                    headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                                    headers.put("Access-Control-Allow-Origin", "*");
+                                    return new WebResourceResponse(
+                                        mime,
+                                        null,
+                                        200,
+                                        "OK",
+                                        headers,
+                                        bis
+                                    );
+                                } catch (Exception ignored) {
+                                    try { res.stream.close(); } catch (Exception ignoreClose) {}
+                                }
                             }
                         }
                     }
@@ -391,5 +410,12 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        // Flush SQLite WAL frames cleanly when the app goes to background
+        lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).checkpointPassive());
     }
 }

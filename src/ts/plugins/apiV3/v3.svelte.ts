@@ -9,7 +9,7 @@ import { v4 } from "uuid";
 import { sleep } from "src/ts/util";
 import { alertConfirm, alertError, alertNormal } from "src/ts/alert";
 import { language } from "src/lang";
-import { checkCharOrder, forageStorage, getFetchLogs } from "src/ts/globalApi.svelte";
+import { checkCharOrder, forageStorage, getFetchLogs, markDbChanged } from "src/ts/globalApi.svelte";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { isCapacitor, isNodeServer, isTauri } from "src/ts/platform";
 import { capacitorSaveFileToDownloads } from "src/ts/capacitorBridge";
@@ -943,6 +943,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const charId = charIds[index];
             if(charId){
                 DBState.db.characters[charId] = char
+                markDbChanged(char?.chaId ?? DBState.db.characters[charId]?.chaId)
             }
         }),
         getChatFromIndex: (characterIndex:number, chatIndex:number) => {
@@ -1008,6 +1009,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 const chats = db.characters[charId].chats;
                 if(chats && chats[chatIndex]){
                     DBState.db.characters[charId].chats[chatIndex] = chat
+                    markDbChanged(db.characters[charId]?.chaId)
                 }
             }
         }),

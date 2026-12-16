@@ -117,16 +117,35 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
     }
 
     private void cleanupStaleStagingFiles() {
+        cleanupTempFilesInDir(stagingDir, null);
+        cleanupTempFilesInDir(blobsDir, ".tmp_");
+        cleanupTempFilesInDir(assetsDir, ".tmp_");
+    }
+
+    private static void cleanupTempFilesInDir(File dir, String requiredPrefix) {
         try {
-            File[] files = stagingDir.listFiles();
+            File[] files = dir.listFiles();
             if (files != null) {
                 for (File f : files) {
-                    if (f.isFile()) {
+                    if (f.isFile() && (requiredPrefix == null || f.getName().startsWith(requiredPrefix))) {
                         f.delete();
                     }
                 }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Non-blocking WAL checkpoint for Android lifecycle hooks (onStop).
+     * Flushes WAL frames into the main database file without blocking active readers.
+     */
+    public void checkpointPassive() {
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            execPragma(db, "PRAGMA wal_checkpoint(PASSIVE);");
+        } catch (Exception e) {
+            Log.w(TAG, "checkpointPassive warning", e);
         }
     }
 
@@ -218,7 +237,22 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         }
     }
 
-    private static void atomicMoveFile(File source, File target) throws IOException {
+    private static boolean isCriticalDatabaseKey(String key) {
+        return key != null && key.startsWith("database/");
+    }
+
+    private static void syncOutputStream(FileOutputStream fos, boolean durableSync) {
+        try {
+            fos.flush();
+            if (durableSync) {
+                fos.getFD().sync();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "fsync warning", e);
+        }
+    }
+
+    private static void atomicMoveFile(File source, File target, boolean durableSync) throws IOException {
         File parent = target.getParentFile();
         if (parent != null && !parent.exists()) {
             parent.mkdirs();
@@ -226,8 +260,9 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         if (source.renameTo(target)) {
             return;
         }
-        // Fallback: copy into a sibling temp file then rename, or direct overwrite
-        File siblingTmp = new File(parent, target.getName() + ".tmp." + UUID.randomUUID().toString());
+        // Fallback: copy into a sibling temp file in the SAME directory, fsync if critical, then atomic rename.
+        // Never truncate `target` in place so an interrupted write can never corrupt an existing save.
+        File siblingTmp = new File(parent, ".tmp_" + UUID.randomUUID().toString() + "_" + target.getName());
         try (FileInputStream fis = new FileInputStream(source);
              FileOutputStream fos = new FileOutputStream(siblingTmp)) {
             byte[] buf = new byte[32768];
@@ -235,41 +270,37 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
             while ((n = fis.read(buf)) != -1) {
                 fos.write(buf, 0, n);
             }
-            fos.flush();
+            syncOutputStream(fos, durableSync);
+        } catch (IOException e) {
+            siblingTmp.delete();
+            throw e;
         }
         if (!siblingTmp.renameTo(target)) {
-            try (FileInputStream fis = new FileInputStream(siblingTmp);
-                 FileOutputStream fos = new FileOutputStream(target)) {
-                byte[] buf = new byte[32768];
-                int n;
-                while ((n = fis.read(buf)) != -1) {
-                    fos.write(buf, 0, n);
-                }
-                fos.flush();
-            } finally {
-                siblingTmp.delete();
-            }
+            siblingTmp.delete();
+            throw new IOException("Atomic rename failed for " + target.getName());
         }
         source.delete();
     }
 
-    private static void writeBytesAtomically(File stagingDir, File target, byte[] data) throws IOException {
-        ensureDir(stagingDir);
-        File tmp = new File(stagingDir, "put_" + UUID.randomUUID().toString() + ".tmp");
+    private static void writeBytesAtomically(File target, byte[] data, boolean durableSync) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        // Create temp file directly in target's parent directory so POSIX rename() is always atomic
+        File tmp = new File(parent, ".tmp_" + UUID.randomUUID().toString() + "_" + target.getName());
         try (FileOutputStream fos = new FileOutputStream(tmp)) {
             if (data != null && data.length > 0) {
                 fos.write(data);
             }
-            fos.flush();
+            syncOutputStream(fos, durableSync);
         } catch (IOException e) {
             tmp.delete();
             throw e;
         }
-        try {
-            atomicMoveFile(tmp, target);
-        } catch (IOException e) {
+        if (!tmp.renameTo(target)) {
             tmp.delete();
-            throw e;
+            throw new IOException("Atomic rename failed for " + target.getName());
         }
     }
 
@@ -337,7 +368,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
                 newType = TYPE_ASSET;
                 newFileName = assetBase;
                 ensureDir(assetsDir);
-                writeBytesAtomically(stagingDir, new File(assetsDir, assetBase), safeData);
+                writeBytesAtomically(new File(assetsDir, assetBase), safeData, false);
                 cv.put("storage_type", TYPE_ASSET);
                 cv.putNull("v");
                 cv.put("file_name", assetBase);
@@ -350,7 +381,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
                 newType = TYPE_FILE;
                 newFileName = blobFileNameForKey(key);
                 ensureDir(blobsDir);
-                writeBytesAtomically(stagingDir, new File(blobsDir, newFileName), safeData);
+                writeBytesAtomically(new File(blobsDir, newFileName), safeData, isCriticalDatabaseKey(key));
                 cv.put("storage_type", TYPE_FILE);
                 cv.putNull("v");
                 cv.put("file_name", newFileName);
@@ -391,17 +422,18 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         if (handle == null) {
             throw new IOException("Unknown SQLite write stream: " + streamId);
         }
+        String key = handle.key;
+        boolean durableSync = isCriticalDatabaseKey(key);
         long totalBytes;
         synchronized (handle) {
             try {
-                handle.out.flush();
+                syncOutputStream(handle.out, durableSync);
             } finally {
                 handle.out.close();
             }
             totalBytes = handle.totalBytes;
         }
 
-        String key = handle.key;
         String assetBase = extractDirectAssetBasename(key);
 
         try {
@@ -420,7 +452,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
                     newType = TYPE_ASSET;
                     newFileName = assetBase;
                     ensureDir(assetsDir);
-                    atomicMoveFile(handle.tempFile, new File(assetsDir, assetBase));
+                    atomicMoveFile(handle.tempFile, new File(assetsDir, assetBase), false);
                     cv.put("storage_type", TYPE_ASSET);
                     cv.putNull("v");
                     cv.put("file_name", assetBase);
@@ -445,7 +477,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
                     newType = TYPE_FILE;
                     newFileName = blobFileNameForKey(key);
                     ensureDir(blobsDir);
-                    atomicMoveFile(handle.tempFile, new File(blobsDir, newFileName));
+                    atomicMoveFile(handle.tempFile, new File(blobsDir, newFileName), durableSync);
                     cv.put("storage_type", TYPE_FILE);
                     cv.putNull("v");
                     cv.put("file_name", newFileName);

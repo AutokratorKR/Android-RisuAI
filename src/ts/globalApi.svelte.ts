@@ -359,26 +359,63 @@ export let requiresFullEncoderReload = $state({
     state: false
 })
 
-let notifyDbChangedHook: ((chaId?: string) => void) | null = null
+let notifyDbChangedHook: ((chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) => void) | null = null
 
-export function markDbChanged(chaId?: string) {
+export function markDbChanged(chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) {
+    if (opts?.fullReload) {
+        requiresFullEncoderReload.state = true
+    }
     if (notifyDbChangedHook) {
-        notifyDbChangedHook(chaId)
+        notifyDbChangedHook(chaId, opts)
     }
 }
 
-function hashBytesFnv1a(data: Uint8Array): number {
-    let hash = 0x811c9dc5
+/**
+ * Dual independent 32-bit hashes (FNV-1a + DJB2-XOR mix) computed in a single pass
+ * for effective 64-bit change detection with negligible collision probability.
+ */
+function hashBytes64(data: Uint8Array): [number, number] {
+    let h1 = 0x811c9dc5
+    let h2 = 5381
     const len = data.length
     for (let i = 0; i < len; i++) {
-        hash ^= data[i]
-        hash = Math.imul(hash, 0x01000193)
+        const b = data[i]
+        h1 ^= b
+        h1 = Math.imul(h1, 0x01000193)
+        h2 = ((h2 << 5) + h2) ^ b
     }
-    return hash >>> 0
+    return [h1 >>> 0, h2 >>> 0]
 }
 
 export async function saveDb() {
     let changed = false
+    let wakeResolver: (() => void) | null = null
+
+    function wakeSaveLoop() {
+        if (wakeResolver) {
+            const resolve = wakeResolver
+            wakeResolver = null
+            resolve()
+        }
+    }
+
+    function waitForSaveSignal(timeoutMs: number): Promise<void> {
+        return new Promise((resolve) => {
+            let done = false
+            const finish = () => {
+                if (done) return
+                done = true
+                if (wakeResolver === finish) {
+                    wakeResolver = null
+                }
+                clearTimeout(timer)
+                resolve()
+            }
+            const timer = setTimeout(finish, timeoutMs)
+            wakeResolver = finish
+        })
+    }
+
     syncDrive()
     let gotChannel = false
     const sessionID = v4()
@@ -411,7 +448,7 @@ export async function saveDb() {
     }
 
     // On Android native SQLite WAL storage, skip redundant per-block IndexedDB cache writes
-    // (database.bin is written atomically and backed up cleanly without IndexedDB thrash)
+    // (database.bin is written atomically with fsync and backed up cleanly without IndexedDB thrash)
     let encoder = new RisuSaveEncoder({ cache: !isCapacitor })
     await encoder.init(getDatabase(), {
         compression: forageStorage.isAccount,
@@ -422,12 +459,21 @@ export async function saveDb() {
 
         let selIdState = $state(0)
 
-        const debounceTime = isCapacitor ? 1200 : 500;
+        const debounceTime = isCapacitor ? 800 : 500;
         let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 
         selectedCharID.subscribe((v) => {
             selIdState = v
         })
+
+        function triggerSaveNow() {
+            if (saveTimeout) {
+                clearTimeout(saveTimeout);
+                saveTimeout = null;
+            }
+            changed = true;
+            wakeSaveLoop();
+        }
 
         function saveTimeoutExecute() {
             if (saveTimeout) {
@@ -436,22 +482,25 @@ export async function saveDb() {
             saveTimeout = setTimeout(() => {
                 saveTimeout = null;
                 changed = true;
+                wakeSaveLoop();
             }, debounceTime);
         }
 
         function flushPendingSaveNow() {
-            if (saveTimeout) {
-                clearTimeout(saveTimeout);
-                saveTimeout = null;
-                changed = true;
+            if (saveTimeout || changed || saveKV.hasDirty()) {
+                triggerSaveNow();
             }
         }
 
-        notifyDbChangedHook = (chaId?: string) => {
-            if (chaId && changeTracker.character[0] !== chaId) {
+        notifyDbChangedHook = (chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) => {
+            if (chaId && !changeTracker.character.includes(chaId)) {
                 changeTracker.character.unshift(chaId)
             }
-            saveTimeoutExecute()
+            if (opts?.immediate) {
+                triggerSaveNow()
+            } else {
+                saveTimeoutExecute()
+            }
         }
 
         if (isCapacitor && typeof document !== 'undefined') {
@@ -461,6 +510,9 @@ export async function saveDb() {
                 }
             })
             window.addEventListener('pagehide', () => {
+                flushPendingSaveNow()
+            })
+            window.addEventListener('beforeunload', () => {
                 flushPendingSaveNow()
             })
         }
@@ -509,7 +561,8 @@ export async function saveDb() {
                 }
                 if (isCapacitor && Array.isArray(activeChar.chats)) {
                     // Track lightweight metadata for all chats and deep-snapshot ONLY the active chat
-                    // (avoids cloning 20+ inactive chats on every keystroke or streaming token)
+                    // (avoids cloning 20+ inactive chats on every keystroke or streaming token;
+                    // plugin writes & dynamic editor explicitly notify via markDbChanged)
                     const chats = activeChar.chats
                     chats.length
                     for (let ci = 0; ci < chats.length; ci++) {
@@ -550,14 +603,15 @@ export async function saveDb() {
 
     let savetrys = 0
     let lastSavedLen = -1
-    let lastSavedHash = 0
+    let lastSavedHash1 = 0
+    let lastSavedHash2 = 0
     let lastBackupAt = 0
     const CAPACITOR_BACKUP_INTERVAL_MS = 60_000
-    await sleep(1000)
+    await waitForSaveSignal(1000)
     while (true) {
         //SaveKV is not reactive: it reports its own changes
         if (!changed && !saveKV.hasDirty()) {
-            await sleep(500)
+            await waitForSaveSignal(500)
             continue
         }
 
@@ -606,16 +660,20 @@ export async function saveDb() {
                 continue
             }
             const dbData = new Uint8Array(encoded)
-            const currentHash = hashBytesFnv1a(dbData)
+            const [hash1, hash2] = hashBytes64(dbData)
             const isIdenticalToLastSave = (
+                lastSavedLen >= 0 &&
                 dbData.byteLength === lastSavedLen &&
-                currentHash === lastSavedHash &&
+                hash1 === lastSavedHash1 &&
+                hash2 === lastSavedHash2 &&
                 kvDirty.length === 0
             )
             if (isIdenticalToLastSave) {
                 savetrys = 0
                 saving.state = false
-                await sleep(500)
+                if (!changed) {
+                    await waitForSaveSignal(250)
+                }
                 continue
             }
 
@@ -641,22 +699,28 @@ export async function saveDb() {
                 }
             }
             lastSavedLen = dbData.byteLength
-            lastSavedHash = currentHash
+            lastSavedHash1 = hash1
+            lastSavedHash2 = hash2
             if (isTauri && !forageStorage.isAccount) {
                 await getDbBackups()
             }
             savetrys = 0
             await saveDbKei()
-            await sleep(500)
+            if (!changed) {
+                await waitForSaveSignal(isCapacitor ? 250 : 500)
+            }
         } catch (error) {
             //the KV blocks were not written; encode them again on the next attempt
             saveKV.markDirty(kvDirty)
+            lastSavedLen = -1
             savetrys += 1
             if (savetrys > 4) {
                 alertError(error)
             }
             else {
                 console.error(error)
+                changed = true
+                await sleep(1000)
             }
         }
 

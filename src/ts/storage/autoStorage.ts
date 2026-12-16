@@ -265,6 +265,7 @@ export class AutoStorage{
             const orderedKeys = hasMainDb ? [...nonDbKeys, "database/database.bin"] : nonDbKeys
             const total = orderedKeys.length
             let expectedDbBytes = -1
+            let expectedDbHeader: Uint8Array | null = null
 
             for (let idx = 0; idx < total; idx++) {
                 const key = orderedKeys[idx]
@@ -276,17 +277,25 @@ export class AutoStorage{
                 if (!bytes) continue
                 if (key === "database/database.bin") {
                     expectedDbBytes = bytes.byteLength
+                    expectedDbHeader = bytes.slice(0, Math.min(16, bytes.byteLength))
                 }
                 await sqlite.setItem(key, bytes)
             }
 
-            // Strict verification before finalizing
+            // Strict byte-length & header verification before finalizing
             if (expectedDbBytes >= 0) {
                 const verified = await sqlite.getItem("database/database.bin")
                 if (!verified || verified.byteLength !== expectedDbBytes) {
                     throw new Error(
                         `SQLite migration verification mismatch (expected ${expectedDbBytes}, got ${verified?.byteLength ?? -1})`
                     )
+                }
+                if (expectedDbHeader) {
+                    for (let h = 0; h < expectedDbHeader.length; h++) {
+                        if (verified[h] !== expectedDbHeader[h]) {
+                            throw new Error(`SQLite migration header byte mismatch at offset ${h}`)
+                        }
+                    }
                 }
             }
 
