@@ -4,13 +4,13 @@
     import { cubicOut } from 'svelte/easing';
     import {
         ArrowDownAZIcon,
-        ArrowLeftRightIcon,
         ArrowUpDownIcon,
         CheckIcon,
         ChevronLeftIcon,
         ChevronRightIcon,
         CopyIcon,
         DownloadIcon,
+        GripVerticalIcon,
         PencilIcon,
         RefreshCwIcon,
         SearchIcon,
@@ -39,11 +39,32 @@
     // Position carousel ONCE on lightbox open (never hijack scrollLeft mid-swipe when activeIdx updates!)
     let lightboxPositioned = false;
 
-    // Gallery reorder mode & sort menu
+    // Gallery reorder mode, drag-and-drop, & sort menu
+    let galleryScrollEl: HTMLDivElement | null = $state(null);
     let reorderMode = $state(false);
     let replacingAsset = $state(false);
     let galleryToast = $state('');
     let galleryToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let draggingGridOrigIdx = $state(-1);
+    let dragOverGridOrigIdx = $state(-1);
+    let suppressGridClickUntil = 0;
+
+    interface GalleryDragState {
+        fromOrigIdx: number;
+        mode: 'touch' | 'pointer';
+        pointerId?: number;
+        handleEl?: HTMLElement;
+        ghost: HTMLElement;
+        halfW: number;
+        halfH: number;
+        lastClientX: number;
+        lastClientY: number;
+        autoScrollRaf: number;
+    }
+    let galleryDrag: GalleryDragState | null = null;
+    let galleryHoldTimer = 0;
+    let galleryHoldStart = { x: 0, y: 0 };
 
     // Inline asset rename state & feedback inside preview lightbox
     let editingName = $state(false);
@@ -106,6 +127,7 @@
     let hasNext = $derived(activeIdx >= 0 && activeIdx < filteredItems.length - 1);
 
     function openLightboxAt(idx: number) {
+        if (performance.now() < suppressGridClickUntil) return;
         if (idx < 0 || idx >= filteredItems.length) return;
         editingName = false;
         lightboxPositioned = false;
@@ -226,11 +248,219 @@
         }
     }
 
-    function handleMoveInGallery(fromOrigIndex: number, toOrigIndex: number) {
+    function updateGalleryDragTarget(clientX: number, clientY: number) {
+        if (!galleryDrag || !galleryScrollEl) return;
+        const cards = Array.from(galleryScrollEl.querySelectorAll<HTMLElement>('[data-asset-card-idx]'));
+        let bestIdx = galleryDrag.fromOrigIdx;
+        let bestDist = Infinity;
+
+        for (const card of cards) {
+            const idx = parseInt(card.dataset.assetCardIdx ?? '', 10);
+            if (Number.isNaN(idx)) continue;
+            const r = card.getBoundingClientRect();
+            if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+                bestIdx = idx;
+                bestDist = 0;
+                break;
+            }
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const d = Math.hypot(clientX - cx, clientY - cy);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = idx;
+            }
+        }
+        dragOverGridOrigIdx = bestIdx;
+    }
+
+    function runGalleryAutoScroll() {
+        if (!galleryDrag || !galleryScrollEl) return;
+        const rect = galleryScrollEl.getBoundingClientRect();
+        const edge = 64;
+        let delta = 0;
+        if (galleryDrag.lastClientY < rect.top + edge) {
+            const ratio = Math.min(1, (rect.top + edge - galleryDrag.lastClientY) / edge);
+            delta = -Math.ceil(ratio * 14);
+        } else if (galleryDrag.lastClientY > rect.bottom - edge) {
+            const ratio = Math.min(1, (galleryDrag.lastClientY - (rect.bottom - edge)) / edge);
+            delta = Math.ceil(ratio * 14);
+        }
+        if (delta !== 0) {
+            galleryScrollEl.scrollTop += delta;
+            updateGalleryDragTarget(galleryDrag.lastClientX, galleryDrag.lastClientY);
+        }
+        galleryDrag.autoScrollRaf = requestAnimationFrame(runGalleryAutoScroll);
+    }
+
+    function beginGalleryDrag(
+        origIdx: number,
+        cardEl: HTMLElement,
+        clientX: number,
+        clientY: number,
+        mode: 'touch' | 'pointer',
+        pointerId?: number,
+        handleEl?: HTMLElement
+    ) {
+        if (!assetViewerStore.onMove || searchQuery.trim() || assetViewerStore.items.length <= 1) return;
+        cleanupGalleryDrag();
+
+        const rect = cardEl.getBoundingClientRect();
+        const ghost = cardEl.cloneNode(true) as HTMLElement;
+        const halfW = rect.width / 2;
+        const halfH = rect.height / 2;
+        ghost.style.cssText =
+            `position:fixed;pointer-events:none;z-index:9999;opacity:0.88;transform:scale(1.05);` +
+            `width:${rect.width}px;height:${rect.height}px;` +
+            `left:${clientX - halfW}px;top:${clientY - halfH}px;` +
+            `box-shadow:0 14px 32px rgba(0,0,0,0.65);border-color:#60a5fa;`;
+        document.body.appendChild(ghost);
+        try { navigator.vibrate?.(22); } catch {}
+
+        draggingGridOrigIdx = origIdx;
+        dragOverGridOrigIdx = origIdx;
+
+        galleryDrag = {
+            fromOrigIdx: origIdx,
+            mode,
+            pointerId,
+            handleEl,
+            ghost,
+            halfW,
+            halfH,
+            lastClientX: clientX,
+            lastClientY: clientY,
+            autoScrollRaf: 0,
+        };
+        galleryDrag.autoScrollRaf = requestAnimationFrame(runGalleryAutoScroll);
+    }
+
+    function finishGalleryDrag() {
+        if (!galleryDrag) return;
+        const fromIdx = galleryDrag.fromOrigIdx;
+        const toIdx = dragOverGridOrigIdx;
+        cleanupGalleryDrag();
+        suppressGridClickUntil = performance.now() + 380;
+
+        if (toIdx >= 0 && toIdx !== fromIdx && toIdx < assetViewerStore.items.length) {
+            moveAssetInViewer(fromIdx, toIdx);
+            showGalleryToast(`위치 이동: #${fromIdx + 1} → #${toIdx + 1}`);
+        }
+    }
+
+    function cleanupGalleryDrag() {
+        if (galleryHoldTimer) {
+            clearTimeout(galleryHoldTimer);
+            galleryHoldTimer = 0;
+        }
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('pointermove', onGalleryPointerMove);
+            window.removeEventListener('pointerup', onGalleryPointerUp);
+            window.removeEventListener('pointercancel', onGalleryPointerUp);
+        }
+        if (galleryDrag) {
+            if (galleryDrag.autoScrollRaf) cancelAnimationFrame(galleryDrag.autoScrollRaf);
+            if (galleryDrag.handleEl && galleryDrag.pointerId !== undefined) {
+                try { galleryDrag.handleEl.releasePointerCapture(galleryDrag.pointerId); } catch {}
+            }
+            galleryDrag.ghost.remove();
+            galleryDrag = null;
+        }
+        draggingGridOrigIdx = -1;
+        dragOverGridOrigIdx = -1;
+    }
+
+    // Immediate 0ms drag via Grip handle (touch + mouse)
+    function startGalleryHandleDrag(origIdx: number, e: PointerEvent) {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
         if (!assetViewerStore.onMove || searchQuery.trim()) return;
-        if (toOrigIndex < 0 || toOrigIndex >= assetViewerStore.items.length || fromOrigIndex === toOrigIndex) return;
-        moveAssetInViewer(fromOrigIndex, toOrigIndex);
-        showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${toOrigIndex + 1}`);
+        const handleEl = e.currentTarget as HTMLElement;
+        const cardEl = handleEl.closest<HTMLElement>('[data-asset-card-idx]');
+        if (!cardEl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { handleEl.setPointerCapture(e.pointerId); } catch {}
+        beginGalleryDrag(origIdx, cardEl, e.clientX, e.clientY, 'pointer', e.pointerId, handleEl);
+        window.addEventListener('pointermove', onGalleryPointerMove, { passive: false });
+        window.addEventListener('pointerup', onGalleryPointerUp);
+        window.addEventListener('pointercancel', onGalleryPointerUp);
+    }
+
+    function onGalleryPointerMove(e: PointerEvent) {
+        if (!galleryDrag || galleryDrag.mode !== 'pointer' || e.pointerId !== galleryDrag.pointerId) return;
+        e.preventDefault();
+        galleryDrag.lastClientX = e.clientX;
+        galleryDrag.lastClientY = e.clientY;
+        galleryDrag.ghost.style.left = `${e.clientX - galleryDrag.halfW}px`;
+        galleryDrag.ghost.style.top = `${e.clientY - galleryDrag.halfH}px`;
+        updateGalleryDragTarget(e.clientX, e.clientY);
+    }
+
+    function onGalleryPointerUp(e: PointerEvent) {
+        if (!galleryDrag || galleryDrag.mode !== 'pointer' || e.pointerId !== galleryDrag.pointerId) return;
+        finishGalleryDrag();
+    }
+
+    // Long-press (300ms) drag anywhere on a gallery card (touch)
+    function handleCardTouchStart(origIdx: number, e: TouchEvent) {
+        if (!assetViewerStore.onMove || searchQuery.trim() || assetViewerStore.items.length <= 1) return;
+        if (e.touches.length !== 1) {
+            cleanupGalleryDrag();
+            return;
+        }
+        const t = e.touches[0];
+        galleryHoldStart = { x: t.clientX, y: t.clientY };
+        const cardEl = e.currentTarget as HTMLElement;
+        if (galleryHoldTimer) clearTimeout(galleryHoldTimer);
+        galleryHoldTimer = window.setTimeout(() => {
+            galleryHoldTimer = 0;
+            beginGalleryDrag(origIdx, cardEl, galleryHoldStart.x, galleryHoldStart.y, 'touch');
+        }, 300);
+    }
+
+    function handleGalleryTouchMove(e: TouchEvent) {
+        if (e.touches.length === 0) return;
+        const t = e.touches[0];
+        if (!galleryDrag) {
+            if (Math.abs(t.clientX - galleryHoldStart.x) > 10 || Math.abs(t.clientY - galleryHoldStart.y) > 10) {
+                if (galleryHoldTimer) {
+                    clearTimeout(galleryHoldTimer);
+                    galleryHoldTimer = 0;
+                }
+            }
+            return;
+        }
+        if (galleryDrag.mode !== 'touch') return;
+        e.preventDefault();
+        galleryDrag.lastClientX = t.clientX;
+        galleryDrag.lastClientY = t.clientY;
+        galleryDrag.ghost.style.left = `${t.clientX - galleryDrag.halfW}px`;
+        galleryDrag.ghost.style.top = `${t.clientY - galleryDrag.halfH}px`;
+        updateGalleryDragTarget(t.clientX, t.clientY);
+    }
+
+    function handleGalleryTouchEnd() {
+        if (galleryHoldTimer) {
+            clearTimeout(galleryHoldTimer);
+            galleryHoldTimer = 0;
+        }
+        if (galleryDrag && galleryDrag.mode === 'touch') {
+            finishGalleryDrag();
+        }
+    }
+
+    function attachGalleryTouchDrag(node: HTMLDivElement) {
+        node.addEventListener('touchmove', handleGalleryTouchMove, { passive: false });
+        node.addEventListener('touchend', handleGalleryTouchEnd);
+        node.addEventListener('touchcancel', cleanupGalleryDrag);
+        return {
+            destroy() {
+                cleanupGalleryDrag();
+                node.removeEventListener('touchmove', handleGalleryTouchMove);
+                node.removeEventListener('touchend', handleGalleryTouchEnd);
+                node.removeEventListener('touchcancel', cleanupGalleryDrag);
+            },
+        };
     }
 
     async function handlePromptMove(fromOrigIndex: number, fromLightbox = false) {
@@ -251,16 +481,6 @@
         } else {
             showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
         }
-    }
-
-    function handleMoveInLightbox(delta: -1 | 1) {
-        if (!activeItem || !assetViewerStore.onMove || searchQuery.trim()) return;
-        const target = activeIdx + delta;
-        if (target < 0 || target >= filteredItems.length) return;
-        const nextIdx = moveAssetInViewer(activeItem.origIndex, target);
-        lightboxPositioned = false;
-        activeIdx = nextIdx;
-        showLightboxToast(`위치 이동: #${nextIdx + 1} / ${assetViewerStore.items.length}`);
     }
 
     function handleSortChange(mode: AssetSortMode) {
@@ -333,6 +553,7 @@
     });
 
     onDestroy(() => {
+        cleanupGalleryDrag();
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
         if (renamePulseTimer) clearTimeout(renamePulseTimer);
         if (toastTimer) clearTimeout(toastTimer);
@@ -439,8 +660,18 @@
         </div>
     {/if}
 
-    <!-- Gallery Grid -->
-    <div class="flex-1 min-h-0 overflow-y-auto p-3">
+    <!-- Gallery Grid (supports long-press drag & grip-handle drag!) -->
+    <div
+        bind:this={galleryScrollEl}
+        use:attachGalleryTouchDrag
+        class="flex-1 min-h-0 overflow-y-auto p-3 select-none"
+        style="-webkit-touch-callout: none; -webkit-user-select: none;"
+    >
+        {#if assetViewerStore.onMove && !searchQuery.trim() && filteredItems.length > 1}
+            <div class="text-[11px] text-white/45 mb-2 text-center">
+                에셋을 꾹 누르거나 편집 모드의 손잡이를 잡아 끌어서 순서를 바꿀 수 있습니다.
+            </div>
+        {/if}
         {#if filteredItems.length === 0}
             <div class="w-full h-full flex items-center justify-center text-white/50 text-sm">
                 {language.noData || '표시할 에셋이 없습니다.'}
@@ -449,7 +680,20 @@
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
                 {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
                     {@const imgSrc = resolvedUrlMap[item.path]}
-                    <div class="group flex flex-col justify-start items-stretch rounded-lg overflow-hidden border border-white/15 bg-white/5 hover:border-blue-400 transition-colors text-left">
+                    {@const isBeingDragged = draggingGridOrigIdx === item.origIndex}
+                    {@const isDropTarget = draggingGridOrigIdx >= 0 && dragOverGridOrigIdx === item.origIndex && draggingGridOrigIdx !== item.origIndex}
+                    <div
+                        data-asset-card-idx={item.origIndex}
+                        class={`group flex flex-col justify-start items-stretch rounded-lg overflow-hidden border transition-all duration-150 text-left ${
+                            isBeingDragged
+                                ? 'opacity-30 border-blue-400/60 bg-white/5'
+                                : isDropTarget
+                                    ? 'border-blue-400 ring-2 ring-blue-400 scale-[1.03] bg-blue-500/15'
+                                    : 'border-white/15 bg-white/5 hover:border-blue-400'
+                        }`}
+                        ontouchstart={(e) => handleCardTouchStart(item.origIndex, e)}
+                        oncontextmenu={(e) => { if (assetViewerStore.onMove && !searchQuery.trim()) e.preventDefault(); }}
+                    >
                         <button
                             type="button"
                             class="w-full aspect-square bg-black/50 flex items-start justify-center overflow-hidden relative p-0 border-0 cursor-pointer"
@@ -460,7 +704,7 @@
                                     <!-- svelte-ignore a11y_media_has_caption -->
                                     <video
                                         src={imgSrc}
-                                        class="w-full h-full object-contain object-top"
+                                        class="w-full h-full object-contain object-top pointer-events-none"
                                         muted
                                         playsinline
                                         preload="metadata"
@@ -474,7 +718,8 @@
                                         alt={item.name}
                                         loading="lazy"
                                         decoding="async"
-                                        class="w-full h-full object-contain object-top"
+                                        draggable="false"
+                                        class="w-full h-full object-contain object-top pointer-events-none"
                                     />
                                 {/if}
                             {:else}
@@ -489,34 +734,26 @@
                             {#if reorderMode}
                                 <div class="flex items-center justify-between gap-1 pt-0.5">
                                     {#if assetViewerStore.onMove && !searchQuery.trim()}
-                                        <div class="flex items-center gap-1">
-                                            <button
-                                                type="button"
-                                                disabled={item.origIndex === 0}
-                                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 text-white transition-colors"
-                                                title="앞으로 이동"
-                                                onclick={() => handleMoveInGallery(item.origIndex, item.origIndex - 1)}
-                                            >
-                                                <ChevronLeftIcon size={13} />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-blue-600/80 text-[10px] text-white/90 tabular-nums transition-colors"
-                                                title="번호로 위치 이동"
-                                                onclick={() => handlePromptMove(item.origIndex, false)}
-                                            >
-                                                #{item.origIndex + 1}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                disabled={item.origIndex >= assetViewerStore.items.length - 1}
-                                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 text-white transition-colors"
-                                                title="뒤로 이동"
-                                                onclick={() => handleMoveInGallery(item.origIndex, item.origIndex + 1)}
-                                            >
-                                                <ChevronRightIcon size={13} />
-                                            </button>
-                                        </div>
+                                        <button
+                                            type="button"
+                                            class="flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-blue-600/80 text-[10px] text-white cursor-grab active:cursor-grabbing select-none transition-colors"
+                                            style="touch-action: none; -webkit-touch-callout: none;"
+                                            title="잡고 끌어서 위치 이동"
+                                            onpointerdown={(e) => startGalleryHandleDrag(item.origIndex, e)}
+                                            ontouchstart={(e) => e.stopPropagation()}
+                                        >
+                                            <GripVerticalIcon size={12} />
+                                            <span>잡고 끌기</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="px-1.5 py-1 rounded bg-white/10 hover:bg-blue-600/80 text-[10px] text-white/85 tabular-nums transition-colors"
+                                            title="번호로 바로 이동"
+                                            ontouchstart={(e) => e.stopPropagation()}
+                                            onclick={() => handlePromptMove(item.origIndex, false)}
+                                        >
+                                            #{item.origIndex + 1}
+                                        </button>
                                     {/if}
                                     {#if assetViewerStore.onReplace}
                                         <button
@@ -524,6 +761,7 @@
                                             disabled={replacingAsset}
                                             class="flex items-center gap-1 px-1.5 py-1 rounded bg-amber-600/80 hover:bg-amber-500 disabled:opacity-40 text-[10px] text-white transition-colors ml-auto"
                                             title="에셋 파일 교체"
+                                            ontouchstart={(e) => e.stopPropagation()}
                                             onclick={() => handleReplaceAsset(item.origIndex, false)}
                                         >
                                             <RefreshCwIcon size={11} class={replacingAsset ? 'animate-spin' : ''} />
@@ -621,38 +859,10 @@
 
             {#if !editingName}
                 <div
-                    class="flex items-center gap-1 shrink-0"
+                    class="flex items-center gap-1.5 shrink-0"
                     in:fade={{ duration: 180, easing: cubicOut }}
                     out:fade={{ duration: 100 }}
                 >
-                    {#if assetViewerStore.onMove && !searchQuery.trim() && filteredItems.length > 1}
-                        <button
-                            type="button"
-                            disabled={!hasPrev}
-                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 active:scale-95 text-white transition-all duration-150"
-                            title="에셋 순서 앞으로 이동"
-                            onclick={() => handleMoveInLightbox(-1)}
-                        >
-                            <ChevronLeftIcon size={15} />
-                        </button>
-                        <button
-                            type="button"
-                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 active:scale-95 text-white transition-all duration-150"
-                            title="번호로 위치 이동"
-                            onclick={() => handlePromptMove(activeItem.origIndex, true)}
-                        >
-                            <ArrowLeftRightIcon size={14} />
-                        </button>
-                        <button
-                            type="button"
-                            disabled={!hasNext}
-                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 active:scale-95 text-white transition-all duration-150"
-                            title="에셋 순서 뒤로 이동"
-                            onclick={() => handleMoveInLightbox(1)}
-                        >
-                            <ChevronRightIcon size={15} />
-                        </button>
-                    {/if}
                     {#if assetViewerStore.onReplace}
                         <button
                             type="button"

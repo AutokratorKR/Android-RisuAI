@@ -5,7 +5,7 @@
     import { DBState } from 'src/ts/stores.svelte';
     import { untrack, onDestroy } from 'svelte';
     import { CharConfigSubMenu, MobileGUI, ShowRealmFrameStore, selectedCharID, hypaV3ModalOpen } from "../../ts/stores.svelte";
-    import { PlusIcon, SmileIcon, TrashIcon, UserIcon, ActivityIcon, BookIcon, User, Braces, Volume2Icon, DownloadIcon, HardDriveUploadIcon, Share2Icon, ImageIcon, ImageOffIcon, ArrowUp, ArrowDown, RefreshCwIcon, ArrowDownAZIcon } from '@lucide/svelte'
+    import { PlusIcon, SmileIcon, TrashIcon, UserIcon, ActivityIcon, BookIcon, User, Braces, Volume2Icon, DownloadIcon, HardDriveUploadIcon, Share2Icon, ImageIcon, ImageOffIcon, ArrowUp, ArrowDown, RefreshCwIcon, ArrowDownAZIcon, GripVerticalIcon } from '@lucide/svelte'
     import Check from "../UI/GUI/CheckInput.svelte";
     import { addCharEmotion, addingEmotion, getCharImage, rmCharEmotion, selectCharImg, makeGroupImage, removeChar, changeCharImage } from "../../ts/characters";
     import LoreBook from "./LoreBook/LoreBookSetting.svelte";
@@ -90,7 +90,185 @@
 
     onDestroy(() => {
         if (tokenizeTimer) clearTimeout(tokenizeTimer)
+        cleanupAssetRowDrag()
     })
+
+    // ==================== Grab-and-Drag Reordering for Additional Assets ====================
+    let assetTableBodyEl: HTMLTableSectionElement | null = $state(null)
+    let draggingAssetIndex = $state(-1)
+    let dragOverAssetIndex = $state(-1)
+    let dragInsertAfter = $state(false)
+
+    interface AssetRowDragState {
+        fromIdx: number
+        pointerId: number
+        handleEl: HTMLElement
+        ghost: HTMLElement
+        ghostOffsetY: number
+        ghostLeft: number
+        scrollParent: HTMLElement | null
+        lastClientY: number
+        autoScrollRaf: number
+    }
+    let assetRowDrag: AssetRowDragState | null = null
+
+    function findVerticalScrollParent(el: HTMLElement | null): HTMLElement | null {
+        let cur = el?.parentElement ?? null
+        while (cur) {
+            const style = window.getComputedStyle(cur)
+            if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 4) {
+                return cur
+            }
+            cur = cur.parentElement
+        }
+        return null
+    }
+
+    function computeAssetRowDropTarget(clientY: number) {
+        if (!assetTableBodyEl || !assetRowDrag) return
+        const rows = Array.from(assetTableBodyEl.querySelectorAll<HTMLElement>('tr[data-asset-row]'))
+        if (rows.length === 0) return
+
+        let bestIdx = assetRowDrag.fromIdx
+        let bestAfter = false
+        let bestDist = Infinity
+
+        for (const row of rows) {
+            const idx = parseInt(row.dataset.assetRow ?? '', 10)
+            if (Number.isNaN(idx)) continue
+            const rect = row.getBoundingClientRect()
+            const midY = rect.top + rect.height / 2
+            const dist = Math.abs(clientY - midY)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = idx
+                bestAfter = clientY >= midY
+            }
+        }
+        dragOverAssetIndex = bestIdx
+        dragInsertAfter = bestAfter
+    }
+
+    function runAssetRowAutoScroll() {
+        if (!assetRowDrag) return
+        const sp = assetRowDrag.scrollParent
+        if (sp) {
+            const rect = sp.getBoundingClientRect()
+            const edge = 56
+            let delta = 0
+            if (assetRowDrag.lastClientY < rect.top + edge) {
+                const r = Math.min(1, (rect.top + edge - assetRowDrag.lastClientY) / edge)
+                delta = -Math.ceil(r * 12)
+            } else if (assetRowDrag.lastClientY > rect.bottom - edge) {
+                const r = Math.min(1, (assetRowDrag.lastClientY - (rect.bottom - edge)) / edge)
+                delta = Math.ceil(r * 12)
+            }
+            if (delta !== 0) {
+                sp.scrollTop += delta
+                computeAssetRowDropTarget(assetRowDrag.lastClientY)
+            }
+        }
+        assetRowDrag.autoScrollRaf = requestAnimationFrame(runAssetRowAutoScroll)
+    }
+
+    function onAssetRowPointerMove(e: PointerEvent) {
+        if (!assetRowDrag || e.pointerId !== assetRowDrag.pointerId) return
+        e.preventDefault()
+        assetRowDrag.lastClientY = e.clientY
+        assetRowDrag.ghost.style.top = `${e.clientY - assetRowDrag.ghostOffsetY}px`
+        computeAssetRowDropTarget(e.clientY)
+    }
+
+    function onAssetRowPointerUp(e: PointerEvent) {
+        if (!assetRowDrag || e.pointerId !== assetRowDrag.pointerId) return
+        const fromIdx = assetRowDrag.fromIdx
+        const overIdx = dragOverAssetIndex
+        const after = dragInsertAfter
+        cleanupAssetRowDrag()
+
+        if (overIdx >= 0 && overIdx !== fromIdx) {
+            let targetIdx = after ? overIdx + 1 : overIdx
+            if (fromIdx < targetIdx) targetIdx -= 1
+            const ch = DBState.db.characters[$selectedCharID]
+            const len = ch?.type === 'character' ? (ch.additionalAssets?.length ?? 0) : 0
+            targetIdx = Math.max(0, Math.min(len - 1, targetIdx))
+            if (targetIdx !== fromIdx) {
+                moveAdditionalAsset(fromIdx, targetIdx)
+            }
+        }
+    }
+
+    function cleanupAssetRowDrag() {
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('pointermove', onAssetRowPointerMove)
+            window.removeEventListener('pointerup', onAssetRowPointerUp)
+            window.removeEventListener('pointercancel', onAssetRowPointerUp)
+        }
+        if (assetRowDrag) {
+            if (assetRowDrag.autoScrollRaf) cancelAnimationFrame(assetRowDrag.autoScrollRaf)
+            try { assetRowDrag.handleEl.releasePointerCapture(assetRowDrag.pointerId) } catch {}
+            assetRowDrag.ghost.remove()
+            assetRowDrag = null
+        }
+        draggingAssetIndex = -1
+        dragOverAssetIndex = -1
+        dragInsertAfter = false
+    }
+
+    function startAssetRowDrag(index: number, e: PointerEvent) {
+        if (e.button !== 0 && e.pointerType === 'mouse') return
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets || ch.additionalAssets.length <= 1) return
+
+        const handleEl = e.currentTarget as HTMLElement
+        const rowEl = handleEl.closest<HTMLElement>('tr[data-asset-row]')
+        if (!rowEl) return
+
+        e.preventDefault()
+        e.stopPropagation()
+        cleanupAssetRowDrag()
+
+        const rect = rowEl.getBoundingClientRect()
+        const entry = ch.additionalAssets[index]
+        const ghost = document.createElement('div')
+        ghost.className = 'fixed pointer-events-none z-[9999] flex items-center gap-2 px-3 py-2 rounded-lg bg-[#1e2430]/95 border-2 border-blue-400 text-white shadow-2xl'
+        ghost.style.width = `${Math.max(180, rect.width)}px`
+        ghost.style.left = `${rect.left}px`
+        ghost.style.top = `${e.clientY - 24}px`
+        const numSpan = document.createElement('span')
+        numSpan.className = 'text-xs font-mono px-1.5 py-0.5 rounded bg-blue-500/30 text-blue-200 shrink-0'
+        numSpan.textContent = `#${index + 1}`
+        const nameSpan = document.createElement('span')
+        nameSpan.className = 'text-xs font-semibold truncate'
+        nameSpan.textContent = entry?.[0] || '에셋'
+        ghost.appendChild(numSpan)
+        ghost.appendChild(nameSpan)
+        document.body.appendChild(ghost)
+
+        try { handleEl.setPointerCapture(e.pointerId) } catch {}
+        try { navigator.vibrate?.(18) } catch {}
+
+        draggingAssetIndex = index
+        dragOverAssetIndex = index
+        dragInsertAfter = false
+
+        assetRowDrag = {
+            fromIdx: index,
+            pointerId: e.pointerId,
+            handleEl,
+            ghost,
+            ghostOffsetY: 24,
+            ghostLeft: rect.left,
+            scrollParent: findVerticalScrollParent(rowEl),
+            lastClientY: e.clientY,
+            autoScrollRaf: 0,
+        }
+
+        window.addEventListener('pointermove', onAssetRowPointerMove, { passive: false })
+        window.addEventListener('pointerup', onAssetRowPointerUp)
+        window.addEventListener('pointercancel', onAssetRowPointerUp)
+        assetRowDrag.autoScrollRaf = requestAnimationFrame(runAssetRowAutoScroll)
+    }
 
     const ASSET_PICKER_EXTS = ['png', 'webp', 'mp4', 'mp3', 'gif', 'jpeg', 'jpg', 'ttf', 'otf', 'css', 'webm', 'woff', 'woff2', 'svg', 'avif']
 
@@ -772,7 +950,7 @@
             {/if}
             <div class="w-full max-w-full border border-selected rounded-md p-2 mt-2">
                 <table class="contain w-full max-w-full tabler mt-2">
-                <tbody>
+                <tbody bind:this={assetTableBodyEl}>
                     <tr>
                         <th class="font-medium">{language.value}</th>
                         <th class="font-medium cursor-pointer w-10">
@@ -805,12 +983,35 @@
                         {#each DBState.db.characters[$selectedCharID].additionalAssets as assets, i (assets[1] + ':' + i)}
                             {@const ext = getAdditionalAssetExt(assets)}
                             {@const thumbSrc = assetUrlMap[assets[1]]}
-                            {@const totalAssets = DBState.db.characters[$selectedCharID].additionalAssets.length}
-                            <tr>
-                                <td class="font-medium align-top py-1.5" colspan="2">
+                            {@const isDragging = draggingAssetIndex === i}
+                            {@const isDropBefore = draggingAssetIndex >= 0 && dragOverAssetIndex === i && !dragInsertAfter && draggingAssetIndex !== i}
+                            {@const isDropAfter = draggingAssetIndex >= 0 && dragOverAssetIndex === i && dragInsertAfter && draggingAssetIndex !== i}
+                            <tr
+                                data-asset-row={i}
+                                class={`transition-opacity ${isDragging ? 'opacity-35' : ''}`}
+                            >
+                                <td
+                                    class={`font-medium align-top py-1.5 ${
+                                        isDropBefore ? 'border-t-2 border-t-blue-400' : ''
+                                    } ${
+                                        isDropAfter ? 'border-b-2 border-b-blue-400' : ''
+                                    }`}
+                                    colspan="2"
+                                >
                                     <div class="flex flex-col items-stretch gap-1.5 w-full">
                                         <div class="flex items-center justify-between gap-2 w-full">
-                                            <div class="flex items-center gap-2 min-w-0">
+                                            <div class="flex items-center gap-1.5 min-w-0">
+                                                <button
+                                                    type="button"
+                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 cursor-grab active:cursor-grabbing shrink-0 select-none"
+                                                    style="touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none;"
+                                                    title="잡고 끌어서 위치 이동"
+                                                    aria-label="잡고 끌어서 위치 이동"
+                                                    onpointerdown={(e) => startAssetRowDrag(i, e)}
+                                                    oncontextmenu={(e) => e.preventDefault()}
+                                                >
+                                                    <GripVerticalIcon size={16} />
+                                                </button>
                                                 {#if thumbSrc && DBState.db.useAdditionalAssetsPreview}
                                                     {#if ext === 'mp4'}
                                                     <!-- svelte-ignore a11y_media_has_caption -->
@@ -839,7 +1040,7 @@
                                                 <button
                                                     type="button"
                                                     class="px-1.5 py-0.5 rounded bg-darkbg border border-darkborderc text-[11px] text-textcolor2 hover:text-textcolor hover:border-blue-500 tabular-nums shrink-0 transition-colors"
-                                                    title="클릭하여 번호로 위치 이동"
+                                                    title="클릭하여 번호로 바로 이동"
                                                     onclick={() => promptMoveAdditionalAsset(i)}
                                                 >
                                                     #{i + 1}
@@ -847,26 +1048,6 @@
                                             </div>
 
                                             <div class="flex items-center gap-1 shrink-0">
-                                                <button
-                                                    type="button"
-                                                    disabled={i === 0}
-                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 disabled:opacity-30 transition-colors"
-                                                    title="위로 이동"
-                                                    aria-label="위로 이동"
-                                                    onclick={() => moveAdditionalAsset(i, i - 1)}
-                                                >
-                                                    <ArrowUp size={15} />
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    disabled={i >= totalAssets - 1}
-                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 disabled:opacity-30 transition-colors"
-                                                    title="아래로 이동"
-                                                    aria-label="아래로 이동"
-                                                    onclick={() => moveAdditionalAsset(i, i + 1)}
-                                                >
-                                                    <ArrowDown size={15} />
-                                                </button>
                                                 <button
                                                     type="button"
                                                     class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-amber-400 hover:border-amber-500 transition-colors"
