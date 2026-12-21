@@ -503,10 +503,35 @@ export async function buildPlainTextLog(options: LogExportOptions): Promise<stri
     return blocks.join('\n\n────────────────────────\n\n');
 }
 
+export type HtmlSplitMode = 'auto' | '1' | '2' | '3' | '5' | 'none';
+
+export interface SplitHtmlPart {
+    partNumber: number;
+    totalParts: number;
+    turnLabel: string;
+    messageCount: number;
+    imageCount: number;
+    clipboardHtml: string;
+    plainTextFallback: string;
+    fullHtml: string;
+    sizeChars: number;
+    sizeKb: number;
+    compacted: boolean;
+}
+
+interface RenderedMessageRecord {
+    index: number;
+    badge: string;
+    fullNodeHtml: string;
+}
+
 interface RenderedLogBundle {
     fullHtml: string;
     clipboardHtml: string;
     plainTextFallback: string;
+    inlinedHeaderHtml: string;
+    inlinedMessageNodes: string[];
+    renderedMessages: RenderedMessageRecord[];
     bodyStyles: string;
     messageNodesHtml: string[];
     bgColor: string;
@@ -514,444 +539,837 @@ interface RenderedLogBundle {
     cardBg: string;
     borderColor: string;
     headerHtml: string;
+    rootWrapperStyle: string;
+    wrapWrapperStyle: string;
 }
 
-/**
- * Splits CSS declarations or selector lists without splitting inside quotes ("...", '...')
- * or parentheses/brackets — critical so `url('data:image/png;base64,...')` is NEVER broken at `;base64,`!
- */
-function splitCssRespectingDelims(input: string, delimiter: string): string[] {
-    const out: string[] = [];
-    let depth = 0;
-    let start = 0;
-    let quote: string | null = null;
-    for (let i = 0; i < input.length; i++) {
-        const ch = input[i];
-        if (quote) {
-            if (ch === '\\') {
-                i++;
-            } else if (ch === quote) {
-                quote = null;
-            }
-        } else if (ch === '"' || ch === "'") {
-            quote = ch;
-        } else if (ch === '(' || ch === '[') {
-            depth++;
-        } else if ((ch === ')' || ch === ']') && depth > 0) {
-            depth--;
-        } else if (ch === delimiter && depth === 0) {
-            out.push(input.slice(start, i));
-            start = i + 1;
-        }
+const DROP_SERIALIZE_TAGS = new Set([
+    'SCRIPT', 'NOSCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'TEMPLATE',
+    'OBJECT', 'EMBED', 'AUDIO', 'FORM', 'INPUT', 'SELECT', 'TEXTAREA',
+    'OPTION', 'OPTGROUP',
+]);
+
+const BLOCK_NORMALIZE_TAGS = new Set([
+    'ARTICLE', 'SECTION', 'HEADER', 'FOOTER', 'ASIDE', 'MAIN', 'NAV',
+    'FIGURE', 'FIGCAPTION', 'FIELDSET', 'LEGEND', 'DL', 'DT', 'DD', 'ADDRESS', 'CENTER',
+]);
+
+const SAFE_KEEP_TAGS = new Set([
+    'DIV', 'SPAN', 'P', 'BR', 'HR', 'STRONG', 'EM', 'U', 'S', 'DEL', 'INS',
+    'SUB', 'SUP', 'PRE', 'BLOCKQUOTE', 'DETAILS', 'SUMMARY', 'UL', 'OL', 'LI',
+    'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'A', 'IMG', 'RUBY', 'RT', 'RP',
+]);
+
+function cleanCssVal(val: string): string {
+    return (val || '').replace(/"/g, "'").replace(/\s+/g, ' ').trim();
+}
+
+function serializeStyleMap(map: Map<string, string>): string {
+    const parts: string[] = [];
+    for (const [k, rawV] of map.entries()) {
+        const v = cleanCssVal(rawV);
+        if (!k || !v) continue;
+        parts.push(`${k}:${v}`);
     }
-    out.push(input.slice(start));
-    return out;
+    return parts.join(';');
 }
 
-interface ParsedCssRule {
-    selector: string;
-    decls: string;
+function extractFirstDataImageUrl(cssVal: string): string | null {
+    if (!cssVal || !cssVal.includes('data:image/')) return null;
+    const m = cssVal.match(/url\(\s*['"]?(data:image\/[^'")\s]+)['"]?\s*\)/i);
+    return m ? m[1] : null;
+}
+
+function unquoteCssContent(raw: string): string | null {
+    if (!raw || raw === 'none' || raw === 'normal' || raw === '""' || raw === "''") return null;
+    const strRegex = /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g;
+    let out = '';
+    let matched = false;
+    let m: RegExpExecArray | null;
+    while ((m = strRegex.exec(raw)) !== null) {
+        out += m[1] ?? m[2] ?? '';
+        matched = true;
+    }
+    if (!matched) return null;
+    out = out
+        .replace(/\\([0-9a-f]{1,6})\s?/gi, (_f, hex) => {
+            const cp = parseInt(hex, 16);
+            return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/\\(.)/g, '$1');
+    return out.length > 0 ? out : null;
+}
+
+function isTransparentColor(c: string): boolean {
+    if (!c) return true;
+    const t = c.replace(/\s+/g, '').toLowerCase();
+    return t === 'transparent' || t === 'rgba(0,0,0,0)' || t === 'rgb(0,0,0,0)';
+}
+
+function isZeroBox(v: string): boolean {
+    if (!v) return true;
+    return /^(?:0(?:px|em|rem|%)?\s*)+$/.test(v.trim());
+}
+
+function parsePx(v: string): number {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? n : 0;
+}
+
+function normalizeColorHexOrRgb(val: string): string {
+    return cleanCssVal(val);
 }
 
 /**
- * Balanced-brace CSS rule extractor that safely skips comments and @-rules
- * (@keyframes, @font-face, @media, @import, @charset) without mangling data: URIs.
+ * Walks all active CSS rules in the live sandbox iframe (respecting @media and @supports)
+ * so we know which elements had explicitly authored width/height/border/display rules
+ * versus Chromium's auto-computed defaults.
  */
-function extractTopLevelCssRules(cssText: string): ParsedCssRule[] {
-    const rules: ParsedCssRule[] = [];
-    const len = cssText.length;
-    let i = 0;
-
-    const skipWhitespaceAndComments = () => {
-        while (i < len) {
-            if (/\s/.test(cssText[i])) {
-                i++;
-            } else if (cssText[i] === '/' && cssText[i + 1] === '*') {
-                const end = cssText.indexOf('*/', i + 2);
-                i = end < 0 ? len : end + 2;
-            } else {
-                break;
-            }
+function buildAuthoredPropertyMap(doc: Document, win: Window): WeakMap<Element, Set<string>> {
+    const map = new WeakMap<Element, Set<string>>();
+    const record = (el: Element, styleDecl: CSSStyleDeclaration) => {
+        let set = map.get(el);
+        if (!set) {
+            set = new Set<string>();
+            map.set(el, set);
+        }
+        for (let i = 0; i < styleDecl.length; i++) {
+            set.add(styleDecl[i]);
         }
     };
 
-    const readBalancedBlock = (): string => {
-        // Assumes cssText[i] === '{'
-        const bodyStart = i + 1;
-        let depth = 1;
-        let quote: string | null = null;
-        i++;
-        while (i < len && depth > 0) {
-            const ch = cssText[i];
-            if (quote) {
-                if (ch === '\\') {
-                    i += 2;
+    const walkRules = (rules: CSSRuleList | null | undefined) => {
+        if (!rules) return;
+        for (let i = 0; i < rules.length; i++) {
+            const rule = rules[i];
+            if (rule.type === CSSRule.STYLE_RULE) {
+                const sr = rule as CSSStyleRule;
+                const sel = sr.selectorText;
+                if (!sel || sel.includes('::') || sel.includes(':hover') || sel.includes(':focus') || sel.includes(':active')) {
                     continue;
                 }
-                if (ch === quote) quote = null;
-            } else if (ch === '"' || ch === "'") {
-                quote = ch;
-            } else if (ch === '/' && cssText[i + 1] === '*') {
-                const end = cssText.indexOf('*/', i + 2);
-                i = end < 0 ? len : end + 2;
-                continue;
-            } else if (ch === '{') {
-                depth++;
-            } else if (ch === '}') {
-                depth--;
+                try {
+                    const matched = doc.querySelectorAll(sel);
+                    for (let j = 0; j < matched.length; j++) {
+                        record(matched[j], sr.style);
+                    }
+                } catch {}
+            } else if (rule.type === CSSRule.MEDIA_RULE) {
+                const mr = rule as CSSMediaRule;
+                try {
+                    if (!mr.conditionText || win.matchMedia(mr.conditionText).matches) {
+                        walkRules(mr.cssRules);
+                    }
+                } catch {
+                    walkRules(mr.cssRules);
+                }
+            } else if (rule.type === CSSRule.SUPPORTS_RULE) {
+                const supr = rule as CSSSupportsRule;
+                try {
+                    if (!supr.conditionText || CSS.supports(supr.conditionText)) {
+                        walkRules(supr.cssRules);
+                    }
+                } catch {}
+            } else if ('cssRules' in rule) {
+                try {
+                    walkRules((rule as CSSGroupingRule).cssRules);
+                } catch {}
             }
-            i++;
         }
-        return cssText.slice(bodyStart, Math.max(bodyStart, i - 1));
     };
 
-    while (i < len) {
-        skipWhitespaceAndComments();
-        if (i >= len) break;
+    for (let i = 0; i < doc.styleSheets.length; i++) {
+        try {
+            walkRules(doc.styleSheets[i].cssRules);
+        } catch {}
+    }
 
-        if (cssText[i] === '@') {
-            const headStart = i;
-            let quote: string | null = null;
-            while (i < len && cssText[i] !== '{' && cssText[i] !== ';') {
-                const ch = cssText[i];
-                if (quote) {
-                    if (ch === '\\') i++;
-                    else if (ch === quote) quote = null;
-                } else if (ch === '"' || ch === "'") {
-                    quote = ch;
-                }
-                i++;
-            }
-            const prelude = cssText.slice(headStart, i).trim().toLowerCase();
-            if (i < len && cssText[i] === ';') {
-                i++;
-            } else if (i < len && cssText[i] === '{') {
-                const inner = readBalancedBlock();
-                // Unwrap @layer / @supports / generic screen @media; skip print/keyframes/font-face/responsive overrides
-                if (prelude.startsWith('@layer') || prelude.startsWith('@supports')) {
-                    rules.push(...extractTopLevelCssRules(inner));
-                }
-            }
-            continue;
-        }
+    for (const el of Array.from(doc.querySelectorAll('[style]'))) {
+        record(el, (el as HTMLElement).style);
+    }
 
-        const selStart = i;
-        let quote: string | null = null;
-        while (i < len && cssText[i] !== '{') {
-            const ch = cssText[i];
-            if (quote) {
-                if (ch === '\\') i++;
-                else if (ch === quote) quote = null;
-            } else if (ch === '"' || ch === "'") {
-                quote = ch;
-            } else if (ch === '/' && cssText[i + 1] === '*') {
-                const end = cssText.indexOf('*/', i + 2);
-                i = end < 0 ? len : end + 2;
-                continue;
+    return map;
+}
+
+async function svgElementToDataUrl(svg: SVGSVGElement, w: number, h: number): Promise<string | null> {
+    try {
+        const clone = svg.cloneNode(true) as SVGSVGElement;
+        if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        const rw = Math.max(12, Math.min(800, Math.round(w)));
+        const rh = Math.max(12, Math.min(800, Math.round(h)));
+        clone.setAttribute('width', String(rw));
+        clone.setAttribute('height', String(rh));
+        const xml = new XMLSerializer().serializeToString(clone);
+        const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`;
+        return await new Promise<string | null>((resolve) => {
+            const img = new Image();
+            const timer = setTimeout(() => resolve(null), 1500);
+            img.onload = () => {
+                clearTimeout(timer);
+                try {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = rw * 2;
+                    canvas.height = rh * 2;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) return resolve(null);
+                    ctx.scale(2, 2);
+                    ctx.drawImage(img, 0, 0, rw, rh);
+                    resolve(canvas.toDataURL('image/png'));
+                } catch {
+                    resolve(null);
+                }
+            };
+            img.onerror = () => {
+                clearTimeout(timer);
+                resolve(null);
+            };
+            img.src = svgUrl;
+        });
+    } catch {
+        return null;
+    }
+}
+
+function isHiddenElement(el: Element, cs: CSSStyleDeclaration): boolean {
+    if (DROP_SERIALIZE_TAGS.has(el.tagName)) return true;
+    if (el.tagName === 'DIALOG' && !el.hasAttribute('open')) return true;
+    if (el.hasAttribute('popover') || el.hasAttribute('risu-ctrl')) return true;
+    if (el.classList.contains('x-risu-GH_VEX_Head_C1')) return true;
+    // Closed <details> children may report display:none in browser, so preserve them if parent <details> is kept
+    const insideClosedDetails = Boolean(el.closest('details:not([open])')) && el.tagName !== 'SUMMARY';
+    if (!insideClosedDetails && cs.display === 'none') return true;
+    if (!insideClosedDetails && cs.visibility === 'hidden' && !el.querySelector('*')) return true;
+    return false;
+}
+
+function hasAnyVisibleContent(el: Element, win: Window): boolean {
+    for (const node of Array.from(el.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            if ((node.textContent || '').trim().length > 0) return true;
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+            const child = node as Element;
+            const cs = win.getComputedStyle(child);
+            if (isHiddenElement(child, cs)) continue;
+            if (child.tagName === 'IMG' || child.tagName === 'SVG' || child.tagName === 'HR' || child.tagName === 'BR') {
+                return true;
             }
-            i++;
+            if (extractFirstDataImageUrl(cs.backgroundImage)) return true;
+            if (hasAnyVisibleContent(child, win)) return true;
         }
-        if (i >= len) break;
-        const selector = cssText.slice(selStart, i).replace(/\/\*[\s\S]*?\*\//g, '').trim();
-        const decls = readBalancedBlock();
-        if (selector && decls.trim()) {
-            rules.push({ selector, decls });
+    }
+    return false;
+}
+
+function isLayeredImageStack(el: Element, cs: CSSStyleDeclaration, win: Window): boolean {
+    if (cs.position !== 'relative') return false;
+    if ((el.textContent || '').trim().length > 0) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 24 || rect.height < 24 || rect.width > 1200 || rect.height > 1600) return false;
+    let imageLayerCount = 0;
+    let hasAbsoluteImage = false;
+    for (const desc of Array.from(el.querySelectorAll('*'))) {
+        const dcs = win.getComputedStyle(desc);
+        if (isHiddenElement(desc, dcs)) continue;
+        const isImg = desc.tagName === 'IMG' || Boolean(extractFirstDataImageUrl(dcs.backgroundImage));
+        if (isImg) {
+            imageLayerCount++;
+            if (dcs.position === 'absolute') hasAbsoluteImage = true;
+        }
+    }
+    return imageLayerCount >= 2 && hasAbsoluteImage;
+}
+
+function buildVisualStyleMap(
+    el: HTMLElement,
+    cs: CSSStyleDeclaration,
+    parentCs: CSSStyleDeclaration | null,
+    authored: Set<string> | undefined,
+    widthPx: number,
+    outTag: string
+): Map<string, string> {
+    const map = new Map<string, string>();
+    const hasAuth = (prop: string) => Boolean(authored?.has(prop));
+
+    // Background color & background image (gradients / non-empty overlays)
+    if (!isTransparentColor(cs.backgroundColor)) {
+        map.set('background-color', normalizeColorHexOrRgb(cs.backgroundColor));
+    }
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+        map.set('background-image', cleanCssVal(cs.backgroundImage));
+        if (cs.backgroundSize && cs.backgroundSize !== 'auto') {
+            map.set('background-size', cleanCssVal(cs.backgroundSize));
+        }
+        if (cs.backgroundPosition && cs.backgroundPosition !== '0% 0%') {
+            map.set('background-position', cleanCssVal(cs.backgroundPosition));
+        }
+        if (cs.backgroundRepeat && cs.backgroundRepeat !== 'repeat') {
+            map.set('background-repeat', cleanCssVal(cs.backgroundRepeat));
         }
     }
 
-    return rules;
+    // Text color (emit when different from parent or on root/links/headings/quotes)
+    if (
+        cs.color &&
+        (!parentCs || cs.color !== parentCs.color || outTag === 'a' || el.tagName === 'MARK' || el.classList.contains('rlog-content'))
+    ) {
+        map.set('color', normalizeColorHexOrRgb(cs.color));
+    }
+
+    // Typography
+    if (cs.fontSize && (!parentCs || cs.fontSize !== parentCs.fontSize)) {
+        map.set('font-size', cs.fontSize);
+    }
+    const fw = parseInt(cs.fontWeight, 10);
+    const parentFw = parentCs ? parseInt(parentCs.fontWeight, 10) : 400;
+    if (!Number.isNaN(fw) && fw !== parentFw) {
+        const isDefaultBoldTag = outTag === 'strong' || outTag === 'th' || /^h[1-6]$/.test(outTag);
+        if (!(isDefaultBoldTag && fw >= 700)) {
+            map.set('font-weight', String(fw));
+        }
+    }
+    if (cs.fontStyle === 'italic' && outTag !== 'em' && (!parentCs || parentCs.fontStyle !== 'italic')) {
+        map.set('font-style', 'italic');
+    } else if (cs.fontStyle === 'normal' && parentCs?.fontStyle === 'italic') {
+        map.set('font-style', 'normal');
+    }
+    if (cs.textDecorationLine && cs.textDecorationLine !== 'none' && outTag !== 'u' && outTag !== 's' && outTag !== 'del' && outTag !== 'ins') {
+        map.set('text-decoration', cs.textDecorationLine);
+    }
+    if (cs.textAlign && cs.textAlign !== 'start' && (!parentCs || cs.textAlign !== parentCs.textAlign)) {
+        if (!(cs.textAlign === 'left' && (!parentCs || parentCs.textAlign === 'start' || parentCs.textAlign === 'left'))) {
+            map.set('text-align', cs.textAlign);
+        }
+    }
+    if (cs.letterSpacing && cs.letterSpacing !== 'normal' && (!parentCs || cs.letterSpacing !== parentCs.letterSpacing)) {
+        map.set('letter-spacing', cs.letterSpacing);
+    }
+    if (cs.lineHeight && cs.lineHeight !== 'normal' && (!parentCs || cs.lineHeight !== parentCs.lineHeight)) {
+        map.set('line-height', cs.lineHeight);
+    }
+    if (cs.whiteSpace && (cs.whiteSpace === 'pre-wrap' || cs.whiteSpace === 'pre' || cs.whiteSpace === 'nowrap')) {
+        map.set('white-space', cs.whiteSpace);
+    }
+    if (
+        (hasAuth('font-family') || outTag === 'pre' || el.tagName === 'CODE') &&
+        cs.fontFamily &&
+        (!parentCs || cs.fontFamily !== parentCs.fontFamily)
+    ) {
+        map.set('font-family', cleanCssVal(cs.fontFamily));
+    }
+
+    // Borders
+    const sides = ['Top', 'Right', 'Bottom', 'Left'] as const;
+    const borderVals = sides.map((s) => {
+        const w = cs[`border${s}Width` as keyof CSSStyleDeclaration] as string;
+        const st = cs[`border${s}Style` as keyof CSSStyleDeclaration] as string;
+        const col = cs[`border${s}Color` as keyof CSSStyleDeclaration] as string;
+        if (!w || w === '0px' || !st || st === 'none' || isTransparentColor(col)) return '';
+        return `${w} ${st} ${normalizeColorHexOrRgb(col)}`;
+    });
+    if (borderVals[0] && borderVals.every((v) => v === borderVals[0])) {
+        map.set('border', borderVals[0]);
+    } else {
+        sides.forEach((s, idx) => {
+            if (borderVals[idx]) map.set(`border-${s.toLowerCase()}`, borderVals[idx]);
+        });
+    }
+    if (cs.borderRadius && !isZeroBox(cs.borderRadius)) {
+        map.set('border-radius', cs.borderRadius);
+    }
+    if (cs.boxShadow && cs.boxShadow !== 'none') {
+        map.set('box-shadow', cleanCssVal(cs.boxShadow));
+    }
+    if (cs.textShadow && cs.textShadow !== 'none') {
+        map.set('text-shadow', cleanCssVal(cs.textShadow));
+    }
+    if (cs.opacity && cs.opacity !== '1') {
+        map.set('opacity', cs.opacity);
+    }
+
+    // Spacing (padding & margin)
+    if (cs.padding && !isZeroBox(cs.padding)) {
+        map.set('padding', cs.padding);
+    }
+    if (cs.margin && !isZeroBox(cs.margin)) {
+        // Avoid browser auto-computed huge side margins for margin: 0 auto
+        const ml = el.style.marginLeft;
+        const mr = el.style.marginRight;
+        if (ml === 'auto' && mr === 'auto') {
+            map.set('margin', `${cs.marginTop} auto ${cs.marginBottom} auto`);
+        } else {
+            map.set('margin', cs.margin);
+        }
+    }
+
+    // Explicit authored dimensions (never lock normal flow <p>/<div> to fixed iframe width!)
+    if (outTag === 'img') {
+        const isAvatar = el.classList.contains('rlog-avatar');
+        map.set('max-width', '100%');
+        if (isAvatar) {
+            map.set('width', '36px');
+            map.set('height', '36px');
+            map.set('object-fit', 'cover');
+            map.set('display', 'inline-block');
+        } else {
+            if (hasAuth('width')) {
+                const rw = parsePx(cs.width);
+                if (rw > 0 && rw < widthPx * 0.92) map.set('width', `${Math.round(rw)}px`);
+            }
+            if (hasAuth('height') && cs.objectFit && cs.objectFit !== 'fill') {
+                const rh = parsePx(cs.height);
+                if (rh > 0) map.set('height', `${Math.round(rh)}px`);
+                map.set('object-fit', cs.objectFit);
+            } else {
+                map.set('height', 'auto');
+            }
+            if (cs.display === 'block') map.set('display', 'block');
+        }
+    } else {
+        if (hasAuth('max-width') && cs.maxWidth && cs.maxWidth !== 'none') {
+            map.set('max-width', cs.maxWidth);
+        }
+        if (hasAuth('width') && cs.width && cs.width !== 'auto') {
+            const rw = parsePx(cs.width);
+            const parentW = el.parentElement ? el.parentElement.getBoundingClientRect().width : widthPx;
+            if (rw > 0 && parentW > 0 && Math.abs(rw - parentW) <= 3) {
+                map.set('width', '100%');
+            } else if (rw > 0 && rw < widthPx * 0.92) {
+                map.set('width', `${Math.round(rw)}px`);
+                map.set('max-width', '100%');
+            }
+        }
+        if (hasAuth('height') && cs.height && cs.height !== 'auto') {
+            const rh = parsePx(cs.height);
+            if (rh > 0 && rh <= 600) {
+                map.set('height', `${Math.round(rh)}px`);
+            }
+        }
+        if (hasAuth('min-height') && cs.minHeight && !isZeroBox(cs.minHeight)) {
+            map.set('min-height', cs.minHeight);
+        }
+    }
+
+    // Display nuances (only when meaningful for rich editors)
+    if (outTag === 'span' && (cs.display === 'inline-block' || cs.display === 'block')) {
+        map.set('display', cs.display);
+    } else if (outTag === 'div' && cs.display === 'inline-block') {
+        map.set('display', 'inline-block');
+    } else if (outTag === 'table') {
+        map.set('border-collapse', cs.borderCollapse || 'collapse');
+        if (!map.has('width')) map.set('width', '100%');
+    }
+    if (cs.verticalAlign && cs.verticalAlign !== 'baseline' && (outTag === 'td' || outTag === 'th' || outTag === 'img' || map.get('display') === 'inline-block')) {
+        map.set('vertical-align', cs.verticalAlign);
+    }
+    if (cs.overflow === 'hidden' && map.has('border-radius')) {
+        map.set('overflow', 'hidden');
+    }
+    if (outTag === 'hr') {
+        map.set('border', 'none');
+        if (!map.has('border-top')) {
+            map.set('border-top', borderVals[0] || '1px solid rgba(148,163,184,0.35)');
+        }
+    }
+
+    return map;
 }
 
 /**
- * Applies CSS rules from <style> blocks directly as inline style="..." attributes
- * so pasted HTML retains its visual design even in rich editors (ArcaLive, blogs, Samsung Notes, Word)
- * and HTML code modes that strip <style> tags and :root CSS variables.
+ * Renders fullHtml inside a real hidden Chromium <iframe> so ALL CSS (@media, specificity,
+ * !important, :root & scoped CSS vars, backgroundHTML, moduleBackgroundEmbedding, ::before/::after,
+ * display:none) is computed by the real browser engine, then serializes clean ArcaLive/Froala/
+ * Naver/Samsung Notes-safe inline HTML for each message node.
  */
-function applyStyleRulesInline(container: HTMLElement, cssText: string, baseCssVars: Record<string, string>) {
-    if (!cssText || !cssText.trim()) return;
-    const parsedRules = extractTopLevelCssRules(cssText);
-    if (parsedRules.length === 0) return;
-
-    // Pass 1: Collect custom --var definitions (from :root and rules) so var(--custom) resolves cleanly
-    const cssVars: Record<string, string> = { ...baseCssVars };
-    for (const rule of parsedRules) {
-        for (const rawPart of splitCssRespectingDelims(rule.decls, ';')) {
-            const part = rawPart.trim();
-            if (!part) continue;
-            const colon = part.indexOf(':');
-            if (colon <= 0) continue;
-            const prop = part.slice(0, colon).trim();
-            if (!prop.startsWith('--')) continue;
-            const val = part.slice(colon + 1).replace(/!important/gi, '').trim();
-            if (val) cssVars[prop] = val;
-        }
-    }
-
-    const resolveVars = (input: string): string => {
-        let cur = input;
-        for (let pass = 0; pass < 3 && cur.includes('var('); pass++) {
-            const next = cur.replace(/var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g, (_m, varName, fallback) => {
-                return cssVars[varName] || (fallback ? fallback.trim() : '');
-            });
-            if (next === cur) break;
-            cur = next;
-        }
-        return cur;
-    };
-
-    // Snapshot original element inline styles so explicit inline style="..." ALWAYS beats stylesheet rules
-    const origInlineStyles = new Map<HTMLElement, [string, string][]>();
-    for (const el of Array.from(container.querySelectorAll<HTMLElement>('[style]'))) {
-        const raw = el.getAttribute('style') || '';
-        const pairs: [string, string][] = [];
-        for (const rawPart of splitCssRespectingDelims(raw, ';')) {
-            const part = rawPart.trim();
-            if (!part) continue;
-            const colon = part.indexOf(':');
-            if (colon <= 0) continue;
-            const prop = part.slice(0, colon).trim();
-            const val = resolveVars(part.slice(colon + 1).trim()).replace(/!important/gi, '').trim();
-            if (prop && val && !prop.startsWith('--')) {
-                pairs.push([prop, val]);
-            }
-        }
-        if (pairs.length > 0) {
-            origInlineStyles.set(el, pairs);
-        }
-    }
-
-    const skipGlobalSelector = /^(?:\*|:root|html|body)$/i;
-
-    // Pass 2: Apply stylesheet rules in cascade order (later rules override earlier stylesheet rules)
-    for (const rule of parsedRules) {
-        const declPairs: [string, string][] = [];
-        for (const rawPart of splitCssRespectingDelims(rule.decls, ';')) {
-            const part = rawPart.trim();
-            if (!part) continue;
-            const colon = part.indexOf(':');
-            if (colon <= 0) continue;
-            const prop = part.slice(0, colon).trim();
-            if (!prop || prop.startsWith('--')) continue;
-            const val = resolveVars(part.slice(colon + 1).trim()).replace(/!important/gi, '').trim();
-            if (val) {
-                declPairs.push([prop, val]);
-            }
-        }
-        if (declPairs.length === 0) continue;
-
-        for (const selRaw of splitCssRespectingDelims(rule.selector, ',')) {
-            const sel = selRaw.trim();
-            if (
-                !sel ||
-                skipGlobalSelector.test(sel) ||
-                sel.includes('::') ||
-                sel.includes(':hover') ||
-                sel.includes(':active') ||
-                sel.includes(':focus') ||
-                sel.includes(':visited')
-            ) {
-                continue;
-            }
-            try {
-                const matched = container.querySelectorAll<HTMLElement>(sel);
-                for (const el of matched) {
-                    for (const [prop, val] of declPairs) {
-                        el.style.setProperty(prop, val);
-                    }
-                }
-            } catch {
-                // Ignore unsupported selectors
-            }
-        }
-    }
-
-    // Pass 3: Re-apply original inline style="..." attributes on top of stylesheet rules
-    for (const [el, pairs] of origInlineStyles) {
-        for (const [prop, val] of pairs) {
-            el.style.setProperty(prop, val);
-        }
-    }
-}
-
-function buildInlineStyledClipboardHtml(params: {
-    charName: string;
-    chatName: string;
-    messageCount: number;
-    messageNodesHtml: string[];
-    extraCss: string;
+async function buildLiveInlinedNodes(params: {
+    fullHtml: string;
+    widthPx: number;
     bgColor: string;
     cardBg: string;
     textColor: string;
-    textColor2: string;
-    borderColor: string;
-    fontColorStandard: string;
-    fontColorBold: string;
-    fontColorItalic: string;
-    fontColorItalicBold: string;
-    fontColorQuote1: string;
-    fontColorQuote2: string;
-    cssVars: Record<string, string>;
-}): { html: string; plainText: string } {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(
-        `<!DOCTYPE html><html><body><div class="rlog-root"><div class="rlog-wrap">${params.messageNodesHtml.join('\n')}</div></div></body></html>`,
-        'text/html'
-    );
+}): Promise<{
+    inlinedHeaderHtml: string;
+    inlinedMessageNodes: string[];
+    rootWrapperStyle: string;
+    wrapWrapperStyle: string;
+}> {
+    const iframe = document.createElement('iframe');
+    iframe.style.cssText = `position:fixed;left:-99999px;top:0;width:${params.widthPx}px;height:1400px;border:0;visibility:hidden;pointer-events:none;z-index:-1;`;
+    document.body.appendChild(iframe);
 
-    const root = doc.body.firstElementChild as HTMLElement;
-    const wrap = root.firstElementChild as HTMLElement;
-
-    // Collect any per-message <style> blocks so we can inline them and remove raw <style> tags
-    let collectedCss = params.extraCss || '';
-    for (const styleEl of Array.from(doc.querySelectorAll('style'))) {
-        if (styleEl.textContent) {
-            collectedCss += '\n' + styleEl.textContent;
+    try {
+        const doc = iframe.contentDocument;
+        const win = iframe.contentWindow;
+        if (!doc || !win) {
+            throw new Error('Sandbox iframe unavailable');
         }
-        styleEl.remove();
-    }
 
-    // Inline base container & header styles directly
-    root.setAttribute(
-        'style',
-        `background-color:${params.bgColor};color:${params.textColor};font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Noto Sans KR","Segoe UI",Roboto,sans-serif;line-height:1.7;padding:18px 14px;border-radius:12px;word-break:break-word;`
-    );
-    wrap.setAttribute('style', 'max-width:780px;margin:0 auto;');
+        // Strip any stray <script> tags before writing to sandbox document
+        const safeDocHtml = params.fullHtml.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+        doc.open();
+        doc.write(safeDocHtml);
+        doc.close();
 
-    // Prepend clean inline-styled header
-    const headerDiv = doc.createElement('div');
-    headerDiv.setAttribute(
-        'style',
-        `padding:14px 16px;margin-bottom:14px;border-radius:10px;background-color:${params.cardBg};border:1px solid ${params.borderColor};`
-    );
-    headerDiv.innerHTML =
-        `<div style="font-size:18px;font-weight:700;color:${params.textColor};">${escapeHtml(params.charName)} — ${escapeHtml(params.chatName || 'Chat Log')}</div>` +
-        `<div style="margin-top:4px;font-size:12px;color:${params.textColor2};">${params.messageCount} messages · Android RisuAI</div>`;
-    wrap.insertBefore(headerDiv, wrap.firstChild);
+        await waitForImagesLoaded(doc.body);
+        await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
 
-    // Inline message cards, heads, avatars, speakers, badges
-    for (const msgEl of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-msg'))) {
-        const isUser = msgEl.classList.contains('rlog-user');
-        const accent = isUser ? '#60a5fa' : '#34d399';
-        msgEl.setAttribute(
-            'style',
-            `background-color:${params.cardBg};border:1px solid ${params.borderColor};border-left:3px solid ${accent};border-radius:10px;padding:14px 16px;margin-bottom:12px;`
-        );
-    }
-    for (const headEl of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-msg-head'))) {
-        headEl.setAttribute(
-            'style',
-            'display:flex;align-items:center;gap:10px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.1);'
-        );
-    }
-    for (const av of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-avatar'))) {
-        av.setAttribute(
-            'style',
-            'width:36px;height:36px;border-radius:50%;object-fit:cover;flex-shrink:0;border:1px solid rgba(255,255,255,0.18);display:inline-block;'
-        );
-    }
-    for (const sp of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-speaker'))) {
-        sp.setAttribute('style', `font-weight:700;font-size:15px;color:${params.textColor};margin-right:6px;`);
-    }
-    for (const bd of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-badge'))) {
-        bd.setAttribute(
-            'style',
-            `font-size:11px;padding:2px 7px;border-radius:999px;background-color:rgba(255,255,255,0.08);color:${params.textColor2};`
-        );
-    }
+        const authoredMap = buildAuthoredPropertyMap(doc, win);
 
-    // Apply custom/character/module CSS rules onto matching elements BEFORE default typography fallbacks
-    if (collectedCss.trim()) {
-        applyStyleRulesInline(wrap, collectedCss, params.cssVars);
-    }
-
-    // Inline typography & replace <mark risu-mark="quote1/quote2"> with clean <span> (avoids default yellow <mark> on paste!)
-    for (const contentEl of Array.from(wrap.querySelectorAll<HTMLElement>('.rlog-content'))) {
-        if (!contentEl.style.color) contentEl.style.color = params.fontColorStandard;
-        if (!contentEl.style.fontSize) contentEl.style.fontSize = '15px';
-        if (!contentEl.style.lineHeight) contentEl.style.lineHeight = '1.7';
-
-        for (const mk of Array.from(contentEl.querySelectorAll<HTMLElement>('mark'))) {
-            const markAttr = mk.getAttribute('risu-mark');
-            const customColor = mk.style.color;
-            const customStyle = mk.getAttribute('style') || '';
-            if (markAttr === 'quote1' || markAttr === 'quote2') {
-                const span = doc.createElement('span');
-                span.innerHTML = mk.innerHTML;
-                const qColor = customColor || (markAttr === 'quote1' ? params.fontColorQuote1 : params.fontColorQuote2);
-                span.setAttribute('style', `${customStyle ? customStyle + ';' : ''}background:transparent;color:${qColor};`);
-                mk.replaceWith(span);
-            } else if (markAttr === 'blockquote1' || markAttr === 'blockquote2') {
-                const div = doc.createElement('div');
-                div.innerHTML = mk.innerHTML;
-                const qColor = customColor || (markAttr === 'blockquote1' ? params.fontColorQuote1 : params.fontColorQuote2);
-                div.setAttribute(
-                    'style',
-                    `display:block;border-left:4px solid ${qColor};background:rgba(255,255,255,0.05);padding:8px 14px;margin:8px 0;color:${qColor};border-radius:4px;${customStyle}`
-                );
-                mk.replaceWith(div);
-            } else {
-                const span = doc.createElement('span');
-                span.innerHTML = mk.innerHTML;
-                span.setAttribute('style', `${customStyle ? customStyle + ';' : ''}background:transparent;color:${customColor || 'inherit'};`);
-                mk.replaceWith(span);
+        const buildPseudoHtml = (el: Element, pseudo: '::before' | '::after'): string => {
+            const pcs = win.getComputedStyle(el, pseudo);
+            if (!pcs || pcs.display === 'none' || pcs.visibility === 'hidden') return '';
+            const bgData = extractFirstDataImageUrl(pcs.backgroundImage);
+            if (bgData) {
+                const pw = parsePx(pcs.width);
+                const ph = parsePx(pcs.height);
+                const st = new Map<string, string>();
+                st.set('display', pcs.display === 'block' ? 'block' : 'inline-block');
+                st.set('max-width', '100%');
+                if (pw > 0 && pw < params.widthPx) st.set('width', `${Math.round(pw)}px`);
+                if (ph > 0 && ph < 600) st.set('height', `${Math.round(ph)}px`);
+                else st.set('height', 'auto');
+                st.set('vertical-align', 'middle');
+                if (pcs.borderRadius && !isZeroBox(pcs.borderRadius)) st.set('border-radius', pcs.borderRadius);
+                if (pcs.margin && !isZeroBox(pcs.margin)) st.set('margin', pcs.margin);
+                return `<img src="${bgData}" alt="RisuAI asset" style="${serializeStyleMap(st)}" />`;
             }
+            const text = unquoteCssContent(pcs.content);
+            if (!text) return '';
+            const st = new Map<string, string>();
+            if (pcs.color) st.set('color', normalizeColorHexOrRgb(pcs.color));
+            if (!isTransparentColor(pcs.backgroundColor)) st.set('background-color', normalizeColorHexOrRgb(pcs.backgroundColor));
+            if (pcs.fontSize) st.set('font-size', pcs.fontSize);
+            if (pcs.fontWeight && pcs.fontWeight !== '400') st.set('font-weight', pcs.fontWeight);
+            if (pcs.fontStyle === 'italic') st.set('font-style', 'italic');
+            if (pcs.padding && !isZeroBox(pcs.padding)) st.set('padding', pcs.padding);
+            if (pcs.margin && !isZeroBox(pcs.margin)) st.set('margin', pcs.margin);
+            if (pcs.borderRadius && !isZeroBox(pcs.borderRadius)) st.set('border-radius', pcs.borderRadius);
+            const tag = pcs.display === 'block' ? 'div' : 'span';
+            const styleStr = serializeStyleMap(st);
+            return `<${tag}${styleStr ? ` style="${styleStr}"` : ''}>${escapeHtml(text)}</${tag}>`;
+        };
+
+        const serializeNode = async (
+            node: Node,
+            parentCs: CSSStyleDeclaration | null,
+            extraStyle?: Map<string, string>
+        ): Promise<string> => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                return escapeHtml(node.textContent || '');
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) {
+                return '';
+            }
+
+            const el = node as HTMLElement;
+            const cs = win.getComputedStyle(el);
+            if (isHiddenElement(el, cs)) {
+                return '';
+            }
+
+            // Unwrap <button> if it wraps an image; otherwise remove interactive UI trigger buttons
+            if (el.tagName === 'BUTTON') {
+                const hasImg = Boolean(el.querySelector('img')) || Boolean(extractFirstDataImageUrl(cs.backgroundImage));
+                if (!hasImg) return '';
+                let inner = '';
+                for (const ch of Array.from(el.childNodes)) {
+                    inner += await serializeNode(ch, parentCs);
+                }
+                return inner;
+            }
+
+            // Convert visible <svg> to PNG <img> so rich editors never strip or expose SVG code
+            if (el.tagName.toUpperCase() === 'SVG') {
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 10 || rect.height < 10) return '';
+                const dataUrl = await svgElementToDataUrl(el as unknown as SVGSVGElement, rect.width, rect.height);
+                if (!dataUrl) return '';
+                return `<img src="${dataUrl}" alt="icon" style="width:${Math.round(rect.width)}px;height:${Math.round(rect.height)}px;max-width:100%;display:inline-block;vertical-align:middle;" />`;
+            }
+
+            // Rasterize layered position:absolute image stacks (standing sprite + expression overlay) into one crisp <img>
+            if (isLayeredImageStack(el, cs, win)) {
+                try {
+                    const rect = el.getBoundingClientRect();
+                    const canvas = await toCanvas(el, {
+                        width: Math.ceil(rect.width),
+                        height: Math.ceil(rect.height),
+                        pixelRatio: 1.5,
+                        cacheBust: false,
+                        skipFonts: true,
+                    });
+                    const du = canvas.toDataURL('image/png');
+                    if (du.startsWith('data:image/png')) {
+                        const st = new Map<string, string>();
+                        st.set('max-width', '100%');
+                        if (rect.width < params.widthPx * 0.92) st.set('width', `${Math.round(rect.width)}px`);
+                        st.set('height', 'auto');
+                        st.set('display', 'block');
+                        if (cs.borderRadius && !isZeroBox(cs.borderRadius)) st.set('border-radius', cs.borderRadius);
+                        if (cs.margin && !isZeroBox(cs.margin)) st.set('margin', cs.margin);
+                        if (extraStyle) for (const [k, v] of extraStyle) st.set(k, v);
+                        return `<img src="${du}" alt="RisuAI asset" style="${serializeStyleMap(st)}" />`;
+                    }
+                } catch {}
+            }
+
+            // CRITICAL: Convert empty elements with CSS background-image: url(data:image/...) into REAL <img>!
+            // Rich editors (ArcaLive/Froala, Naver, Tistory, Samsung Notes) strip background-image & collapse empty divs!
+            const bgDataUrl = extractFirstDataImageUrl(cs.backgroundImage);
+            if (bgDataUrl && el.tagName !== 'IMG' && !hasAnyVisibleContent(el, win)) {
+                const rect = el.getBoundingClientRect();
+                const st = new Map<string, string>();
+                st.set('max-width', '100%');
+                const isCover = cs.backgroundSize.includes('cover');
+                if (rect.width > 0 && rect.width < params.widthPx * 0.95) {
+                    st.set('width', `${Math.round(rect.width)}px`);
+                }
+                if (rect.height > 0 && isCover && rect.width > 0 && (rect.height <= 180 || rect.width / rect.height > 1.9)) {
+                    st.set('height', `${Math.round(rect.height)}px`);
+                    st.set('object-fit', 'cover');
+                } else {
+                    st.set('height', 'auto');
+                }
+                st.set('display', cs.display.startsWith('inline') ? 'inline-block' : 'block');
+                if (cs.borderRadius && !isZeroBox(cs.borderRadius)) st.set('border-radius', cs.borderRadius);
+                const bw = cs.borderTopWidth;
+                if (bw && bw !== '0px' && cs.borderTopStyle !== 'none' && !isTransparentColor(cs.borderTopColor)) {
+                    st.set('border', `${bw} ${cs.borderTopStyle} ${normalizeColorHexOrRgb(cs.borderTopColor)}`);
+                }
+                if (cs.boxShadow && cs.boxShadow !== 'none') st.set('box-shadow', cleanCssVal(cs.boxShadow));
+                if (cs.margin && !isZeroBox(cs.margin)) st.set('margin', cs.margin);
+                if (extraStyle) for (const [k, v] of extraStyle) st.set(k, v);
+                return `<img src="${bgDataUrl}" alt="RisuAI asset" style="${serializeStyleMap(st)}" />`;
+            }
+
+            // Convert relative+absolute progress bars (common in RPG status windows) into gradient-filled divs
+            if (cs.position === 'relative') {
+                const rect = el.getBoundingClientRect();
+                if (rect.width >= 40 && rect.height >= 4 && rect.height <= 42) {
+                    const visKids = Array.from(el.children).filter((k) => !isHiddenElement(k, win.getComputedStyle(k)));
+                    const fillKid = visKids.find((k) => {
+                        const kcs = win.getComputedStyle(k);
+                        return kcs.position === 'absolute' && !(k.textContent || '').trim() && !isTransparentColor(kcs.backgroundColor);
+                    });
+                    if (fillKid && visKids.length <= 3) {
+                        const fillCs = win.getComputedStyle(fillKid);
+                        const fillRect = fillKid.getBoundingClientRect();
+                        const pct = Math.max(0, Math.min(100, (fillRect.width / Math.max(1, rect.width)) * 100)).toFixed(1);
+                        const st = buildVisualStyleMap(el, cs, parentCs, authoredMap.get(el), params.widthPx, 'div');
+                        const barBg = !isTransparentColor(cs.backgroundColor) ? normalizeColorHexOrRgb(cs.backgroundColor) : 'rgba(255,255,255,0.1)';
+                        const fillCol = normalizeColorHexOrRgb(fillCs.backgroundColor);
+                        st.set('background-image', `linear-gradient(to right, ${fillCol} ${pct}%, ${barBg} ${pct}%)`);
+                        st.set('height', `${Math.round(rect.height)}px`);
+                        st.set('line-height', `${Math.round(rect.height)}px`);
+                        st.set('text-align', 'center');
+                        if (extraStyle) for (const [k, v] of extraStyle) st.set(k, v);
+                        const labelText = visKids
+                            .filter((k) => k !== fillKid)
+                            .map((k) => (k.textContent || '').trim())
+                            .filter(Boolean)
+                            .join(' ');
+                        const styleStr = serializeStyleMap(st);
+                        return `<div style="${styleStr}">${escapeHtml(labelText) || '&nbsp;'}</div>`;
+                    }
+                }
+            }
+
+            // Normalize tag names for 100% rich-editor compatibility (ArcaLive/Froala, Naver, Tistory, Notes)
+            let outTag = el.tagName.toLowerCase();
+            if (el.tagName === 'MARK') {
+                const mk = el.getAttribute('risu-mark');
+                outTag = (mk === 'blockquote1' || mk === 'blockquote2') ? 'div' : 'span';
+            } else if (el.tagName === 'CODE' && el.parentElement?.tagName !== 'PRE') {
+                outTag = 'span';
+            } else if (el.tagName === 'B') {
+                outTag = 'strong';
+            } else if (el.tagName === 'I') {
+                outTag = 'em';
+            } else if (el.tagName === 'STRIKE') {
+                outTag = 's';
+            } else if (BLOCK_NORMALIZE_TAGS.has(el.tagName)) {
+                outTag = 'div';
+            } else if (!SAFE_KEEP_TAGS.has(el.tagName)) {
+                outTag = (cs.display === 'block' || cs.display === 'flex' || cs.display === 'grid') ? 'div' : 'span';
+            }
+
+            // Self-closing void tags
+            if (outTag === 'br') return '<br />';
+            if (outTag === 'hr') {
+                const st = buildVisualStyleMap(el, cs, parentCs, authoredMap.get(el), params.widthPx, 'hr');
+                if (extraStyle) for (const [k, v] of extraStyle) st.set(k, v);
+                return `<hr style="${serializeStyleMap(st)}" />`;
+            }
+            if (outTag === 'img') {
+                const src = el.getAttribute('src') || '';
+                if (!src) return '';
+                const alt = escapeHtml(el.getAttribute('alt') || 'RisuAI asset');
+                const st = buildVisualStyleMap(el, cs, parentCs, authoredMap.get(el), params.widthPx, 'img');
+                if (extraStyle) for (const [k, v] of extraStyle) st.set(k, v);
+                return `<img src="${escapeHtml(src)}" alt="${alt}" style="${serializeStyleMap(st)}" />`;
+            }
+
+            const st = buildVisualStyleMap(el, cs, parentCs, authoredMap.get(el), params.widthPx, outTag);
+            if (el.tagName === 'MARK') {
+                const mk = el.getAttribute('risu-mark');
+                if (mk === 'quote1' || mk === 'quote2') {
+                    st.set('background-color', 'transparent');
+                }
+            }
+            if (extraStyle) {
+                for (const [k, v] of extraStyle) {
+                    if (!st.has(k)) st.set(k, v);
+                }
+            }
+
+            const beforeHtml = buildPseudoHtml(el, '::before');
+            const afterHtml = buildPseudoHtml(el, '::after');
+
+            // Convert CSS Grid (multi-column status windows) into universal HTML <table>
+            const visElChildren = Array.from(el.children).filter((k) => !isHiddenElement(k, win.getComputedStyle(k)));
+            const rowGap = parsePx(cs.rowGap) > 0 ? cs.rowGap : '';
+            const colGap = parsePx(cs.columnGap) > 0 ? cs.columnGap : '';
+
+            if ((cs.display === 'grid' || cs.display === 'inline-grid') && visElChildren.length >= 2) {
+                const colTracks = (cs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
+                const colCount = colTracks.length;
+                if (colCount >= 2 && colCount <= 8) {
+                    const rowsHtml: string[] = [];
+                    for (let r = 0; r < visElChildren.length; r += colCount) {
+                        const cells: string[] = [];
+                        for (let c = 0; c < colCount; c++) {
+                            const kid = visElChildren[r + c];
+                            if (kid) {
+                                const kidHtml = await serializeNode(kid, cs);
+                                cells.push(`<td style="vertical-align:top;padding:0;">${kidHtml}</td>`);
+                            } else {
+                                cells.push('<td style="padding:0;"></td>');
+                            }
+                        }
+                        rowsHtml.push(`<tr>${cells.join('')}</tr>`);
+                    }
+                    const spacing = `${colGap || '6px'} ${rowGap || '6px'}`;
+                    const styleStr = serializeStyleMap(st);
+                    return `<div${styleStr ? ` style="${styleStr}"` : ''}>${beforeHtml}<table style="width:100%;border-collapse:separate;border-spacing:${spacing};table-layout:fixed;"><tbody>${rowsHtml.join('')}</tbody></table>${afterHtml}</div>`;
+                }
+            }
+
+            // Convert Flex rows/columns into universal table / block / inline-block layouts
+            const hasDirectNonEmptyText = Array.from(el.childNodes).some(
+                (n) => n.nodeType === Node.TEXT_NODE && (n.textContent || '').trim().length > 0
+            );
+            if ((cs.display === 'flex' || cs.display === 'inline-flex') && visElChildren.length >= 2 && !hasDirectNonEmptyText) {
+                const isColumn = cs.flexDirection.startsWith('column');
+                if (isColumn) {
+                    let inner = beforeHtml;
+                    for (let idx = 0; idx < visElChildren.length; idx++) {
+                        const kidExtra = rowGap && idx < visElChildren.length - 1
+                            ? new Map<string, string>([['margin-bottom', rowGap]])
+                            : undefined;
+                        inner += await serializeNode(visElChildren[idx], cs, kidExtra);
+                    }
+                    inner += afterHtml;
+                    const styleStr = serializeStyleMap(st);
+                    return `<div${styleStr ? ` style="${styleStr}"` : ''}>${inner}</div>`;
+                } else if (cs.flexWrap !== 'wrap') {
+                    const vAlign = cs.alignItems === 'center' ? 'middle' : cs.alignItems === 'flex-end' ? 'bottom' : 'top';
+                    const isSpaceBetween = cs.justifyContent === 'space-between';
+                    const isRight = cs.justifyContent === 'flex-end';
+                    const cells: string[] = [];
+                    for (let idx = 0; idx < visElChildren.length; idx++) {
+                        const kid = visElChildren[idx];
+                        const kRect = kid.getBoundingClientRect();
+                        const kidHtml = await serializeNode(kid, cs);
+                        const tdSt = new Map<string, string>();
+                        tdSt.set('vertical-align', vAlign);
+                        tdSt.set('padding', '0');
+                        if (colGap && idx < visElChildren.length - 1) {
+                            tdSt.set('padding-right', colGap);
+                        }
+                        if (kid.tagName === 'IMG' || (kRect.width > 0 && kRect.width <= 64 && idx === 0 && visElChildren.length === 2)) {
+                            tdSt.set('width', `${Math.max(1, Math.round(kRect.width))}px`);
+                            tdSt.set('white-space', 'nowrap');
+                        }
+                        if (isSpaceBetween && idx === visElChildren.length - 1) {
+                            tdSt.set('text-align', 'right');
+                        } else if (isRight) {
+                            tdSt.set('text-align', 'right');
+                        }
+                        cells.push(`<td style="${serializeStyleMap(tdSt)}">${kidHtml}</td>`);
+                    }
+                    const styleStr = serializeStyleMap(st);
+                    return `<div${styleStr ? ` style="${styleStr}"` : ''}>${beforeHtml}<table style="width:100%;border-collapse:collapse;"><tbody><tr>${cells.join('')}</tr></tbody></table>${afterHtml}</div>`;
+                } else {
+                    // flex-wrap: wrap (badges / chips) -> inline-block children
+                    let inner = beforeHtml;
+                    for (let idx = 0; idx < visElChildren.length; idx++) {
+                        const kidExtra = new Map<string, string>([
+                            ['display', 'inline-block'],
+                            ['vertical-align', 'middle'],
+                        ]);
+                        if (colGap) kidExtra.set('margin-right', colGap);
+                        if (rowGap) kidExtra.set('margin-bottom', rowGap);
+                        inner += await serializeNode(visElChildren[idx], cs, kidExtra);
+                    }
+                    inner += afterHtml;
+                    const styleStr = serializeStyleMap(st);
+                    return `<div${styleStr ? ` style="${styleStr}"` : ''}>${inner}</div>`;
+                }
+            }
+
+            // Standard element serialization
+            let childrenHtml = '';
+            for (const ch of Array.from(el.childNodes)) {
+                childrenHtml += await serializeNode(ch, cs);
+            }
+
+            const attrs: string[] = [];
+            const styleStr = serializeStyleMap(st);
+            if (styleStr) attrs.push(`style="${styleStr}"`);
+            if (outTag === 'a') {
+                const href = el.getAttribute('href') || '';
+                if (/^https?:\/\//i.test(href)) {
+                    attrs.push(`href="${escapeHtml(href)}"`);
+                    attrs.push('target="_blank"');
+                    attrs.push('rel="noopener noreferrer"');
+                }
+            } else if (outTag === 'td' || outTag === 'th') {
+                const colSpan = el.getAttribute('colspan');
+                const rowSpan = el.getAttribute('rowspan');
+                if (colSpan) attrs.push(`colspan="${escapeHtml(colSpan)}"`);
+                if (rowSpan) attrs.push(`rowspan="${escapeHtml(rowSpan)}"`);
+            } else if (outTag === 'details' && el.hasAttribute('open')) {
+                attrs.push('open');
+            }
+
+            const attrPart = attrs.length > 0 ? ' ' + attrs.join(' ') : '';
+            return `<${outTag}${attrPart}>${beforeHtml}${childrenHtml}${afterHtml}</${outTag}>`;
+        };
+
+        const rootEl = doc.querySelector('.rlog-root') as HTMLElement | null;
+        const rootCs = rootEl ? win.getComputedStyle(rootEl) : win.getComputedStyle(doc.body);
+
+        const headerEl = doc.querySelector('.rlog-header') as HTMLElement | null;
+        const inlinedHeaderHtml = headerEl ? await serializeNode(headerEl, rootCs) : '';
+
+        const msgEls = Array.from(doc.querySelectorAll<HTMLElement>('.rlog-msg'));
+        const inlinedMessageNodes: string[] = [];
+        for (const msgEl of msgEls) {
+            inlinedMessageNodes.push(await serializeNode(msgEl, rootCs));
         }
 
-        for (const p of Array.from(contentEl.querySelectorAll<HTMLElement>('p'))) {
-            if (!p.style.margin) p.style.margin = '0 0 10px 0';
-            if (!p.style.color) p.style.color = params.fontColorStandard;
-        }
-        for (const strong of Array.from(contentEl.querySelectorAll<HTMLElement>('strong'))) {
-            if (!strong.style.fontWeight) strong.style.fontWeight = '700';
-            if (!strong.style.color) strong.style.color = params.fontColorBold;
-        }
-        for (const em of Array.from(contentEl.querySelectorAll<HTMLElement>('em'))) {
-            if (!em.style.fontStyle) em.style.fontStyle = 'italic';
-            if (!em.style.color) em.style.color = params.fontColorItalic;
-        }
-        for (const ems of Array.from(contentEl.querySelectorAll<HTMLElement>('strong em, em strong, x-em'))) {
-            ems.style.fontWeight = '700';
-            ems.style.fontStyle = 'italic';
-            if (!ems.style.color) ems.style.color = params.fontColorItalicBold;
-        }
-        for (const bq of Array.from(contentEl.querySelectorAll<HTMLElement>('blockquote'))) {
-            if (!bq.style.borderLeft) bq.style.borderLeft = '3px solid rgba(148,163,184,0.5)';
-            if (!bq.style.padding) bq.style.padding = '6px 12px';
-            if (!bq.style.margin) bq.style.margin = '8px 0';
-            if (!bq.style.color) bq.style.color = params.textColor2;
-        }
-        for (const pre of Array.from(contentEl.querySelectorAll<HTMLElement>('pre'))) {
-            if (!pre.style.backgroundColor) pre.style.backgroundColor = 'rgba(0,0,0,0.35)';
-            if (!pre.style.padding) pre.style.padding = '10px 12px';
-            if (!pre.style.borderRadius) pre.style.borderRadius = '8px';
-            if (!pre.style.whiteSpace) pre.style.whiteSpace = 'pre-wrap';
-        }
-        for (const hr of Array.from(contentEl.querySelectorAll<HTMLElement>('hr'))) {
-            if (!hr.getAttribute('style')) {
-                hr.setAttribute('style', `border:none;border-top:1px solid ${params.borderColor};margin:12px 0;`);
-            }
-        }
-        for (const img of Array.from(contentEl.querySelectorAll<HTMLImageElement>('img'))) {
-            if (!img.style.maxWidth) img.style.maxWidth = '100%';
-            if (!img.style.height && !img.getAttribute('height')) img.style.height = 'auto';
-            // Only apply block-card styling to regular standalone images, not custom-styled status-window icons
-            const hasCustomLayout =
-                Boolean(img.style.width) ||
-                Boolean(img.getAttribute('width')) ||
-                Boolean(img.style.display) ||
-                (img.className && img.className.includes('x-risu-'));
-            if (!hasCustomLayout) {
-                if (!img.style.borderRadius) img.style.borderRadius = '8px';
-                img.style.display = 'block';
-                if (!img.style.margin) img.style.margin = '8px auto';
-            }
-        }
+        const rootWrapperStyle = `background-color:${params.bgColor};color:${params.textColor};font-family:-apple-system,BlinkMacSystemFont,'Pretendard','Noto Sans KR','Segoe UI',Roboto,sans-serif;line-height:1.7;padding:18px 14px;border-radius:12px;word-break:break-word;`;
+        const wrapWrapperStyle = 'max-width:780px;margin:0 auto;';
+
+        return {
+            inlinedHeaderHtml,
+            inlinedMessageNodes,
+            rootWrapperStyle,
+            wrapWrapperStyle,
+        };
+    } finally {
+        document.body.removeChild(iframe);
     }
-
-    return {
-        html: root.outerHTML,
-        plainText: htmlToPlainText(root.outerHTML),
-    };
 }
 
 async function buildRenderedLogBundle(options: LogExportOptions): Promise<RenderedLogBundle> {
@@ -1030,10 +1448,11 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
     }
 
     const messageNodesHtml: string[] = [];
+    const renderedMessages: RenderedMessageRecord[] = [];
 
     for (let i = 0; i < messages.length; i++) {
         const msg = messages[i];
-        const pct = 10 + Math.round(((i + 1) / Math.max(1, messages.length)) * 75);
+        const pct = 10 + Math.round(((i + 1) / Math.max(1, messages.length)) * 70);
         onProgress?.(pct, `메시지 렌더링 & 에셋 임베딩 (${i + 1}/${messages.length})...`);
 
         const rawCleaned = stripExcludedLogBlocks(msg.data ?? '');
@@ -1060,7 +1479,7 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
         const isUser = msg.role === 'user';
         const speaker = isUser ? userName : (msg.name || charName);
         const avatar = isUser ? userAvatarDataUrl : charAvatarDataUrl;
-        const badge = msg.index === -1 ? 'First' : `#${msg.index + 1}`;
+        const badge = msg.index === -1 ? '첫 메시지' : `#${msg.index + 1}`;
 
         const avatarHtml =
             includeAvatars && avatar
@@ -1077,12 +1496,16 @@ async function buildRenderedLogBundle(options: LogExportOptions): Promise<Render
                </div>`
             : '';
 
-        messageNodesHtml.push(
-            `<article class="rlog-msg risu-chat ${isUser ? 'rlog-user' : 'rlog-char'}">
+        const fullNodeHtml = `<article class="rlog-msg risu-chat ${isUser ? 'rlog-user' : 'rlog-char'}">
                 ${headerPart}
                 <div class="rlog-content chattext prose prose-invert">${inlinedBody}</div>
-            </article>`
-        );
+            </article>`;
+        messageNodesHtml.push(fullNodeHtml);
+        renderedMessages.push({
+            index: msg.index,
+            badge,
+            fullNodeHtml,
+        });
     }
 
     const headerHtml = `<header class="rlog-header">
@@ -1298,46 +1721,26 @@ ${messageNodesHtml.join('\n')}
 </body>
 </html>`;
 
-    const cssVars: Record<string, string> = {
-        '--FontColorStandard': fontColorStandard,
-        '--FontColorBold': fontColorBold,
-        '--FontColorItalic': fontColorItalic,
-        '--FontColorItalicBold': fontColorItalicBold,
-        '--FontColorQuote1': fontColorQuote1,
-        '--FontColorQuote2': fontColorQuote2,
-        '--risu-theme-bgcolor': bgColor,
-        '--risu-theme-darkbg': cardBg,
-        '--risu-theme-textcolor': textColor,
-        '--risu-theme-textcolor2': textColor2,
-        '--risu-theme-darkborderc': borderColor,
-        '--risu-theme-borderc': cs?.borderc || borderColor,
-        '--risu-theme-selected': cs?.selected || '#3b82f6',
-    };
-
-    const { html: clipboardHtml, plainText: plainTextFallback } = buildInlineStyledClipboardHtml({
-        charName,
-        chatName,
-        messageCount: messages.length,
-        messageNodesHtml,
-        extraCss,
+    onProgress?.(84, '실제 브라우저 스타일 및 에셋 인라인 변환 중...');
+    const liveWidthPx = Math.max(420, Math.min(960, options.imageWidthPx || 720));
+    const live = await buildLiveInlinedNodes({
+        fullHtml,
+        widthPx: liveWidthPx,
         bgColor,
         cardBg,
         textColor,
-        textColor2,
-        borderColor,
-        fontColorStandard,
-        fontColorBold,
-        fontColorItalic,
-        fontColorItalicBold,
-        fontColorQuote1,
-        fontColorQuote2,
-        cssVars,
     });
+
+    const clipboardHtml = `<div style="${live.rootWrapperStyle}"><div style="${live.wrapWrapperStyle}">${live.inlinedHeaderHtml}${live.inlinedMessageNodes.join('\n')}</div></div>`;
+    const plainTextFallback = htmlToPlainText(clipboardHtml);
 
     return {
         fullHtml,
         clipboardHtml,
         plainTextFallback,
+        inlinedHeaderHtml: live.inlinedHeaderHtml,
+        inlinedMessageNodes: live.inlinedMessageNodes,
+        renderedMessages,
         bodyStyles,
         messageNodesHtml,
         bgColor,
@@ -1345,6 +1748,8 @@ ${messageNodesHtml.join('\n')}
         cardBg,
         borderColor,
         headerHtml,
+        rootWrapperStyle: live.rootWrapperStyle,
+        wrapWrapperStyle: live.wrapWrapperStyle,
     };
 }
 
@@ -1353,14 +1758,16 @@ export interface CopyClipboardResult {
     reason?: string;
 }
 
-const ANDROID_SAFE_CLIPBOARD_CHARS = 360_000;
+const ANDROID_SAFE_CLIPBOARD_CHARS = 350_000;
+const ANDROID_AUTO_SPLIT_TARGET_CHARS = 260_000;
 
 async function reencodeDataUrlImage(
     dataUrl: string,
     maxDim: number,
     quality: number,
     bgFill = '#1e2028',
-    forceConvert = false
+    forceConvert = false,
+    preferPngForSmall = false
 ): Promise<string> {
     if (!dataUrl.startsWith('data:image/') || dataUrl.startsWith('data:image/svg') || dataUrl.startsWith('data:image/gif')) {
         return dataUrl;
@@ -1377,6 +1784,7 @@ async function reencodeDataUrlImage(
                     resolve(dataUrl);
                     return;
                 }
+                const origSmall = w <= 128 && h <= 128;
                 if (w > maxDim || h > maxDim) {
                     const scale = Math.min(maxDim / w, maxDim / h);
                     w = Math.max(1, Math.round(w * scale));
@@ -1389,6 +1797,14 @@ async function reencodeDataUrlImage(
                 if (!ctx) {
                     resolve(dataUrl);
                     return;
+                }
+                if (preferPngForSmall && origSmall) {
+                    ctx.drawImage(img, 0, 0, w, h);
+                    const png = canvas.toDataURL('image/png');
+                    if (png.startsWith('data:image/png')) {
+                        resolve(png);
+                        return;
+                    }
                 }
                 ctx.fillStyle = bgFill;
                 ctx.fillRect(0, 0, w, h);
@@ -1410,16 +1826,32 @@ async function reencodeDataUrlImage(
     });
 }
 
-async function normalizeUnsupportedClipboardImages(html: string, bgFill: string): Promise<string> {
-    const avifRegex = /data:image\/avif;base64,[A-Za-z0-9+/=]+/g;
-    const uniqueAvifs = Array.from(new Set(html.match(avifRegex) ?? []));
-    if (uniqueAvifs.length === 0) return html;
+/**
+ * Converts webp & avif data URLs to universally supported JPEG (or PNG for tiny icons)
+ * because many Android/web rich editors (Froala/ArcaLive, Naver, Samsung Notes) drop webp/avif on paste!
+ */
+async function normalizeUnsupportedClipboardImages(
+    html: string,
+    bgFill: string,
+    sharedCache?: Map<string, string>
+): Promise<string> {
+    const regex = /data:image\/(?:webp|avif);base64,[A-Za-z0-9+/=]+/g;
+    const unique = Array.from(new Set(html.match(regex) ?? []));
+    if (unique.length === 0) return html;
     const replacements = new Map<string, string>();
-    for (const url of uniqueAvifs) {
-        const converted = await reencodeDataUrlImage(url, 1024, 0.85, bgFill, true);
-        if (converted !== url) replacements.set(url, converted);
+    for (const url of unique) {
+        const cached = sharedCache?.get(url);
+        if (cached) {
+            replacements.set(url, cached);
+            continue;
+        }
+        const converted = await reencodeDataUrlImage(url, 1200, 0.86, bgFill, true, true);
+        if (converted !== url) {
+            replacements.set(url, converted);
+            sharedCache?.set(url, converted);
+        }
     }
-    return replacements.size > 0 ? html.replace(avifRegex, (m) => replacements.get(m) ?? m) : html;
+    return replacements.size > 0 ? html.replace(regex, (m) => replacements.get(m) ?? m) : html;
 }
 
 async function compactHtmlImagesForClipboard(html: string, maxChars: number, bgFill = '#1e2028'): Promise<string> {
@@ -1507,9 +1939,190 @@ export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 
     }
 }
 
-export async function buildHtmlLogPreview(options: LogExportOptions): Promise<string> {
+export async function buildHtmlLogPreview(
+    options: LogExportOptions,
+    previewKind: 'inline' | 'file' = 'inline'
+): Promise<string> {
     const bundle = await buildRenderedLogBundle(options);
-    return bundle.fullHtml;
+    if (previewKind === 'file') {
+        return bundle.fullHtml;
+    }
+    const normalized = await normalizeUnsupportedClipboardImages(bundle.clipboardHtml, bundle.cardBg);
+    return `<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>html,body{margin:0;padding:0;background:${bundle.bgColor};}</style>
+</head>
+<body>${normalized}</body>
+</html>`;
+}
+
+function countEmbeddedImages(html: string): number {
+    const imgTags = (html.match(/<img\b/gi) ?? []).length;
+    const bgUrls = (html.match(/url\(\s*['"]?data:image\//gi) ?? []).length;
+    return imgTags + bgUrls;
+}
+
+/**
+ * Builds ready-to-copy & ready-to-save HTML parts split by safe Android clipboard size (~260KB)
+ * or fixed turn counts so full-resolution asset images and exact styles never get truncated or crushed.
+ */
+export async function buildSplitHtmlParts(
+    options: LogExportOptions,
+    splitMode: HtmlSplitMode = 'auto'
+): Promise<SplitHtmlPart[]> {
+    const bundle = await buildRenderedLogBundle(options);
+    const totalMsgs = bundle.inlinedMessageNodes.length;
+    if (totalMsgs === 0) return [];
+
+    options.onProgress?.(88, '이미지 포맷 변환 및 파트 분할 중...');
+    const normCache = new Map<string, string>();
+    const normHeader = await normalizeUnsupportedClipboardImages(bundle.inlinedHeaderHtml, bundle.cardBg, normCache);
+    const normNodes: string[] = [];
+    for (let i = 0; i < totalMsgs; i++) {
+        normNodes.push(await normalizeUnsupportedClipboardImages(bundle.inlinedMessageNodes[i], bundle.cardBg, normCache));
+    }
+
+    const wrapOpen = `<div style="${bundle.rootWrapperStyle}"><div style="${bundle.wrapWrapperStyle}">`;
+    const wrapClose = `</div></div>`;
+    const overhead = wrapOpen.length + wrapClose.length;
+    const isNative = !!getRisuNativePlugin();
+    const autoTarget = isNative ? ANDROID_AUTO_SPLIT_TARGET_CHARS : 800_000;
+    const hardSubSplit = isNative ? 340_000 : 1_500_000;
+
+    const fixedTurns =
+        splitMode === '1' ? 1 :
+        splitMode === '2' ? 2 :
+        splitMode === '3' ? 3 :
+        splitMode === '5' ? 5 :
+        0;
+
+    // Group indices into parts
+    const groups: number[][] = [];
+    if (splitMode === 'none') {
+        groups.push(Array.from({ length: totalMsgs }, (_, i) => i));
+    } else if (fixedTurns > 0) {
+        let cur: number[] = [];
+        let curSize = overhead + normHeader.length;
+        for (let i = 0; i < totalMsgs; i++) {
+            const nodeLen = normNodes[i].length;
+            const hitTurnLimit = cur.length >= fixedTurns;
+            const hitSizeLimit = cur.length > 0 && curSize + nodeLen > hardSubSplit;
+            if (hitTurnLimit || hitSizeLimit) {
+                groups.push(cur);
+                cur = [];
+                curSize = overhead;
+            }
+            cur.push(i);
+            curSize += nodeLen;
+        }
+        if (cur.length > 0) groups.push(cur);
+    } else {
+        // 'auto': pack up to ~260KB per part without losing image quality
+        let cur: number[] = [];
+        let curSize = overhead + normHeader.length;
+        for (let i = 0; i < totalMsgs; i++) {
+            const nodeLen = normNodes[i].length;
+            if (cur.length > 0 && curSize + nodeLen > autoTarget) {
+                groups.push(cur);
+                cur = [];
+                curSize = overhead;
+            }
+            cur.push(i);
+            curSize += nodeLen;
+        }
+        if (cur.length > 0) groups.push(cur);
+    }
+
+    const charName = options.char.name || 'Character';
+    const chatName = options.chatName || 'Chat Log';
+    const totalParts = groups.length;
+    const parts: SplitHtmlPart[] = [];
+
+    for (let gIdx = 0; gIdx < totalParts; gIdx++) {
+        const idxs = groups[gIdx];
+        const firstRec = bundle.renderedMessages[idxs[0]];
+        const lastRec = bundle.renderedMessages[idxs[idxs.length - 1]];
+        const turnLabel = idxs.length === 1
+            ? (firstRec?.badge || `#${idxs[0] + 1}`)
+            : `${firstRec?.badge || `#${idxs[0] + 1}`} ~ ${lastRec?.badge || `#${idxs[idxs.length - 1] + 1}`}`;
+
+        // Only Part 1 carries the title header so pasting Part 1 -> Part 2 -> Part 3 flows as ONE seamless log!
+        const headerInPart = gIdx === 0 ? normHeader : '';
+        let clipboardHtml = `${wrapOpen}${headerInPart}${idxs.map((i) => normNodes[i]).join('\n')}${wrapClose}`;
+        let compacted = false;
+
+        if (isNative && clipboardHtml.length > ANDROID_SAFE_CLIPBOARD_CHARS) {
+            options.onProgress?.(93, `파트 ${gIdx + 1}/${totalParts} 클립보드 용량 최적화 중...`);
+            const optimized = await compactHtmlImagesForClipboard(clipboardHtml, ANDROID_SAFE_CLIPBOARD_CHARS, bundle.cardBg);
+            if (optimized.length < clipboardHtml.length) {
+                clipboardHtml = optimized;
+                compacted = true;
+            }
+        }
+
+        const fullHeaderInPart = gIdx === 0 ? bundle.headerHtml : '';
+        const partFullHtml = `<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${escapeHtml(charName)} - ${escapeHtml(chatName)}${totalParts > 1 ? ` (Part ${gIdx + 1}/${totalParts})` : ''}</title>
+<style>${bundle.bodyStyles}</style>
+</head>
+<body>
+<div class="rlog-root">
+<div class="rlog-wrap">
+${fullHeaderInPart}
+${idxs.map((i) => bundle.messageNodesHtml[i]).join('\n')}
+</div>
+</div>
+</body>
+</html>`;
+
+        parts.push({
+            partNumber: gIdx + 1,
+            totalParts,
+            turnLabel,
+            messageCount: idxs.length,
+            imageCount: countEmbeddedImages(clipboardHtml),
+            clipboardHtml,
+            plainTextFallback: htmlToPlainText(clipboardHtml),
+            fullHtml: partFullHtml,
+            sizeChars: clipboardHtml.length,
+            sizeKb: Math.max(1, Math.round((clipboardHtml.length * 2) / 1024)),
+            compacted,
+        });
+    }
+
+    return parts;
+}
+
+export async function copySplitHtmlPart(
+    part: SplitHtmlPart,
+    mode: 'copy' | 'copy_code',
+    chatName: string
+): Promise<void> {
+    const label = `${chatName || 'RisuAI'} HTML${part.totalParts > 1 ? ` (${part.partNumber}/${part.totalParts})` : ''}`;
+    const res = mode === 'copy'
+        ? await copyHtmlToClipboard(part.clipboardHtml, part.plainTextFallback, label)
+        : await copyTextToClipboard(part.clipboardHtml, label);
+    if (!res.ok) {
+        if (res.reason === 'too_large' || res.reason === 'truncated') {
+            throw new Error(
+                `파트 ${part.partNumber} 용량(약 ${part.sizeKb.toLocaleString()}KB)이 안드로이드 클립보드 한도를 초과했습니다.\n[1턴씩 분할]을 선택하거나 [파일 저장]을 이용해 주세요.`
+            );
+        }
+        throw new Error(`파트 ${part.partNumber} 클립보드 복사에 실패했습니다.`);
+    }
+}
+
+export async function saveSplitHtmlPart(part: SplitHtmlPart, chatName: string): Promise<void> {
+    const base = sanitizeFileName(chatName);
+    const suffix = part.totalParts > 1 ? `_part${part.partNumber}` : '';
+    await downloadFile(`${base}_log${suffix}.html`, new TextEncoder().encode(part.fullHtml));
 }
 
 export async function copyHtmlToClipboard(
@@ -1571,50 +2184,35 @@ export async function copyHtmlToClipboard(
 
 export async function exportLogAsHtml(
     options: LogExportOptions,
-    mode: 'copy' | 'copy_code' | 'save'
-): Promise<{ compacted?: boolean }> {
-    const bundle = await buildRenderedLogBundle(options);
-    if (mode === 'copy' || mode === 'copy_code') {
-        let htmlToCopy = await normalizeUnsupportedClipboardImages(bundle.clipboardHtml, bundle.cardBg);
-        let compacted = false;
-        const isNative = !!getRisuNativePlugin();
-
-        if (isNative && htmlToCopy.length > ANDROID_SAFE_CLIPBOARD_CHARS) {
-            options.onProgress?.(94, '클립보드 용량에 맞게 이미지 최적화 중...');
-            const optimized = await compactHtmlImagesForClipboard(htmlToCopy, ANDROID_SAFE_CLIPBOARD_CHARS, bundle.cardBg);
-            if (optimized.length < htmlToCopy.length) {
-                htmlToCopy = optimized;
-                compacted = true;
-            }
-        }
-
-        options.onProgress?.(98, mode === 'copy' ? 'HTML 서식(리치) 복사 중...' : 'HTML 코드 복사 중...');
-        const res = mode === 'copy'
-            ? await copyHtmlToClipboard(
-                htmlToCopy,
-                bundle.plainTextFallback,
-                `${options.chatName || 'RisuAI'} HTML`
-            )
-            : await copyTextToClipboard(
-                htmlToCopy,
-                `${options.chatName || 'RisuAI'} HTML Code`
-            );
-        if (!res.ok) {
-            if (res.reason === 'too_large' || res.reason === 'truncated') {
-                const kb = Math.round((htmlToCopy.length * 2) / 1024);
-                throw new Error(
-                    `HTML 용량(약 ${kb.toLocaleString()}KB)이 안드로이드 클립보드 시스템 한도를 초과해 복사할 수 없습니다.\n메시지 개수를 줄이거나 [HTML 저장] 버튼을 이용해 주세요.`
-                );
-            }
-            throw new Error('HTML 클립보드 복사에 실패했습니다.');
-        }
-        return { compacted };
-    } else {
+    mode: 'copy' | 'copy_code' | 'save',
+    splitMode: HtmlSplitMode = 'auto'
+): Promise<{ compacted?: boolean; parts?: SplitHtmlPart[] }> {
+    if (mode === 'save') {
+        const bundle = await buildRenderedLogBundle(options);
         options.onProgress?.(98, 'HTML 파일 저장 중...');
         const fileName = `${sanitizeFileName(options.chatName)}_log.html`;
         await downloadFile(fileName, new TextEncoder().encode(bundle.fullHtml));
         return { compacted: false };
     }
+
+    const parts = await buildSplitHtmlParts(options, splitMode);
+    if (parts.length === 0) {
+        throw new Error('추출할 메시지 내용이 없습니다.');
+    }
+
+    options.onProgress?.(
+        98,
+        parts.length > 1
+            ? `파트 1/${parts.length} 복사 중...`
+            : mode === 'copy'
+                ? 'HTML 서식(리치) 복사 중...'
+                : 'HTML 코드 복사 중...'
+    );
+    await copySplitHtmlPart(parts[0], mode, options.chatName);
+    return {
+        compacted: parts[0].compacted,
+        parts,
+    };
 }
 
 async function waitForImagesLoaded(container: HTMLElement): Promise<void> {

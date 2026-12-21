@@ -1,12 +1,14 @@
 <script lang="ts">
     import { onDestroy, onMount } from 'svelte';
     import {
+        CheckIcon,
         CopyIcon,
         DownloadIcon,
         EyeIcon,
         FileCodeIcon,
         FileTextIcon,
         ImageIcon,
+        LayersIcon,
         ListChecksIcon,
         RefreshCwIcon,
         SlidersHorizontalIcon,
@@ -16,12 +18,17 @@
     import {
         buildHtmlLogPreview,
         buildPlainTextLog,
+        buildSplitHtmlParts,
+        copySplitHtmlPart,
         exportLogAsHtml,
         exportLogAsPng,
         exportLogAsText,
+        saveSplitHtmlPart,
         stripExcludedLogBlocks,
+        type HtmlSplitMode,
         type LogExportMessageItem,
         type LogExportOptions,
+        type SplitHtmlPart,
     } from 'src/ts/gui/chatLogExporter';
     import { chatLogExportStore, closeChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
 
@@ -43,9 +50,10 @@
         Boolean(firstMessage && firstMessage !== '{{none}}' && firstMessage !== '{{blank}}' && targetChar?.type !== 'group')
     );
 
-    // Main screen toggle: 'select' (설정 · 메시지 선택) vs 'preview' (미리보기)
-    let activeScreen = $state<'select' | 'preview'>('select');
+    // Main screen toggle: 'select' (설정 · 메시지 선택) vs 'preview' (미리보기) vs 'split' (분할 복사)
+    let activeScreen = $state<'select' | 'preview' | 'split'>('select');
     let previewFormat = $state<'html' | 'txt'>('html');
+    let htmlPreviewKind = $state<'inline' | 'file'>('inline');
 
     // Selection helpers inside export window
     let rangeStart = $state(1);
@@ -57,8 +65,15 @@
     let includeAvatars = $state(true);
     let includeCustomCss = $state(true);
     let stripHtmlForText = $state(false);
+    let htmlSplitMode = $state<HtmlSplitMode>('auto');
     let imageWidthPx = $state(720);
     let pixelRatio = $state(1.5);
+
+    // Split HTML copy parts state
+    let splitParts = $state<SplitHtmlPart[]>([]);
+    let splitPreferredMode = $state<'copy' | 'copy_code'>('copy');
+    let copiedPartNumbers = $state<Set<number>>(new Set());
+    let splitKey = $state('');
 
     // Preview & export state
     let previewHtml = $state('');
@@ -180,7 +195,7 @@
         try {
             const opts = buildExportOptions();
             if (previewFormat === 'html') {
-                const html = await buildHtmlLogPreview(opts);
+                const html = await buildHtmlLogPreview(opts, htmlPreviewKind);
                 if (mySeq !== previewSeq) return;
                 previewHtml = html;
             } else {
@@ -210,6 +225,7 @@
     $effect(() => {
         if (activeScreen !== 'preview') return;
         void previewFormat;
+        void htmlPreviewKind;
         void selectedExportItems;
         void includeSpeakerNames;
         void includeAvatars;
@@ -219,10 +235,135 @@
         schedulePreviewRefresh();
     });
 
+    function currentSplitSignature(): string {
+        const ids = selectedExportItems.map((m) => m.index).join(',');
+        return `${ids}|${includeSpeakerNames}|${includeAvatars}|${includeCustomCss}|${htmlSplitMode}|${imageWidthPx}`;
+    }
+
+    async function prepareSplitParts(autoCopyMode?: 'copy' | 'copy_code') {
+        if (exportBusy || !targetChar) return;
+        if (selectedExportItems.length === 0) {
+            alertError('추출할 메시지를 1개 이상 선택해 주세요.');
+            return;
+        }
+        exportBusy = true;
+        exportProgress = 5;
+        exportProgressLabel = 'HTML 분할 파트 생성 중...';
+
+        const opts = buildExportOptions((pct, label) => {
+            exportProgress = pct;
+            exportProgressLabel = label;
+        });
+
+        try {
+            const parts = await buildSplitHtmlParts(opts, htmlSplitMode);
+            if (parts.length === 0) {
+                alertError('추출할 메시지 내용이 없습니다.');
+                return;
+            }
+            splitParts = parts;
+            splitKey = currentSplitSignature();
+            copiedPartNumbers = new Set();
+            if (autoCopyMode) {
+                splitPreferredMode = autoCopyMode;
+            }
+
+            if (autoCopyMode) {
+                await copySplitHtmlPart(parts[0], autoCopyMode, chatName);
+                copiedPartNumbers = new Set([1]);
+                if (parts.length > 1) {
+                    activeScreen = 'split';
+                    showToast(
+                        `총 ${parts.length}개 파트로 분할되었고, 파트 1이 클립보드에 복사되었습니다! 순서대로 복사·붙여넣기 하세요.`
+                    );
+                } else {
+                    showToast(
+                        autoCopyMode === 'copy'
+                            ? 'HTML 서식(리치)이 클립보드에 복사되었습니다.'
+                            : 'HTML 코드가 클립보드에 복사되었습니다.'
+                    );
+                }
+            } else {
+                activeScreen = 'split';
+                showToast(`총 ${parts.length}개 분할 파트가 준비되었습니다.`);
+            }
+            exportProgress = 100;
+            exportProgressLabel = '완료!';
+        } catch (err: any) {
+            console.error('[ChatLogExportModal] split build failed:', err);
+            alertError(`HTML 분할 실패: ${err?.message ?? String(err)}`);
+        } finally {
+            exportBusy = false;
+        }
+    }
+
+    async function handleCopyPart(part: SplitHtmlPart, mode: 'copy' | 'copy_code') {
+        if (exportBusy) return;
+        exportBusy = true;
+        exportProgress = 60;
+        exportProgressLabel = `파트 ${part.partNumber}/${part.totalParts} 복사 중...`;
+        try {
+            await copySplitHtmlPart(part, mode, chatName);
+            const next = new Set(copiedPartNumbers);
+            next.add(part.partNumber);
+            copiedPartNumbers = next;
+            splitPreferredMode = mode;
+            showToast(
+                `파트 ${part.partNumber}/${part.totalParts} (${part.turnLabel}) ${mode === 'copy' ? '서식' : 'HTML 코드'} 복사 완료!`
+            );
+            exportProgress = 100;
+            exportProgressLabel = '완료!';
+        } catch (err: any) {
+            alertError(`파트 ${part.partNumber} 복사 실패: ${err?.message ?? String(err)}`);
+        } finally {
+            exportBusy = false;
+        }
+    }
+
+    async function handleSavePart(part: SplitHtmlPart) {
+        if (exportBusy) return;
+        exportBusy = true;
+        exportProgress = 70;
+        exportProgressLabel = `파트 ${part.partNumber}/${part.totalParts} 저장 중...`;
+        try {
+            await saveSplitHtmlPart(part, chatName);
+            showToast(`파트 ${part.partNumber}/${part.totalParts} HTML 파일이 저장되었습니다.`);
+            exportProgress = 100;
+            exportProgressLabel = '완료!';
+        } catch (err: any) {
+            alertError(`파트 ${part.partNumber} 저장 실패: ${err?.message ?? String(err)}`);
+        } finally {
+            exportBusy = false;
+        }
+    }
+
+    async function handleSaveAllSplitParts() {
+        if (exportBusy || splitParts.length === 0) return;
+        exportBusy = true;
+        try {
+            for (let i = 0; i < splitParts.length; i++) {
+                const p = splitParts[i];
+                exportProgress = Math.round(((i + 1) / splitParts.length) * 100);
+                exportProgressLabel = `분할 HTML 저장 중 (${i + 1}/${splitParts.length})...`;
+                await saveSplitHtmlPart(p, chatName);
+            }
+            showToast(`총 ${splitParts.length}개의 분할 HTML 파일이 저장되었습니다.`);
+        } catch (err: any) {
+            alertError(`분할 HTML 저장 실패: ${err?.message ?? String(err)}`);
+        } finally {
+            exportBusy = false;
+        }
+    }
+
     async function runExport(format: 'txt' | 'html' | 'png', mode: 'copy' | 'copy_code' | 'save') {
         if (exportBusy || !targetChar) return;
         if (selectedExportItems.length === 0) {
             alertError('추출할 메시지를 1개 이상 선택해 주세요.');
+            return;
+        }
+
+        if (format === 'html' && (mode === 'copy' || mode === 'copy_code')) {
+            await prepareSplitParts(mode);
             return;
         }
 
@@ -241,22 +382,8 @@
                 await exportLogAsText(opts, txtMode);
                 showToast(txtMode === 'copy' ? '텍스트 로그가 클립보드에 복사되었습니다.' : 'TXT 로그 파일이 저장되었습니다.');
             } else if (format === 'html') {
-                const htmlRes = await exportLogAsHtml(opts, mode);
-                if (mode === 'copy') {
-                    showToast(
-                        htmlRes?.compacted
-                            ? 'HTML 서식(리치)이 복사되었습니다. (클립보드 용량 최적화 적용)'
-                            : 'HTML 서식(리치)이 클립보드에 복사되었습니다. 에디터에 바로 붙여넣으세요.'
-                    );
-                } else if (mode === 'copy_code') {
-                    showToast(
-                        htmlRes?.compacted
-                            ? 'HTML 코드가 복사되었습니다. (클립보드 용량 최적화 적용)'
-                            : 'HTML 코드가 클립보드에 복사되었습니다. (<> HTML 모드·뷰어에 붙여넣기)'
-                    );
-                } else {
-                    showToast('에셋 포함 HTML 로그가 저장되었습니다.');
-                }
+                await exportLogAsHtml(opts, 'save', htmlSplitMode);
+                showToast('에셋 포함 HTML 로그가 저장되었습니다.');
             } else {
                 const pngMode = mode === 'save' ? 'save' : 'copy';
                 const res = await exportLogAsPng(opts, pngMode);
@@ -346,34 +473,61 @@
     </header>
 
     <!-- Mode Tab Strip -->
-    <div class="shrink-0 bg-[#131720] border-b border-white/10 px-3 py-1.5 flex items-center justify-between gap-2">
+    <div class="shrink-0 bg-[#131720] border-b border-white/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
             <button
                 type="button"
-                class={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${activeScreen === 'select' ? 'bg-white/15 text-white' : 'text-[#9aa4b6] hover:text-white'}`}
+                class={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1 transition-colors ${activeScreen === 'select' ? 'bg-white/15 text-white' : 'text-[#9aa4b6] hover:text-white'}`}
                 onclick={() => (activeScreen = 'select')}
             >
                 <SlidersHorizontalIcon size={13} />
-                <span>설정 · 메시지 선택</span>
+                <span>설정·선택</span>
             </button>
             <button
                 type="button"
-                class={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors ${activeScreen === 'preview' ? 'bg-emerald-600 text-white' : 'text-[#9aa4b6] hover:text-white'}`}
+                class={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1 transition-colors ${activeScreen === 'preview' ? 'bg-emerald-600 text-white' : 'text-[#9aa4b6] hover:text-white'}`}
                 onclick={() => (activeScreen = 'preview')}
             >
                 <EyeIcon size={13} />
                 <span>미리보기</span>
             </button>
+            <button
+                type="button"
+                class={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1 transition-colors ${activeScreen === 'split' ? 'bg-amber-600 text-white' : 'text-[#9aa4b6] hover:text-white'}`}
+                onclick={() => {
+                    if (splitParts.length > 0 && splitKey === currentSplitSignature()) {
+                        activeScreen = 'split';
+                    } else {
+                        void prepareSplitParts();
+                    }
+                }}
+            >
+                <LayersIcon size={13} />
+                <span>분할 복사{#if splitParts.length > 0 && splitKey === currentSplitSignature()} ({splitParts.length}){/if}</span>
+            </button>
         </div>
 
         {#if activeScreen === 'preview'}
-            <div class="flex items-center gap-1">
+            <div class="flex items-center gap-1 flex-wrap">
                 <button
                     type="button"
-                    class={`px-2 py-1 rounded text-[11px] font-medium ${previewFormat === 'html' ? 'bg-amber-600 text-white' : 'bg-white/5 text-[#9aa4b6]'}`}
-                    onclick={() => (previewFormat = 'html')}
+                    class={`px-2 py-1 rounded text-[11px] font-medium ${previewFormat === 'html' && htmlPreviewKind === 'inline' ? 'bg-amber-600 text-white' : 'bg-white/5 text-[#9aa4b6]'}`}
+                    onclick={() => {
+                        previewFormat = 'html';
+                        htmlPreviewKind = 'inline';
+                    }}
                 >
-                    HTML·PNG
+                    복사 결과
+                </button>
+                <button
+                    type="button"
+                    class={`px-2 py-1 rounded text-[11px] font-medium ${previewFormat === 'html' && htmlPreviewKind === 'file' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-[#9aa4b6]'}`}
+                    onclick={() => {
+                        previewFormat = 'html';
+                        htmlPreviewKind = 'file';
+                    }}
+                >
+                    HTML 파일
                 </button>
                 <button
                     type="button"
@@ -448,7 +602,21 @@
                         <span>TXT 태그 제거(순수 글)</span>
                     </label>
                     <div class="inline-flex items-center gap-1.5">
-                        <span class="text-[#9aa4b6]">PNG 폭:</span>
+                        <span class="text-[#9aa4b6]">HTML 분할:</span>
+                        <select
+                            bind:value={htmlSplitMode}
+                            class="bg-[#0d0f13] border border-amber-500/40 rounded px-1.5 py-0.5 text-xs text-amber-200"
+                        >
+                            <option value="auto">자동 분할 (~260KB, 권장)</option>
+                            <option value="1">1턴씩 분할</option>
+                            <option value="2">2턴씩 분할</option>
+                            <option value="3">3턴씩 분할</option>
+                            <option value="5">5턴씩 분할</option>
+                            <option value="none">분할 안 함 (1회 복사)</option>
+                        </select>
+                    </div>
+                    <div class="inline-flex items-center gap-1.5">
+                        <span class="text-[#9aa4b6]">폭:</span>
                         <select
                             bind:value={imageWidthPx}
                             class="bg-[#0d0f13] border border-white/15 rounded px-1.5 py-0.5 text-xs"
@@ -562,7 +730,7 @@
                 </div>
             </section>
         </div>
-    {:else}
+    {:else if activeScreen === 'preview'}
         <!-- Screen 2: Live Preview Viewport -->
         <div class="flex-1 min-h-0 overflow-hidden relative bg-[#0b0d12]">
             {#if previewError}
@@ -600,6 +768,140 @@
                 <div class="pointer-events-none absolute top-2 right-3 px-2.5 py-1 rounded-full bg-black/75 border border-emerald-400/40 text-[11px] text-emerald-300 flex items-center gap-1.5">
                     <RefreshCwIcon size={12} class="animate-spin" />
                     <span>미리보기 렌더링 중...</span>
+                </div>
+            {/if}
+        </div>
+    {:else}
+        <!-- Screen 3: Split HTML Copy & Save Panel -->
+        <div class="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
+            <div class="rounded-lg border border-amber-500/30 bg-[#151a23] p-3 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <div class="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                            <LayersIcon size={14} />
+                            <span>HTML 분할 복사 ({splitParts.length}개 파트)</span>
+                        </div>
+                        <div class="text-[11px] text-[#9aa4b6] mt-0.5">
+                            안드로이드 클립보드 한도 내에서 에셋 이미지와 서식을 원본 그대로 유지하도록 분할했습니다.
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <select
+                            bind:value={htmlSplitMode}
+                            onchange={() => void prepareSplitParts()}
+                            class="bg-[#0d0f13] border border-amber-500/40 rounded px-2 py-1 text-[11px] text-amber-200"
+                        >
+                            <option value="auto">자동 분할 (~260KB)</option>
+                            <option value="1">1턴씩 분할</option>
+                            <option value="2">2턴씩 분할</option>
+                            <option value="3">3턴씩 분할</option>
+                            <option value="5">5턴씩 분할</option>
+                            <option value="none">분할 안 함</option>
+                        </select>
+                        <button
+                            type="button"
+                            disabled={exportBusy}
+                            class="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] flex items-center gap-1"
+                            onclick={() => void prepareSplitParts()}
+                        >
+                            <RefreshCwIcon size={11} />
+                            <span>다시 분할</span>
+                        </button>
+                        {#if splitParts.length > 1}
+                            <button
+                                type="button"
+                                disabled={exportBusy}
+                                class="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] font-medium flex items-center gap-1"
+                                onclick={() => void handleSaveAllSplitParts()}
+                            >
+                                <DownloadIcon size={11} />
+                                <span>분할 파일 전체 저장</span>
+                            </button>
+                        {/if}
+                    </div>
+                </div>
+
+                {#if splitKey !== currentSplitSignature() && splitParts.length > 0}
+                    <div class="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-400/30 rounded px-2.5 py-1.5">
+                        선택한 메시지나 옵션이 변경되었습니다. [다시 분할]을 눌러 최신 파트를 생성하세요.
+                    </div>
+                {/if}
+            </div>
+
+            {#if splitParts.length === 0}
+                <div class="py-10 text-center text-xs text-[#9aa4b6] space-y-3">
+                    <div>아직 생성된 분할 파트가 없습니다.</div>
+                    <button
+                        type="button"
+                        disabled={exportBusy || selectedExportItems.length === 0}
+                        class="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium"
+                        onclick={() => void prepareSplitParts()}
+                    >
+                        분할 파트 생성하기
+                    </button>
+                </div>
+            {:else}
+                <div class="space-y-2">
+                    {#each splitParts as part (part.partNumber)}
+                        {@const isCopied = copiedPartNumbers.has(part.partNumber)}
+                        <div
+                            class={`rounded-lg border p-3 space-y-2 transition-colors ${isCopied ? 'bg-emerald-500/10 border-emerald-500/40' : 'bg-[#151a23] border-white/10'}`}
+                        >
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex items-center gap-2 min-w-0">
+                                    <span class="text-xs font-bold text-amber-300 shrink-0">
+                                        파트 {part.partNumber} / {part.totalParts}
+                                    </span>
+                                    <span class="text-xs font-mono text-[#e6eaf2] truncate">
+                                        {part.turnLabel}
+                                    </span>
+                                    {#if isCopied}
+                                        <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-300 inline-flex items-center gap-0.5">
+                                            <CheckIcon size={10} />
+                                            <span>복사됨</span>
+                                        </span>
+                                    {/if}
+                                </div>
+                                <div class="flex items-center gap-2 text-[11px] text-[#9aa4b6]">
+                                    <span>{part.messageCount}턴</span>
+                                    <span>·</span>
+                                    <span>이미지 {part.imageCount}개</span>
+                                    <span>·</span>
+                                    <span class={part.sizeKb > 700 ? 'text-amber-300 font-semibold' : ''}>약 {part.sizeKb.toLocaleString()} KB</span>
+                                </div>
+                            </div>
+
+                            <div class="grid grid-cols-3 gap-1.5">
+                                <button
+                                    type="button"
+                                    disabled={exportBusy}
+                                    class={`py-1.5 rounded text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-40 ${splitPreferredMode === 'copy' ? 'bg-amber-500/25 hover:bg-amber-500/35 text-amber-200 border border-amber-400/35' : 'bg-white/10 hover:bg-white/20 text-[#e6eaf2]'}`}
+                                    onclick={() => void handleCopyPart(part, 'copy')}
+                                >
+                                    <CopyIcon size={11} />
+                                    <span>서식 복사</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={exportBusy}
+                                    class={`py-1.5 rounded text-[11px] font-medium flex items-center justify-center gap-1 disabled:opacity-40 ${splitPreferredMode === 'copy_code' ? 'bg-amber-500/25 hover:bg-amber-500/35 text-amber-200 border border-amber-400/35' : 'bg-white/10 hover:bg-white/20 text-[#e6eaf2]'}`}
+                                    onclick={() => void handleCopyPart(part, 'copy_code')}
+                                >
+                                    <FileCodeIcon size={11} />
+                                    <span>코드 복사</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={exportBusy}
+                                    class="py-1.5 rounded bg-amber-600/80 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] font-medium flex items-center justify-center gap-1"
+                                    onclick={() => void handleSavePart(part)}
+                                >
+                                    <DownloadIcon size={11} />
+                                    <span>HTML 저장</span>
+                                </button>
+                            </div>
+                        </div>
+                    {/each}
                 </div>
             {/if}
         </div>
