@@ -737,6 +737,88 @@ public class RisuNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void copyTextToClipboard(PluginCall call) {
+        String text = call.getString("text");
+        String label = call.getString("label", "RisuAI");
+        if (text == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "empty");
+            call.resolve(ret);
+            return;
+        }
+        // Android Binder IPC rejects clipboard payloads near ~1MB (UTF-16 = ~500k chars max, safe ~420k)
+        final int expectedLen = text.length();
+        if (expectedLen > 420_000) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "too_large");
+            ret.put("textLength", expectedLen);
+            call.resolve(ret);
+            return;
+        }
+        Context ctx = getContext();
+        if (ctx == null || getActivity() == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "no_context");
+            call.resolve(ret);
+            return;
+        }
+        final String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI";
+        getActivity().runOnUiThread(() -> {
+            JSObject ret = new JSObject();
+            ret.put("textLength", expectedLen);
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) {
+                    ret.put("ok", false);
+                    ret.put("reason", "unavailable");
+                    call.resolve(ret);
+                    return;
+                }
+                ClipData clip = ClipData.newPlainText(safeLabel, text);
+                cm.setPrimaryClip(clip);
+
+                // Verify the clipboard actually stored the full text (catches silent OEM/Binder drops)
+                int verifiedLen = expectedLen;
+                try {
+                    ClipData check = cm.getPrimaryClip();
+                    if (check != null && check.getItemCount() > 0) {
+                        CharSequence cs = check.getItemAt(0).getText();
+                        verifiedLen = cs != null ? cs.length() : 0;
+                    } else if (expectedLen > 0) {
+                        verifiedLen = 0;
+                    }
+                } catch (Throwable verifyIgnored) {
+                    // Some Android versions restrict getPrimaryClip if window focus momentarily shifted
+                }
+
+                ret.put("verifiedLength", verifiedLen);
+                if (expectedLen > 0 && verifiedLen == 0) {
+                    ret.put("ok", false);
+                    ret.put("reason", "too_large");
+                } else if (expectedLen > 0 && verifiedLen < expectedLen) {
+                    ret.put("ok", false);
+                    ret.put("reason", "truncated");
+                } else {
+                    ret.put("ok", true);
+                }
+                call.resolve(ret);
+            } catch (Throwable t) {
+                Log.e(TAG, "copyTextToClipboard failed (len=" + expectedLen + ")", t);
+                ret.put("ok", false);
+                String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
+                boolean isBinderLimit = msg.contains("TransactionTooLarge")
+                    || expectedLen > 200_000;
+                ret.put("reason", isBinderLimit ? "too_large" : "failed");
+                ret.put("error", msg);
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @PluginMethod
     public void copyImageToClipboard(PluginCall call) {
         String dataBase64 = call.getString("dataBase64", "");
         String rawName = call.getString("fileName", "risu_log.png");

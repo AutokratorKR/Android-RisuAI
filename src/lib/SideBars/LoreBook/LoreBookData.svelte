@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onDestroy } from "svelte";
     import { XIcon, LinkIcon, SunIcon, BookCopyIcon, FolderIcon, FolderOpen, PlusIcon, DownloadIcon } from "@lucide/svelte";
     import { exportSingleLoreBook } from "src/ts/process/lorebook.svelte";
     import { v4 } from "uuid";
@@ -44,11 +45,31 @@
     
     let open = $derived(isOpen)
 
-    async function getTokens(data:string){
-        tokens = await tokenizeAccurate(data)
-        return tokens
-    }
     let tokens = $state(0)
+    let tokenTimer: ReturnType<typeof setTimeout> | null = null
+    let tokenSeq = 0
+    let lastTokenizedContent = ''
+
+    $effect(() => {
+        if (!open || value.mode === 'folder') return
+        const content = value.content ?? ''
+        if (content === lastTokenizedContent) return
+        if (tokenTimer) clearTimeout(tokenTimer)
+        const seq = ++tokenSeq
+        tokenTimer = setTimeout(async () => {
+            tokenTimer = null
+            if (seq !== tokenSeq) return
+            lastTokenizedContent = content
+            const count = await tokenizeAccurate(content)
+            if (seq === tokenSeq) {
+                tokens = count
+            }
+        }, 350)
+    })
+
+    onDestroy(() => {
+        if (tokenTimer) clearTimeout(tokenTimer)
+    })
 
     function isLocallyActivated(book: loreBook){
         return book.id ? getCurrentChat()?.localLore.some(e => e.id === book.id) : false
@@ -271,11 +292,7 @@
             {/if}
             <span class="text-textcolor mt-4 mb-2">{language.prompt}</span>
             <TextAreaInput highlight autocomplete="off" editorTitle={value.comment || language.loreBook} bind:value={value.content} />
-            {#await getTokens(value.content)}
-                <span class="text-textcolor2 mt-2 mb-2 text-sm">{tokens} {language.tokens}</span>
-            {:then e}
-                <span class="text-textcolor2 mt-2 mb-2 text-sm">{e} {language.tokens}</span>
-            {/await}
+            <span class="text-textcolor2 mt-2 mb-2 text-sm">{tokens} {language.tokens}</span>
             <div class="flex items-center mt-4">
                 <Check bind:check={value.alwaysActive} name={language.alwaysActive}/>
             </div>

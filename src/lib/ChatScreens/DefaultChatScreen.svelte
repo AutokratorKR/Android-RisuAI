@@ -377,28 +377,90 @@
     let inputTranslateHeight = $state("44px")
     let inputTranslateEle:HTMLTextAreaElement = $state()
 
-    function updateInputSizeAll() {
-        updateInputSize()
-        updateInputTranslateSize()
+    let lastInputLen = 0
+    let lastInputLines = 1
+    let lastTranslateLen = 0
+    let lastTranslateLines = 1
+
+    function countInputLines(text: string): number {
+        let lines = 1
+        for (let i = 0; i < text.length; i++) {
+            if (text.charCodeAt(i) === 10) lines++
+        }
+        return lines
     }
 
-    function updateInputTranslateSize() {
-        if(inputTranslateEle) {
-            inputTranslateEle.style.height = "0";
-            inputTranslateHeight = (inputTranslateEle.scrollHeight) + "px";
-            inputTranslateEle.style.height = inputTranslateHeight
+    function updateInputSizeAll(force = false) {
+        updateInputSize(force)
+        if (inputTranslateEle) {
+            updateInputTranslateSize(force)
         }
     }
-    function updateInputSize() {
-        if(inputEle){
-            inputEle.style.height = "0";
-            inputHeight = (inputEle.scrollHeight) + "px";
-            inputEle.style.height = inputHeight
+
+    function updateInputTranslateSize(force = false) {
+        if (!inputTranslateEle) return
+        const val = inputTranslateEle.value
+        const len = val.length
+        const lines = countInputLines(val)
+        const needsGrow = inputTranslateEle.scrollHeight > inputTranslateEle.clientHeight + 2
+        const maybeShrink =
+            force ||
+            len === 0 ||
+            (!needsGrow && len < lastTranslateLen && (lines < lastTranslateLines || lastTranslateLen - len >= 12))
+        lastTranslateLen = len
+        lastTranslateLines = lines
+        if (!needsGrow && !maybeShrink) return
+        if (needsGrow && !maybeShrink) {
+            const nextH = inputTranslateEle.scrollHeight + "px"
+            if (inputTranslateHeight !== nextH) {
+                inputTranslateHeight = nextH
+                inputTranslateEle.style.height = nextH
+            }
+            return
         }
+        inputTranslateEle.style.height = "0"
+        const nextH = inputTranslateEle.scrollHeight + "px"
+        inputTranslateHeight = nextH
+        inputTranslateEle.style.height = nextH
+    }
+
+    function updateInputSize(force = false) {
+        if (!inputEle) return
+        const val = inputEle.value
+        const len = val.length
+        const lines = countInputLines(val)
+        const needsGrow = inputEle.scrollHeight > inputEle.clientHeight + 2
+        const maybeShrink =
+            force ||
+            len === 0 ||
+            (!needsGrow && len < lastInputLen && (lines < lastInputLines || lastInputLen - len >= 12))
+        lastInputLen = len
+        lastInputLines = lines
+        if (!needsGrow && !maybeShrink) return
+        if (needsGrow && !maybeShrink) {
+            // Grow directly without collapsing height to 0 (avoids synchronous full-screen layout reflow on every keystroke)
+            const nextH = inputEle.scrollHeight + "px"
+            if (inputHeight !== nextH) {
+                inputHeight = nextH
+                inputEle.style.height = nextH
+            }
+            return
+        }
+        inputEle.style.height = "0"
+        const nextH = inputEle.scrollHeight + "px"
+        inputHeight = nextH
+        inputEle.style.height = nextH
     }
 
     $effect.pre(() => {
-        updateInputSizeAll()
+        if (inputEle && messageInput === '') {
+            updateInputSize(true)
+        }
+    });
+    $effect.pre(() => {
+        if (inputTranslateEle && messageInputTranslate === '') {
+            updateInputTranslateSize(true)
+        }
     });
 
     async function updateInputTransateMessage(reverse: boolean) {

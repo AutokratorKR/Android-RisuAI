@@ -709,11 +709,109 @@ ${messageNodesHtml.join('\n')}
     };
 }
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export interface CopyClipboardResult {
+    ok: boolean;
+    reason?: string;
+}
+
+const ANDROID_SAFE_CLIPBOARD_CHARS = 360_000;
+
+async function reencodeDataUrlImage(dataUrl: string, maxDim: number, quality: number): Promise<string> {
+    if (!dataUrl.startsWith('data:image/') || dataUrl.startsWith('data:image/svg') || dataUrl.startsWith('data:image/gif')) {
+        return dataUrl;
+    }
+    return new Promise((resolve) => {
+        const img = new Image();
+        const timer = setTimeout(() => resolve(dataUrl), 2500);
+        img.onload = () => {
+            clearTimeout(timer);
+            try {
+                let w = img.naturalWidth || img.width;
+                let h = img.naturalHeight || img.height;
+                if (!w || !h) {
+                    resolve(dataUrl);
+                    return;
+                }
+                if (w > maxDim || h > maxDim) {
+                    const scale = Math.min(maxDim / w, maxDim / h);
+                    w = Math.max(1, Math.round(w * scale));
+                    h = Math.max(1, Math.round(h * scale));
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) {
+                    resolve(dataUrl);
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, w, h);
+                const webp = canvas.toDataURL('image/webp', quality);
+                const jpeg = canvas.toDataURL('image/jpeg', quality);
+                let best = dataUrl;
+                if (webp.startsWith('data:image/webp') && webp.length < best.length) best = webp;
+                if (jpeg.startsWith('data:image/jpeg') && jpeg.length < best.length) best = jpeg;
+                resolve(best);
+            } catch {
+                resolve(dataUrl);
+            }
+        };
+        img.onerror = () => {
+            clearTimeout(timer);
+            resolve(dataUrl);
+        };
+        img.src = dataUrl;
+    });
+}
+
+async function compactHtmlImagesForClipboard(html: string, maxChars: number): Promise<string> {
+    if (html.length <= maxChars) return html;
+    const dataUrlRegex = /data:image\/(?:png|jpeg|jpg|webp|avif);base64,[A-Za-z0-9+/=]+/g;
+    const uniqueUrls = Array.from(new Set(html.match(dataUrlRegex) ?? []));
+    if (uniqueUrls.length === 0) return html;
+
+    const passes: [number, number][] = [
+        [640, 0.72],
+        [420, 0.52],
+    ];
+    let current = html;
+    for (const [maxDim, quality] of passes) {
+        if (current.length <= maxChars) break;
+        const currentUnique = Array.from(new Set(current.match(dataUrlRegex) ?? []));
+        const replacements = new Map<string, string>();
+        for (const url of currentUnique) {
+            if (url.length < 12_000) continue;
+            const smaller = await reencodeDataUrlImage(url, maxDim, quality);
+            if (smaller.length < url.length) {
+                replacements.set(url, smaller);
+            }
+        }
+        if (replacements.size > 0) {
+            current = current.replace(dataUrlRegex, (m) => replacements.get(m) ?? m);
+        }
+    }
+    return current;
+}
+
+export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): Promise<CopyClipboardResult> {
+    // On Android Capacitor, ALWAYS use native ClipboardManager directly:
+    // - Never fails due to expired WebView user-activation after async rendering
+    // - Catches Android Binder TransactionTooLargeException and verifies clip read-back
+    const plugin = getRisuNativePlugin();
+    if (plugin) {
+        try {
+            const res = await plugin.copyTextToClipboard({ text, label });
+            return { ok: !!res?.ok, reason: res?.reason };
+        } catch (err) {
+            console.error('[chatLogExporter] native copyTextToClipboard failed:', err);
+            return { ok: false, reason: 'failed' };
+        }
+    }
+
     try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(text);
-            return true;
+            return { ok: true };
         }
     } catch {}
     try {
@@ -727,17 +825,22 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
         ta.select();
         const ok = document.execCommand('copy');
         document.body.removeChild(ta);
-        return ok;
+        return { ok };
     } catch {
-        return false;
+        return { ok: false, reason: 'failed' };
     }
 }
 
 export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 'save'): Promise<void> {
     const text = await buildPlainTextLog(options);
     if (mode === 'copy') {
-        const ok = await copyTextToClipboard(text);
-        if (!ok) throw new Error('클립보드 복사에 실패했습니다.');
+        const res = await copyTextToClipboard(text, `${options.chatName || 'RisuAI'} TXT`);
+        if (!res.ok) {
+            if (res.reason === 'too_large' || res.reason === 'truncated') {
+                throw new Error('텍스트 용량이 안드로이드 클립보드 한도(~500KB)를 초과했습니다. 메시지 범위를 줄이거나 [TXT 저장]을 이용해 주세요.');
+            }
+            throw new Error('클립보드 복사에 실패했습니다.');
+        }
     } else {
         const fileName = `${sanitizeFileName(options.chatName)}_log.txt`;
         await downloadFile(fileName, new TextEncoder().encode(text));
@@ -749,15 +852,39 @@ export async function buildHtmlLogPreview(options: LogExportOptions): Promise<st
     return bundle.fullHtml;
 }
 
-export async function exportLogAsHtml(options: LogExportOptions, mode: 'copy' | 'save'): Promise<void> {
+export async function exportLogAsHtml(options: LogExportOptions, mode: 'copy' | 'save'): Promise<{ compacted?: boolean }> {
     const bundle = await buildRenderedLogBundle(options);
-    options.onProgress?.(98, mode === 'copy' ? 'HTML 복사 중...' : 'HTML 저장 중...');
     if (mode === 'copy') {
-        const ok = await copyTextToClipboard(bundle.fullHtml);
-        if (!ok) throw new Error('HTML 클립보드 복사에 실패했습니다.');
+        let htmlToCopy = bundle.fullHtml;
+        let compacted = false;
+        const isNative = !!getRisuNativePlugin();
+
+        if (isNative && htmlToCopy.length > ANDROID_SAFE_CLIPBOARD_CHARS) {
+            options.onProgress?.(94, '클립보드 용량에 맞게 이미지 최적화 중...');
+            const optimized = await compactHtmlImagesForClipboard(htmlToCopy, ANDROID_SAFE_CLIPBOARD_CHARS);
+            if (optimized.length < htmlToCopy.length) {
+                htmlToCopy = optimized;
+                compacted = true;
+            }
+        }
+
+        options.onProgress?.(98, 'HTML 클립보드 복사 중...');
+        const res = await copyTextToClipboard(htmlToCopy, `${options.chatName || 'RisuAI'} HTML`);
+        if (!res.ok) {
+            if (res.reason === 'too_large' || res.reason === 'truncated') {
+                const kb = Math.round((htmlToCopy.length * 2) / 1024);
+                throw new Error(
+                    `HTML 용량(약 ${kb.toLocaleString()}KB)이 안드로이드 클립보드 시스템 한도를 초과해 복사할 수 없습니다.\n메시지 개수를 줄이거나 [HTML 저장] 버튼을 이용해 주세요.`
+                );
+            }
+            throw new Error('HTML 클립보드 복사에 실패했습니다.');
+        }
+        return { compacted };
     } else {
+        options.onProgress?.(98, 'HTML 파일 저장 중...');
         const fileName = `${sanitizeFileName(options.chatName)}_log.html`;
         await downloadFile(fileName, new TextEncoder().encode(bundle.fullHtml));
+        return { compacted: false };
     }
 }
 

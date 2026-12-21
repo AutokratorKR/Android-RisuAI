@@ -543,6 +543,24 @@ export async function saveDb() {
             changeTracker.pluginCustomStorage = true
             saveTimeoutExecute()
         })
+        function trackActiveCharacter(activeChar: any) {
+            if (!activeChar) return
+            if (changeTracker.character[0] !== activeChar?.chaId) {
+                changeTracker.character.unshift(activeChar?.chaId)
+            }
+            const activeChatId = activeChar?.chats?.[activeChar?.chatPage]?.id
+            if (
+                activeChatId &&
+                (
+                    changeTracker.chat[0]?.[0] !== activeChar?.chaId ||
+                    changeTracker.chat[0]?.[1] !== activeChatId
+                )
+            ) {
+                changeTracker.chat.unshift([activeChar?.chaId, activeChatId])
+            }
+        }
+
+        // 1. Root global DB settings (isolated so typing in character/lorebook/chat never clones global settings)
         $effect(() => {
             for (const key in DBState.db) {
                 if (
@@ -552,17 +570,69 @@ export async function saveDb() {
                     $state.snapshot(DBState.db[key])
                 }
             }
+            saveTimeoutExecute()
+        })
+
+        // 2. Active character core fields (desc, firstMessage, creatorNotes, etc. — excludes heavy lore/scripts/assets/chats)
+        $effect(() => {
             const activeChar = DBState?.db?.characters?.[selIdState]
             if (activeChar) {
                 for (const key in activeChar) {
-                    if (key !== 'chats') {
+                    if (
+                        key !== 'chats' &&
+                        key !== 'globalLore' &&
+                        key !== 'customscript' &&
+                        key !== 'triggerscript' &&
+                        key !== 'additionalAssets' &&
+                        key !== 'emotionImages' &&
+                        key !== 'ccAssets'
+                    ) {
                         $state.snapshot(activeChar[key])
                     }
                 }
+                trackActiveCharacter(activeChar)
+            }
+            saveTimeoutExecute()
+        })
+
+        // 3. Active character global lorebook (isolated so lorebook edits never clone chats/assets/scripts)
+        $effect(() => {
+            const activeChar = DBState?.db?.characters?.[selIdState] as any
+            if (activeChar && 'globalLore' in activeChar) {
+                $state.snapshot(activeChar.globalLore)
+                trackActiveCharacter(activeChar)
+                saveTimeoutExecute()
+            }
+        })
+
+        // 4. Active character regex & Lua trigger scripts
+        $effect(() => {
+            const activeChar = DBState?.db?.characters?.[selIdState] as any
+            if (activeChar) {
+                if ('customscript' in activeChar) $state.snapshot(activeChar.customscript)
+                if ('triggerscript' in activeChar) $state.snapshot(activeChar.triggerscript)
+                trackActiveCharacter(activeChar)
+                saveTimeoutExecute()
+            }
+        })
+
+        // 5. Active character assets & emotion images
+        $effect(() => {
+            const activeChar = DBState?.db?.characters?.[selIdState] as any
+            if (activeChar) {
+                if ('additionalAssets' in activeChar) $state.snapshot(activeChar.additionalAssets)
+                if ('emotionImages' in activeChar) $state.snapshot(activeChar.emotionImages)
+                if ('ccAssets' in activeChar) $state.snapshot(activeChar.ccAssets)
+                trackActiveCharacter(activeChar)
+                saveTimeoutExecute()
+            }
+        })
+
+        // 6a. Active chat lightweight fields (author note, local lore, chat metadata — isolated from message history)
+        $effect(() => {
+            const activeChar = DBState?.db?.characters?.[selIdState]
+            if (activeChar) {
                 if (isCapacitor && Array.isArray(activeChar.chats)) {
-                    // Track lightweight metadata for all chats and deep-snapshot ONLY the active chat
-                    // (avoids cloning 20+ inactive chats on every keystroke or streaming token;
-                    // plugin writes & dynamic editor explicitly notify via markDbChanged)
                     const chats = activeChar.chats
                     chats.length
                     for (let ci = 0; ci < chats.length; ci++) {
@@ -578,26 +648,53 @@ export async function saveDb() {
                     }
                     const activeChat = chats[activeChar.chatPage]
                     if (activeChat) {
-                        $state.snapshot(activeChat)
+                        activeChat.name
+                        activeChat.note
+                        activeChat.fmIndex
+                        activeChat.folderId
+                        activeChat.bindedPersona
+                        activeChat.lastDate
+                        $state.snapshot(activeChat.localLore)
+                        $state.snapshot(activeChat.scriptstate)
+                        $state.snapshot(activeChat.bookmarks)
+                        $state.snapshot(activeChat.bookmarkNames)
+                    }
+                }
+                trackActiveCharacter(activeChar)
+                saveTimeoutExecute()
+            }
+        })
+
+        // 6b. Active chat message history & memory payloads
+        $effect(() => {
+            const activeChar = DBState?.db?.characters?.[selIdState]
+            if (activeChar) {
+                if (isCapacitor && Array.isArray(activeChar.chats)) {
+                    const activeChat = activeChar.chats[activeChar.chatPage] as any
+                    if (activeChat) {
+                        for (const cKey in activeChat) {
+                            if (
+                                cKey !== 'name' &&
+                                cKey !== 'note' &&
+                                cKey !== 'fmIndex' &&
+                                cKey !== 'folderId' &&
+                                cKey !== 'bindedPersona' &&
+                                cKey !== 'lastDate' &&
+                                cKey !== 'localLore' &&
+                                cKey !== 'scriptstate' &&
+                                cKey !== 'bookmarks' &&
+                                cKey !== 'bookmarkNames'
+                            ) {
+                                $state.snapshot(activeChat[cKey])
+                            }
+                        }
                     }
                 } else {
                     $state.snapshot(activeChar.chats)
                 }
-                if (changeTracker.character[0] !== activeChar?.chaId) {
-                    changeTracker.character.unshift(activeChar?.chaId)
-                }
-                const activeChatId = activeChar?.chats?.[activeChar?.chatPage]?.id
-                if (
-                    activeChatId &&
-                    (
-                        changeTracker.chat[0]?.[0] !== activeChar?.chaId ||
-                        changeTracker.chat[0]?.[1] !== activeChatId
-                    )
-                ) {
-                    changeTracker.chat.unshift([activeChar?.chaId, activeChatId])
-                }
+                trackActiveCharacter(activeChar)
+                saveTimeoutExecute()
             }
-            saveTimeoutExecute()
         })
     })
 

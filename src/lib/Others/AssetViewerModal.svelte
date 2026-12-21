@@ -3,29 +3,47 @@
     import { fade, fly } from 'svelte/transition';
     import { cubicOut } from 'svelte/easing';
     import {
+        ArrowDownAZIcon,
+        ArrowLeftRightIcon,
+        ArrowUpDownIcon,
         CheckIcon,
         ChevronLeftIcon,
         ChevronRightIcon,
         CopyIcon,
         DownloadIcon,
         PencilIcon,
+        RefreshCwIcon,
         SearchIcon,
         XIcon,
     } from '@lucide/svelte';
-    import { assetViewerStore, closeAssetViewer, renameAssetInViewer } from 'src/ts/gui/assetViewerStore.svelte';
+    import {
+        assetViewerStore,
+        closeAssetViewer,
+        moveAssetInViewer,
+        renameAssetInViewer,
+        replaceAssetInViewer,
+        sortAssetsInViewer,
+        type AssetSortMode,
+    } from 'src/ts/gui/assetViewerStore.svelte';
     import { downloadFile, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
-    import { alertNormal } from 'src/ts/alert';
+    import { alertInput, alertNormal } from 'src/ts/alert';
     import { language } from 'src/lang';
 
     let searchQuery = $state('');
     let activeIdx = $state(assetViewerStore.initialIndex ?? -1);
-    let resolvedUrls = $state<string[]>([]);
+    let resolvedUrlMap = $state<Record<string, string>>({});
     let carouselEl: HTMLDivElement | null = $state(null);
     let scrollRaf = 0;
     // Lock scroll-listener feedback while jumping programmatically so it never overwrites activeIdx
     let ignoreScrollUntil = 0;
     // Position carousel ONCE on lightbox open (never hijack scrollLeft mid-swipe when activeIdx updates!)
     let lightboxPositioned = false;
+
+    // Gallery reorder mode & sort menu
+    let reorderMode = $state(false);
+    let replacingAsset = $state(false);
+    let galleryToast = $state('');
+    let galleryToastTimer: ReturnType<typeof setTimeout> | null = null;
 
     // Inline asset rename state & feedback inside preview lightbox
     let editingName = $state(false);
@@ -45,19 +63,27 @@
         }, 1800);
     }
 
+    function showGalleryToast(msg: string) {
+        galleryToast = msg;
+        if (galleryToastTimer) clearTimeout(galleryToastTimer);
+        galleryToastTimer = setTimeout(() => {
+            galleryToast = '';
+            galleryToastTimer = null;
+        }, 1800);
+    }
+
     $effect(() => {
         const items = assetViewerStore.items;
-        const nextUrls = new Array<string>(items.length).fill('');
-        resolvedUrls = nextUrls;
-
         let cancelled = false;
-        items.forEach((item, idx) => {
-            getFileSrc(item.path).then((src) => {
+        for (const item of items) {
+            if (!item.path || resolvedUrlMap[item.path]) continue;
+            const path = item.path;
+            getFileSrc(path).then((src) => {
                 if (!cancelled && src) {
-                    resolvedUrls[idx] = src;
+                    resolvedUrlMap[path] = src;
                 }
             }).catch(() => {});
-        });
+        }
 
         return () => {
             cancelled = true;
@@ -179,6 +205,76 @@
         editingName = false;
     }
 
+    async function handleReplaceAsset(origIndex: number, fromLightbox = false) {
+        if (replacingAsset || !assetViewerStore.onReplace) return;
+        replacingAsset = true;
+        try {
+            const updated = await replaceAssetInViewer(origIndex);
+            if (updated) {
+                const src = await getFileSrc(updated.path);
+                if (src) {
+                    resolvedUrlMap[updated.path] = src;
+                }
+                if (fromLightbox) {
+                    showLightboxToast('에셋이 교체되었습니다.');
+                } else {
+                    showGalleryToast(`"${updated.name}" 에셋이 교체되었습니다.`);
+                }
+            }
+        } finally {
+            replacingAsset = false;
+        }
+    }
+
+    function handleMoveInGallery(fromOrigIndex: number, toOrigIndex: number) {
+        if (!assetViewerStore.onMove || searchQuery.trim()) return;
+        if (toOrigIndex < 0 || toOrigIndex >= assetViewerStore.items.length || fromOrigIndex === toOrigIndex) return;
+        moveAssetInViewer(fromOrigIndex, toOrigIndex);
+        showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${toOrigIndex + 1}`);
+    }
+
+    async function handlePromptMove(fromOrigIndex: number, fromLightbox = false) {
+        if (!assetViewerStore.onMove || searchQuery.trim()) return;
+        const total = assetViewerStore.items.length;
+        if (total <= 1) return;
+        const input = await alertInput(`이동할 위치 번호를 입력하세요 (1 ~ ${total})`, [], String(fromOrigIndex + 1));
+        if (!input) return;
+        const targetNum = parseInt(input.trim(), 10);
+        if (Number.isNaN(targetNum)) return;
+        const targetIdx = Math.max(0, Math.min(total - 1, targetNum - 1));
+        if (targetIdx === fromOrigIndex) return;
+        const nextIdx = moveAssetInViewer(fromOrigIndex, targetIdx);
+        if (fromLightbox) {
+            lightboxPositioned = false;
+            activeIdx = nextIdx;
+            showLightboxToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
+        } else {
+            showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
+        }
+    }
+
+    function handleMoveInLightbox(delta: -1 | 1) {
+        if (!activeItem || !assetViewerStore.onMove || searchQuery.trim()) return;
+        const target = activeIdx + delta;
+        if (target < 0 || target >= filteredItems.length) return;
+        const nextIdx = moveAssetInViewer(activeItem.origIndex, target);
+        lightboxPositioned = false;
+        activeIdx = nextIdx;
+        showLightboxToast(`위치 이동: #${nextIdx + 1} / ${assetViewerStore.items.length}`);
+    }
+
+    function handleSortChange(mode: AssetSortMode) {
+        if (!assetViewerStore.onSort) return;
+        sortAssetsInViewer(mode);
+        const labels: Record<AssetSortMode, string> = {
+            'name-asc': '이름순 (A→Z) 정렬됨',
+            'name-desc': '이름 역순 (Z→A) 정렬됨',
+            'ext-asc': '확장자순 정렬됨',
+            reverse: '순서가 뒤집어졌습니다',
+        };
+        showGalleryToast(labels[mode]);
+    }
+
     async function copyAssetSyntax(name: string) {
         const tag = `{{img::${name}}}`;
         try {
@@ -240,6 +336,7 @@
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
         if (renamePulseTimer) clearTimeout(renamePulseTimer);
         if (toastTimer) clearTimeout(toastTimer);
+        if (galleryToastTimer) clearTimeout(galleryToastTimer);
         document.removeEventListener('keydown', handleKeydown);
     });
 </script>
@@ -275,6 +372,73 @@
         </button>
     </div>
 
+    <!-- Gallery Sort & Reorder Bar -->
+    {#if (assetViewerStore.onSort || assetViewerStore.onMove) && assetViewerStore.items.length > 0}
+        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-white/10 bg-black/55 shrink-0 text-[11px]">
+            {#if assetViewerStore.onSort}
+                <div class="flex flex-wrap items-center gap-1">
+                    <span class="text-white/50 flex items-center gap-1 mr-0.5">
+                        <ArrowDownAZIcon size={13} />
+                        <span>정렬</span>
+                    </span>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 transition-all"
+                        onclick={() => handleSortChange('name-asc')}
+                    >
+                        이름 ▲
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 transition-all"
+                        onclick={() => handleSortChange('name-desc')}
+                    >
+                        이름 ▼
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 transition-all"
+                        onclick={() => handleSortChange('ext-asc')}
+                    >
+                        확장자순
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 transition-all"
+                        onclick={() => handleSortChange('reverse')}
+                    >
+                        역순
+                    </button>
+                </div>
+            {/if}
+
+            {#if assetViewerStore.onMove || assetViewerStore.onReplace}
+                <button
+                    type="button"
+                    class={`flex items-center gap-1 px-2.5 py-1 rounded border transition-colors ${
+                        reorderMode
+                            ? 'bg-blue-600 border-blue-400 text-white'
+                            : 'bg-white/10 border-white/15 text-white/85 hover:bg-white/20'
+                    }`}
+                    onclick={() => (reorderMode = !reorderMode)}
+                >
+                    <ArrowUpDownIcon size={12} />
+                    <span>{reorderMode ? '편집 완료' : '위치 · 교체 편집'}</span>
+                </button>
+            {/if}
+        </div>
+    {/if}
+
+    {#if galleryToast}
+        <div
+            class="shrink-0 bg-emerald-600/30 border-b border-emerald-400/35 text-emerald-200 text-xs px-3 py-1.5 text-center font-medium"
+            in:fly={{ y: -6, duration: 180, easing: cubicOut }}
+            out:fade={{ duration: 150 }}
+        >
+            {galleryToast}
+        </div>
+    {/if}
+
     <!-- Gallery Grid -->
     <div class="flex-1 min-h-0 overflow-y-auto p-3">
         {#if filteredItems.length === 0}
@@ -283,18 +447,19 @@
             </div>
         {:else}
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                {#each filteredItems as item, idx (item.origIndex)}
-                    <button
-                        type="button"
-                        class="group flex flex-col justify-start items-stretch rounded-lg overflow-hidden border border-white/15 bg-white/5 hover:border-blue-400 transition-colors text-left"
-                        onclick={() => openLightboxAt(idx)}
-                    >
-                        <div class="w-full aspect-square bg-black/50 flex items-start justify-center overflow-hidden relative">
-                            {#if resolvedUrls[item.origIndex]}
+                {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
+                    {@const imgSrc = resolvedUrlMap[item.path]}
+                    <div class="group flex flex-col justify-start items-stretch rounded-lg overflow-hidden border border-white/15 bg-white/5 hover:border-blue-400 transition-colors text-left">
+                        <button
+                            type="button"
+                            class="w-full aspect-square bg-black/50 flex items-start justify-center overflow-hidden relative p-0 border-0 cursor-pointer"
+                            onclick={() => openLightboxAt(idx)}
+                        >
+                            {#if imgSrc}
                                 {#if item.isVideo}
                                     <!-- svelte-ignore a11y_media_has_caption -->
                                     <video
-                                        src={resolvedUrls[item.origIndex]}
+                                        src={imgSrc}
                                         class="w-full h-full object-contain object-top"
                                         muted
                                         playsinline
@@ -305,7 +470,7 @@
                                     </span>
                                 {:else}
                                     <img
-                                        src={resolvedUrls[item.origIndex]}
+                                        src={imgSrc}
                                         alt={item.name}
                                         loading="lazy"
                                         decoding="async"
@@ -315,11 +480,60 @@
                             {:else}
                                 <span class="text-xs text-white/30 my-auto">...</span>
                             {/if}
-                        </div>
-                        <div class="px-2 py-1.5 bg-black/40 border-t border-white/10 w-full">
+                            <span class="absolute top-1.5 left-1.5 text-[10px] px-1.5 py-0.5 rounded bg-black/70 text-white/80 tabular-nums">
+                                #{item.origIndex + 1}
+                            </span>
+                        </button>
+                        <div class="px-2 py-1.5 bg-black/40 border-t border-white/10 w-full flex flex-col gap-1.5">
                             <span class="block text-xs text-white/90 truncate">{item.name}</span>
+                            {#if reorderMode}
+                                <div class="flex items-center justify-between gap-1 pt-0.5">
+                                    {#if assetViewerStore.onMove && !searchQuery.trim()}
+                                        <div class="flex items-center gap-1">
+                                            <button
+                                                type="button"
+                                                disabled={item.origIndex === 0}
+                                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 text-white transition-colors"
+                                                title="앞으로 이동"
+                                                onclick={() => handleMoveInGallery(item.origIndex, item.origIndex - 1)}
+                                            >
+                                                <ChevronLeftIcon size={13} />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-blue-600/80 text-[10px] text-white/90 tabular-nums transition-colors"
+                                                title="번호로 위치 이동"
+                                                onclick={() => handlePromptMove(item.origIndex, false)}
+                                            >
+                                                #{item.origIndex + 1}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={item.origIndex >= assetViewerStore.items.length - 1}
+                                                class="p-1 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 text-white transition-colors"
+                                                title="뒤로 이동"
+                                                onclick={() => handleMoveInGallery(item.origIndex, item.origIndex + 1)}
+                                            >
+                                                <ChevronRightIcon size={13} />
+                                            </button>
+                                        </div>
+                                    {/if}
+                                    {#if assetViewerStore.onReplace}
+                                        <button
+                                            type="button"
+                                            disabled={replacingAsset}
+                                            class="flex items-center gap-1 px-1.5 py-1 rounded bg-amber-600/80 hover:bg-amber-500 disabled:opacity-40 text-[10px] text-white transition-colors ml-auto"
+                                            title="에셋 파일 교체"
+                                            onclick={() => handleReplaceAsset(item.origIndex, false)}
+                                        >
+                                            <RefreshCwIcon size={11} class={replacingAsset ? 'animate-spin' : ''} />
+                                            <span>교체</span>
+                                        </button>
+                                    {/if}
+                                </div>
+                            {/if}
                         </div>
-                    </button>
+                    </div>
                 {/each}
             </div>
         {/if}
@@ -407,13 +621,52 @@
 
             {#if !editingName}
                 <div
-                    class="flex items-center gap-1.5 shrink-0"
+                    class="flex items-center gap-1 shrink-0"
                     in:fade={{ duration: 180, easing: cubicOut }}
                     out:fade={{ duration: 100 }}
                 >
+                    {#if assetViewerStore.onMove && !searchQuery.trim() && filteredItems.length > 1}
+                        <button
+                            type="button"
+                            disabled={!hasPrev}
+                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 active:scale-95 text-white transition-all duration-150"
+                            title="에셋 순서 앞으로 이동"
+                            onclick={() => handleMoveInLightbox(-1)}
+                        >
+                            <ChevronLeftIcon size={15} />
+                        </button>
+                        <button
+                            type="button"
+                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 active:scale-95 text-white transition-all duration-150"
+                            title="번호로 위치 이동"
+                            onclick={() => handlePromptMove(activeItem.origIndex, true)}
+                        >
+                            <ArrowLeftRightIcon size={14} />
+                        </button>
+                        <button
+                            type="button"
+                            disabled={!hasNext}
+                            class="p-1.5 rounded bg-white/10 hover:bg-blue-600/80 disabled:opacity-30 active:scale-95 text-white transition-all duration-150"
+                            title="에셋 순서 뒤로 이동"
+                            onclick={() => handleMoveInLightbox(1)}
+                        >
+                            <ChevronRightIcon size={15} />
+                        </button>
+                    {/if}
+                    {#if assetViewerStore.onReplace}
+                        <button
+                            type="button"
+                            disabled={replacingAsset}
+                            class="p-1.5 rounded bg-amber-600/80 hover:bg-amber-500 disabled:opacity-40 active:scale-95 text-white transition-all duration-150"
+                            title="에셋 파일 교체"
+                            onclick={() => handleReplaceAsset(activeItem.origIndex, true)}
+                        >
+                            <RefreshCwIcon size={15} class={replacingAsset ? 'animate-spin' : ''} />
+                        </button>
+                    {/if}
                     <button
                         type="button"
-                        class="flex items-center gap-1 px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-xs text-white transition-all duration-150"
+                        class="flex items-center gap-1 px-2 py-1.5 rounded bg-white/10 hover:bg-white/20 active:scale-95 text-xs text-white transition-all duration-150"
                         title="이미지 태그 복사"
                         onclick={() => copyAssetSyntax(activeItem.name)}
                     >
@@ -459,23 +712,24 @@
                 style="overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch;"
                 onscroll={handleCarouselScroll}
             >
-                {#each filteredItems as item, idx (item.origIndex)}
+                {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
+                    {@const slideSrc = resolvedUrlMap[item.path]}
                     <div
                         class="w-full h-full shrink-0 snap-center snap-always bg-black flex items-start justify-center px-3 pt-4 pb-12 overflow-y-auto overflow-x-hidden"
                         style="transform: translateZ(0); backface-visibility: hidden;"
                     >
-                        {#if Math.abs(idx - activeIdx) <= 2 && resolvedUrls[item.origIndex]}
+                        {#if Math.abs(idx - activeIdx) <= 2 && slideSrc}
                             {#if item.isVideo}
                                 <!-- svelte-ignore a11y_media_has_caption -->
                                 <video
-                                    src={resolvedUrls[item.origIndex]}
+                                    src={slideSrc}
                                     controls
                                     playsinline
                                     class="max-w-full max-h-[82vh] object-contain rounded"
                                 ></video>
                             {:else}
                                 <img
-                                    src={resolvedUrls[item.origIndex]}
+                                    src={slideSrc}
                                     alt={item.name}
                                     decoding="sync"
                                     draggable="false"

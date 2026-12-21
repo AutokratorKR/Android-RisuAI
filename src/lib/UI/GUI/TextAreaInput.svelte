@@ -84,24 +84,19 @@
             {placeholder}
             id={id}
             bind:value={value}
-            oninput={(e) => {
-                if(optimaizedInput){
-                    if(inpa++ > 10){
-                        value = e.currentTarget.value
-                        inpa = 0
-                        onInput()
-                    }
-                }
-                else{
-                    value = e.currentTarget.value
-                    onInput()
-                }
+            oncompositionstart={() => {
+                isComposing = true
+            }}
+            oncompositionend={() => {
+                isComposing = false
+                onInput()
+            }}
+            oninput={() => {
+                if (isComposing) return
+                onInput()
             }}
             onchange={(e) => {
-                if(optimaizedInput){
-                    value = e.currentTarget.value
-                    onInput()
-                }
+                onInput()
                 onchange(e)
             }}
             onkeydown={async (e) => {
@@ -149,13 +144,28 @@
         class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto px-4 py-2 wrap-break-word whitespace-pre-wrap"
         contenteditable="true"
         bind:textContent={value}
+        oncompositionstart={() => {
+            isComposing = true
+            if (highlightTimer) {
+                clearTimeout(highlightTimer)
+                highlightTimer = null
+            }
+        }}
+        oncompositionend={() => {
+            isComposing = false
+            onInput()
+            scheduleHighlight()
+        }}
         onkeydown={(e) => {
             handleKeyDown(e)
-            onInput()
+            if (!isComposing) {
+                onInput()
+            }
         }}
         role="textbox"
         tabindex="0"
-        oninput={(e) => {
+        oninput={() => {
+            if (isComposing) return
             autoComplete()
         }}
         onchange={(e) => {
@@ -163,7 +173,7 @@
         }}
         bind:this={inputDom}
         translate="no"
-    >{value ?? ''}</div>
+    ></div>
 {/if}
     <div class="hidden absolute z-100 bg-bgcolor border border-darkborderc p-2 flex-col" bind:this={autoCompleteDom}>
         {#each autocompleteContents as content, i}
@@ -292,12 +302,12 @@
     // TODO: Review if highlight prop can change dynamically - if so, this needs to be reactive
     // svelte-ignore state_referenced_locally
     let highlightId = highlight ? getNewHighlightId() : 0
-    let inpa = $state(0)
     let highlightDom: HTMLDivElement = $state()
-    let optiValue = $state(value)
     let autoCompleteDom: HTMLDivElement = $state()
     let autocompleteContents:string[] = $state([])
     let inputDom: HTMLDivElement = $state()
+    let isComposing = false
+    let highlightTimer: ReturnType<typeof setTimeout> | null = null
 
     const autoComplete = () => {
         if(isMobile){
@@ -386,16 +396,32 @@
     }
 
     onMount(() => {
-        highlighter(highlightDom, highlightId)
+        if (inputDom && inputDom.textContent !== (value ?? '')) {
+            inputDom.textContent = value ?? ''
+        }
+        if (highlight && !$disableHighlight) {
+            highlighter(highlightDom, highlightId)
+        }
     })
 
     onDestroy(() => {
+        if (highlightTimer) clearTimeout(highlightTimer)
+        if (copyTimer) clearTimeout(copyTimer)
         removeHighlight(highlightId)
     })
 
-    const highlightChange = async (value:string, highlightId:number) => {
-        await sleep(1)
-        highlighter(highlightDom, highlightId)
+    function scheduleHighlight() {
+        if (!highlight || $disableHighlight || !highlightDom || isComposing) return
+        if (highlightTimer) {
+            clearTimeout(highlightTimer)
+        }
+        // Debounce CBS syntax highlighting so Android typing & Korean IME never stall on TreeWalker/CSS.highlights rebuilds
+        highlightTimer = setTimeout(() => {
+            highlightTimer = null
+            if (!isComposing && highlightDom && highlight && !$disableHighlight) {
+                highlighter(highlightDom, highlightId)
+            }
+        }, isMobile ? 240 : 120)
     }
 
     const handleKeyDown = (e:KeyboardEvent) => {
@@ -449,11 +475,10 @@
         } catch (error) {}
     }
         
-    $effect.pre(() => {
-        optiValue = value
-    });
-    $effect.pre(() => {
-        highlightChange(value, highlightId)
+    $effect(() => {
+        void value
+        void highlightId
+        scheduleHighlight()
     });
 
 </script>

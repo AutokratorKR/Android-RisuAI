@@ -3,13 +3,13 @@
     import { tokenizeAccurate } from "../../ts/tokenizer";
     import { getCurrentCharacter, saveImage as saveAsset, type character, type groupChat } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
-    import { untrack } from 'svelte';
+    import { untrack, onDestroy } from 'svelte';
     import { CharConfigSubMenu, MobileGUI, ShowRealmFrameStore, selectedCharID, hypaV3ModalOpen } from "../../ts/stores.svelte";
-    import { PlusIcon, SmileIcon, TrashIcon, UserIcon, ActivityIcon, BookIcon, User, Braces, Volume2Icon, DownloadIcon, HardDriveUploadIcon, Share2Icon, ImageIcon, ImageOffIcon, ArrowUp, ArrowDown } from '@lucide/svelte'
+    import { PlusIcon, SmileIcon, TrashIcon, UserIcon, ActivityIcon, BookIcon, User, Braces, Volume2Icon, DownloadIcon, HardDriveUploadIcon, Share2Icon, ImageIcon, ImageOffIcon, ArrowUp, ArrowDown, RefreshCwIcon, ArrowDownAZIcon } from '@lucide/svelte'
     import Check from "../UI/GUI/CheckInput.svelte";
     import { addCharEmotion, addingEmotion, getCharImage, rmCharEmotion, selectCharImg, makeGroupImage, removeChar, changeCharImage } from "../../ts/characters";
     import LoreBook from "./LoreBook/LoreBookSetting.svelte";
-    import { alertNormal, alertTOS, showHypaV2Alert } from "../../ts/alert";
+    import { alertInput, alertNormal, alertTOS, showHypaV2Alert } from "../../ts/alert";
     import BarIcon from "./BarIcon.svelte";
     import { findCharacterbyId, getAuthorNoteDefaultText, selectMultipleFile, selectSingleFile } from "../../ts/util";
     import Help from "../Others/Help.svelte";
@@ -35,7 +35,7 @@
     import Toggles from "./Toggles.svelte";
     import { convertCharacterToModule } from "src/ts/interchangeability";
     import OnboardingEditor from "./OnboardingEditor.svelte";
-    import { hasViewableAssets, openAssetViewer } from "src/ts/gui/assetViewerStore.svelte";
+    import { hasViewableAssets, openAssetViewer, type AssetSortMode, type AssetViewerCallbacks } from "src/ts/gui/assetViewerStore.svelte";
 
     let iconRemoveMode = $state(false)
     let viewSubMenu = $state(0)
@@ -55,28 +55,51 @@
         charaNote: ''
     }
 
-    async function loadTokenize(
+    let tokenizeTimer: ReturnType<typeof setTimeout> | null = null
+    let tokenizeSeq = 0
+
+    function scheduleTokenize(
         desc: string | null,
         firstMsg: string | null,
         localNote: string
     ) {
-        if (desc !== null && lasttokens.desc !== desc) {
-            lasttokens.desc = desc
-            tokens.desc = await tokenizeAccurate(desc)
+        if (tokenizeTimer) {
+            clearTimeout(tokenizeTimer)
         }
-        if (firstMsg !== null && lasttokens.firstMsg !== firstMsg) {
-            lasttokens.firstMsg = firstMsg
-            tokens.firstMsg = await tokenizeAccurate(firstMsg)
-        }
-        if (lasttokens.localNote !== localNote) {
-            lasttokens.localNote = localNote
-            tokens.localNote = await tokenizeAccurate(localNote)
-        }
+        const seq = ++tokenizeSeq
+        tokenizeTimer = setTimeout(async () => {
+            tokenizeTimer = null
+            if (seq !== tokenizeSeq) return
+            if (desc !== null && lasttokens.desc !== desc) {
+                lasttokens.desc = desc
+                const count = await tokenizeAccurate(desc)
+                if (seq === tokenizeSeq) tokens.desc = count
+            }
+            if (firstMsg !== null && lasttokens.firstMsg !== firstMsg) {
+                lasttokens.firstMsg = firstMsg
+                const count = await tokenizeAccurate(firstMsg)
+                if (seq === tokenizeSeq) tokens.firstMsg = count
+            }
+            if (lasttokens.localNote !== localNote) {
+                lasttokens.localNote = localNote
+                const count = await tokenizeAccurate(localNote)
+                if (seq === tokenizeSeq) tokens.localNote = count
+            }
+        }, 350)
     }
 
+    onDestroy(() => {
+        if (tokenizeTimer) clearTimeout(tokenizeTimer)
+    })
 
-    let assetFileExtensions:string[] = $state([])
-    let assetFilePath:string[] = $state([])
+    const ASSET_PICKER_EXTS = ['png', 'webp', 'mp4', 'mp3', 'gif', 'jpeg', 'jpg', 'ttf', 'otf', 'css', 'webm', 'woff', 'woff2', 'svg', 'avif']
+
+    function getAdditionalAssetExt(entry: [string, string, string?]): string {
+        if (entry.length > 2 && entry[2]) return entry[2].toLowerCase()
+        return (entry[1]?.split('.').pop() || '').toLowerCase()
+    }
+
+    let assetUrlMap: Record<string, string> = $state({})
     let licensed = $state((DBState.db.characters[$selectedCharID].type === 'character') ? (DBState.db.characters[$selectedCharID] as character).license : '')
 
     $effect.pre(() => {
@@ -90,25 +113,113 @@
         const localNote = chara.chats[chara.chatPage].note
 
         untrack(() => {
-            loadTokenize(desc, firstMsg, localNote)
+            scheduleTokenize(desc, firstMsg, localNote)
         })
     });
 
     $effect.pre(() => {
-        if(DBState.db.characters[$selectedCharID].type ==='character' && DBState.db.useAdditionalAssetsPreview){
-            if((DBState.db.characters[$selectedCharID] as character).additionalAssets){
-                for(let i = 0; i < (DBState.db.characters[$selectedCharID] as character).additionalAssets.length; i++){
-                    if((DBState.db.characters[$selectedCharID] as character).additionalAssets[i].length > 2 && (DBState.db.characters[$selectedCharID] as character).additionalAssets[i][2]) {
-                        assetFileExtensions[i] = (DBState.db.characters[$selectedCharID] as character).additionalAssets[i][2]
-                    } else
-                        assetFileExtensions[i] = (DBState.db.characters[$selectedCharID] as character).additionalAssets[i][1].split('.').pop()
-                    getFileSrc((DBState.db.characters[$selectedCharID] as character).additionalAssets[i][1]).then((filePath) => {
-                        assetFilePath[i] = filePath
-                    })
+        if (DBState.db.characters[$selectedCharID].type === 'character' && DBState.db.useAdditionalAssetsPreview) {
+            const list = (DBState.db.characters[$selectedCharID] as character).additionalAssets
+            if (list) {
+                for (let i = 0; i < list.length; i++) {
+                    const p = list[i]?.[1]
+                    if (p && !assetUrlMap[p]) {
+                        getFileSrc(p).then((filePath) => {
+                            if (filePath) {
+                                assetUrlMap[p] = filePath
+                            }
+                        })
+                    }
                 }
             }
         }
     });
+
+    function moveAdditionalAsset(fromIdx: number, toIdx: number): [string, string, string?][] | void {
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets) return
+        const list = ch.additionalAssets
+        if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length || fromIdx === toIdx) return
+        const next = [...list]
+        const [moved] = next.splice(fromIdx, 1)
+        next.splice(toIdx, 0, moved)
+        ch.additionalAssets = next
+        return next
+    }
+
+    async function promptMoveAdditionalAsset(fromIdx: number) {
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets || ch.additionalAssets.length <= 1) return
+        const total = ch.additionalAssets.length
+        const raw = await alertInput(`이동할 위치 번호를 입력하세요 (1 ~ ${total})`, [], String(fromIdx + 1))
+        if (!raw) return
+        const parsed = parseInt(raw.trim(), 10)
+        if (Number.isNaN(parsed)) return
+        const toIdx = Math.max(0, Math.min(total - 1, parsed - 1))
+        moveAdditionalAsset(fromIdx, toIdx)
+    }
+
+    async function replaceAdditionalAsset(index: number): Promise<[string, string, string?] | null> {
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets?.[index]) return null
+        const file = await selectSingleFile(ASSET_PICKER_EXTS)
+        if (!file) return null
+        const extension = (file.name.split('.').pop() || 'png').toLowerCase()
+        const newPath = await saveAsset(file.data, '', extension)
+        const existing = ch.additionalAssets[index]
+        const keepName = existing[0] || file.name
+        const updatedEntry: [string, string, string?] = [keepName, newPath, extension]
+        const next = [...ch.additionalAssets]
+        next[index] = updatedEntry
+        ch.additionalAssets = next
+        if (DBState.db.useAdditionalAssetsPreview) {
+            const src = await getFileSrc(newPath)
+            if (src) assetUrlMap[newPath] = src
+        }
+        return updatedEntry
+    }
+
+    function sortAdditionalAssets(mode: AssetSortMode): [string, string, string?][] | void {
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets || ch.additionalAssets.length <= 1) return
+        const next = [...ch.additionalAssets]
+        const collator = (a: string, b: string) =>
+            (a || '').localeCompare(b || '', undefined, { numeric: true, sensitivity: 'base' })
+        if (mode === 'name-asc') {
+            next.sort((a, b) => collator(a[0], b[0]))
+        } else if (mode === 'name-desc') {
+            next.sort((a, b) => collator(b[0], a[0]))
+        } else if (mode === 'ext-asc') {
+            next.sort((a, b) => {
+                const extCmp = collator(getAdditionalAssetExt(a), getAdditionalAssetExt(b))
+                return extCmp !== 0 ? extCmp : collator(a[0], b[0])
+            })
+        } else if (mode === 'reverse') {
+            next.reverse()
+        }
+        ch.additionalAssets = next
+        return next
+    }
+
+    function buildAssetViewerCallbacks(ch: character): AssetViewerCallbacks {
+        return {
+            onRename: (rawIdx, newName) => {
+                if (ch.additionalAssets?.[rawIdx]) {
+                    ch.additionalAssets[rawIdx][0] = newName
+                    ch.additionalAssets = [...ch.additionalAssets]
+                }
+            },
+            onReplace: async (rawIdx) => {
+                return await replaceAdditionalAsset(rawIdx)
+            },
+            onMove: (fromRawIdx, toRawIdx) => {
+                return moveAdditionalAsset(fromRawIdx, toRawIdx)
+            },
+            onSort: (mode) => {
+                return sortAdditionalAssets(mode)
+            },
+        }
+    }
 
     $effect.pre(() => {
         licensed = (DBState.db.characters[$selectedCharID].type === 'character') ? (DBState.db.characters[$selectedCharID] as character).license : ''
@@ -600,17 +711,54 @@
                     className="mb-2 flex items-center justify-center gap-2"
                     onclick={() => {
                         const ch = DBState.db.characters[$selectedCharID] as character;
-                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets, undefined, (rawIdx, newName) => {
-                            if (ch.additionalAssets?.[rawIdx]) {
-                                ch.additionalAssets[rawIdx][0] = newName;
-                                ch.additionalAssets = ch.additionalAssets;
-                            }
-                        });
+                        openAssetViewer(
+                            ch.name || language.additionalAssets,
+                            ch.additionalAssets,
+                            undefined,
+                            buildAssetViewerCallbacks(ch)
+                        );
                     }}
                 >
                     <ImageIcon size={16} />
                     <span>추가 에셋 보기 ({(DBState.db.characters[$selectedCharID] as character).additionalAssets?.length ?? 0}개)</span>
                 </Button>
+            {/if}
+
+            {#if DBState.db.characters[$selectedCharID].type === 'character' && ((DBState.db.characters[$selectedCharID] as character).additionalAssets?.length ?? 0) > 1}
+                <div class="flex flex-wrap items-center gap-1.5 mb-2 text-xs">
+                    <span class="text-textcolor2 flex items-center gap-1 mr-0.5">
+                        <ArrowDownAZIcon size={14} />
+                        <span>정렬</span>
+                    </span>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded border border-darkborderc bg-darkbg/70 hover:border-blue-500 text-textcolor transition-colors"
+                        onclick={() => sortAdditionalAssets('name-asc')}
+                    >
+                        이름 ▲
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded border border-darkborderc bg-darkbg/70 hover:border-blue-500 text-textcolor transition-colors"
+                        onclick={() => sortAdditionalAssets('name-desc')}
+                    >
+                        이름 ▼
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded border border-darkborderc bg-darkbg/70 hover:border-blue-500 text-textcolor transition-colors"
+                        onclick={() => sortAdditionalAssets('ext-asc')}
+                    >
+                        확장자순
+                    </button>
+                    <button
+                        type="button"
+                        class="px-2 py-1 rounded border border-darkborderc bg-darkbg/70 hover:border-blue-500 text-textcolor transition-colors"
+                        onclick={() => sortAdditionalAssets('reverse')}
+                    >
+                        역순
+                    </button>
+                </div>
             {/if}
 
             {#if DBState.db.newImageHandlingBeta}
@@ -654,68 +802,124 @@
                             <td class="text-textcolor2"> No Assets</td>
                         </tr>
                     {:else}
-                        {#each DBState.db.characters[$selectedCharID].additionalAssets as assets, i}
+                        {#each DBState.db.characters[$selectedCharID].additionalAssets as assets, i (assets[1] + ':' + i)}
+                            {@const ext = getAdditionalAssetExt(assets)}
+                            {@const thumbSrc = assetUrlMap[assets[1]]}
+                            {@const totalAssets = DBState.db.characters[$selectedCharID].additionalAssets.length}
                             <tr>
-                                <td class="font-medium align-top py-1">
-                                    <div class="flex flex-col items-start gap-1.5 w-full">
-                                        {#if assetFilePath[i] && DBState.db.useAdditionalAssetsPreview}
-                                            {#if assetFileExtensions[i] === 'mp4'}
-                                            <!-- svelte-ignore a11y_media_has_caption -->
-                                                <video controls class="w-full rounded-md"><source src={assetFilePath[i]} type="video/mp4"></video>
-                                            {:else if assetFileExtensions[i] === 'mp3'}
-                                                <audio controls class="w-full h-16 rounded-md" loop><source src={assetFilePath[i]} type="audio/mpeg"></audio>
-                                            {:else if ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(assetFileExtensions[i])}
+                                <td class="font-medium align-top py-1.5" colspan="2">
+                                    <div class="flex flex-col items-stretch gap-1.5 w-full">
+                                        <div class="flex items-center justify-between gap-2 w-full">
+                                            <div class="flex items-center gap-2 min-w-0">
+                                                {#if thumbSrc && DBState.db.useAdditionalAssetsPreview}
+                                                    {#if ext === 'mp4'}
+                                                    <!-- svelte-ignore a11y_media_has_caption -->
+                                                        <video controls class="w-28 rounded-md shrink-0"><source src={thumbSrc} type="video/mp4"></video>
+                                                    {:else if ext === 'mp3'}
+                                                        <audio controls class="w-40 h-10 rounded-md shrink-0" loop><source src={thumbSrc} type="audio/mpeg"></audio>
+                                                    {:else if ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)}
+                                                        <button
+                                                            type="button"
+                                                            class="block p-0 border-0 bg-transparent cursor-pointer shrink-0"
+                                                            title="크게 보기"
+                                                            onclick={() => {
+                                                                const ch = DBState.db.characters[$selectedCharID] as character;
+                                                                openAssetViewer(
+                                                                    ch.name || language.additionalAssets,
+                                                                    ch.additionalAssets,
+                                                                    i,
+                                                                    buildAssetViewerCallbacks(ch)
+                                                                );
+                                                            }}
+                                                        >
+                                                            <img src={thumbSrc} class="block w-14 h-14 rounded-md object-cover object-top" alt={assets[0]}/>
+                                                        </button>
+                                                    {/if}
+                                                {/if}
                                                 <button
                                                     type="button"
-                                                    class="block p-0 border-0 bg-transparent cursor-pointer shrink-0"
-                                                    title="크게 보기"
-                                                    onclick={() => {
-                                                        const ch = DBState.db.characters[$selectedCharID] as character;
-                                                        openAssetViewer(ch.name || language.additionalAssets, ch.additionalAssets, i, (rawIdx, newName) => {
-                                                            if (ch.additionalAssets?.[rawIdx]) {
-                                                                ch.additionalAssets[rawIdx][0] = newName;
-                                                                ch.additionalAssets = ch.additionalAssets;
+                                                    class="px-1.5 py-0.5 rounded bg-darkbg border border-darkborderc text-[11px] text-textcolor2 hover:text-textcolor hover:border-blue-500 tabular-nums shrink-0 transition-colors"
+                                                    title="클릭하여 번호로 위치 이동"
+                                                    onclick={() => promptMoveAdditionalAsset(i)}
+                                                >
+                                                    #{i + 1}
+                                                </button>
+                                            </div>
+
+                                            <div class="flex items-center gap-1 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    disabled={i === 0}
+                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 disabled:opacity-30 transition-colors"
+                                                    title="위로 이동"
+                                                    aria-label="위로 이동"
+                                                    onclick={() => moveAdditionalAsset(i, i - 1)}
+                                                >
+                                                    <ArrowUp size={15} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={i >= totalAssets - 1}
+                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 disabled:opacity-30 transition-colors"
+                                                    title="아래로 이동"
+                                                    aria-label="아래로 이동"
+                                                    onclick={() => moveAdditionalAsset(i, i + 1)}
+                                                >
+                                                    <ArrowDown size={15} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-amber-400 hover:border-amber-500 transition-colors"
+                                                    title="에셋 파일 교체 (이름·위치 유지)"
+                                                    aria-label="에셋 교체"
+                                                    onclick={() => replaceAdditionalAsset(i)}
+                                                >
+                                                    <RefreshCwIcon size={15} />
+                                                </button>
+                                                {#if DBState.db.useAdditionalAssetsPreview}
+                                                    <button
+                                                        type="button"
+                                                        class="p-1.5 rounded bg-darkbg/80 border border-darkborderc hover:text-blue-400 hover:border-blue-500 transition-colors"
+                                                        class:text-textcolor2={DBState.db.characters[$selectedCharID].prebuiltAssetExclude?.includes?.(assets[1])}
+                                                        title="프리빌트 에셋 제외 토글"
+                                                        onclick={() => {
+                                                            DBState.db.characters[$selectedCharID].prebuiltAssetExclude ??= []
+                                                            if(DBState.db.characters[$selectedCharID].prebuiltAssetExclude.includes(assets[1])){
+                                                                DBState.db.characters[$selectedCharID].prebuiltAssetExclude = DBState.db.characters[$selectedCharID].prebuiltAssetExclude.filter((e) => e !== assets[1])
                                                             }
-                                                        });
+                                                            else {
+                                                                DBState.db.characters[$selectedCharID].prebuiltAssetExclude.push(assets[1])
+                                                            }
+                                                        }}
+                                                    >
+                                                        {#if DBState.db.characters[$selectedCharID]?.prebuiltAssetExclude?.includes?.(assets[1])}
+                                                            <ImageOffIcon size={15} />
+                                                        {:else}
+                                                            <ImageIcon size={15} />
+                                                        {/if}
+                                                    </button>
+                                                {/if}
+                                                <button
+                                                    type="button"
+                                                    class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-red-400 hover:border-red-500 transition-colors"
+                                                    title="에셋 삭제"
+                                                    aria-label="에셋 삭제"
+                                                    onclick={() => {
+                                                        if(DBState.db.characters[$selectedCharID].type === 'character'){
+                                                            DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].fmIndex = -1
+                                                            let additionalAssets = [...DBState.db.characters[$selectedCharID].additionalAssets]
+                                                            additionalAssets.splice(i, 1)
+                                                            DBState.db.characters[$selectedCharID].additionalAssets = additionalAssets
+                                                        }
                                                     }}
                                                 >
-                                                    <img src={assetFilePath[i]} class="block w-16 h-16 rounded-md object-cover object-top" alt={assets[0]}/>
+                                                    <TrashIcon size={15} />
                                                 </button>
-                                            {/if}
-                                        {/if}
+                                            </div>
+                                        </div>
                                         <TextInput size="sm" fullwidth marginBottom bind:value={DBState.db.characters[$selectedCharID].additionalAssets[i][0]} placeholder="..." />
                                     </div>
                                 </td>
-                                
-                                <th class="font-medium cursor-pointer w-10">
-                                    <button class="hover:text-blue-500" onclick={() => {
-                                        if(DBState.db.characters[$selectedCharID].type === 'character'){
-                                            DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].fmIndex = -1
-                                            let additionalAssets = DBState.db.characters[$selectedCharID].additionalAssets
-                                            additionalAssets.splice(i, 1)
-                                            DBState.db.characters[$selectedCharID].additionalAssets = additionalAssets
-                                        }
-                                    }}>
-                                        <TrashIcon />
-                                    </button>
-                                    {#if DBState.db.useAdditionalAssetsPreview}
-                                        <button class="hover:text-blue-500" class:text-textcolor2={DBState.db.characters[$selectedCharID].prebuiltAssetExclude?.includes?.(assets[1])} onclick={() => {
-                                            DBState.db.characters[$selectedCharID].prebuiltAssetExclude ??= []
-                                            if(DBState.db.characters[$selectedCharID].prebuiltAssetExclude.includes(assets[1])){
-                                                DBState.db.characters[$selectedCharID].prebuiltAssetExclude = DBState.db.characters[$selectedCharID].prebuiltAssetExclude.filter((e) => e !== assets[1])
-                                            }
-                                            else {
-                                                DBState.db.characters[$selectedCharID].prebuiltAssetExclude.push(assets[1])
-                                            }
-                                        }}>
-                                            {#if DBState.db.characters[$selectedCharID]?.prebuiltAssetExclude?.includes?.(assets[1])}
-                                                <ImageOffIcon />
-                                            {:else}
-                                                <ImageIcon />
-                                            {/if}
-                                        </button>
-                                    {/if}
-                                </th>
                             </tr>
                         {/each}
                     {/if}

@@ -240,8 +240,16 @@
                 await exportLogAsText(opts, mode);
                 showToast(mode === 'copy' ? '텍스트 로그가 클립보드에 복사되었습니다.' : 'TXT 로그 파일이 저장되었습니다.');
             } else if (format === 'html') {
-                await exportLogAsHtml(opts, mode);
-                showToast(mode === 'copy' ? '에셋 포함 HTML 로그가 복사되었습니다.' : '에셋 포함 HTML 로그가 저장되었습니다.');
+                const htmlRes = await exportLogAsHtml(opts, mode);
+                if (mode === 'copy') {
+                    showToast(
+                        htmlRes?.compacted
+                            ? 'HTML 로그가 복사되었습니다. (클립보드 용량 최적화 적용)'
+                            : '에셋 포함 HTML 로그가 클립보드에 복사되었습니다.'
+                    );
+                } else {
+                    showToast('에셋 포함 HTML 로그가 저장되었습니다.');
+                }
             } else {
                 const res = await exportLogAsPng(opts, mode);
                 if (mode === 'copy') {

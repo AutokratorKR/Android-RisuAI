@@ -149,6 +149,13 @@ export interface RisuNativePluginInterface {
     listCachedAssets(): Promise<{ items: string[] }>
     cacheAsset(options: { key: string; dataBase64: string }): Promise<{ ok: boolean }>
     deleteCachedAsset(options: { key: string }): Promise<void>
+    copyTextToClipboard(options: { text: string; label?: string }): Promise<{
+        ok: boolean
+        reason?: string
+        verifiedLength?: number
+        textLength?: number
+        error?: string
+    }>
     copyImageToClipboard(options: { dataBase64: string; fileName?: string }): Promise<{ ok: boolean }>
 
     sqliteSet(options: { key: string; dataBase64: string }): Promise<void>
