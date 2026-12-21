@@ -819,6 +819,93 @@ public class RisuNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void copyHtmlToClipboard(PluginCall call) {
+        String html = call.getString("html");
+        String plainText = call.getString("plainText", "");
+        String label = call.getString("label", "RisuAI HTML Log");
+        if (html == null || html.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "empty");
+            call.resolve(ret);
+            return;
+        }
+        String safePlain = plainText != null ? plainText : "";
+        // Keep plainText compact when html is large so maximum Binder budget goes to text/html
+        if (html.length() + safePlain.length() > 360_000 && safePlain.length() > 2000) {
+            safePlain = safePlain.substring(0, 2000);
+        }
+        final int expectedHtmlLen = html.length();
+        final int totalLen = expectedHtmlLen + safePlain.length();
+        if (totalLen > 420_000) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "too_large");
+            ret.put("textLength", expectedHtmlLen);
+            call.resolve(ret);
+            return;
+        }
+        Context ctx = getContext();
+        if (ctx == null || getActivity() == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "no_context");
+            call.resolve(ret);
+            return;
+        }
+        final String finalPlain = safePlain;
+        final String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI HTML Log";
+        getActivity().runOnUiThread(() -> {
+            JSObject ret = new JSObject();
+            ret.put("textLength", expectedHtmlLen);
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) {
+                    ret.put("ok", false);
+                    ret.put("reason", "unavailable");
+                    call.resolve(ret);
+                    return;
+                }
+                ClipData clip = ClipData.newHtmlText(safeLabel, finalPlain, html);
+                cm.setPrimaryClip(clip);
+
+                int verifiedLen = expectedHtmlLen;
+                try {
+                    ClipData check = cm.getPrimaryClip();
+                    if (check != null && check.getItemCount() > 0) {
+                        String gotHtml = check.getItemAt(0).getHtmlText();
+                        verifiedLen = gotHtml != null ? gotHtml.length() : 0;
+                    } else {
+                        verifiedLen = 0;
+                    }
+                } catch (Throwable verifyIgnored) {
+                }
+
+                ret.put("verifiedLength", verifiedLen);
+                if (verifiedLen == 0) {
+                    ret.put("ok", false);
+                    ret.put("reason", "too_large");
+                } else if (verifiedLen < expectedHtmlLen) {
+                    ret.put("ok", false);
+                    ret.put("reason", "truncated");
+                } else {
+                    ret.put("ok", true);
+                }
+                call.resolve(ret);
+            } catch (Throwable t) {
+                Log.e(TAG, "copyHtmlToClipboard failed (htmlLen=" + expectedHtmlLen + ")", t);
+                ret.put("ok", false);
+                String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
+                boolean isBinderLimit = msg.contains("TransactionTooLarge")
+                    || totalLen > 200_000;
+                ret.put("reason", isBinderLimit ? "too_large" : "failed");
+                ret.put("error", msg);
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @PluginMethod
     public void copyImageToClipboard(PluginCall call) {
         String dataBase64 = call.getString("dataBase64", "");
         String rawName = call.getString("fileName", "risu_log.png");

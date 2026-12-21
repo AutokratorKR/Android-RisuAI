@@ -156,6 +156,13 @@ export interface RisuNativePluginInterface {
         textLength?: number
         error?: string
     }>
+    copyHtmlToClipboard(options: { html: string; plainText?: string; label?: string }): Promise<{
+        ok: boolean
+        reason?: string
+        verifiedLength?: number
+        textLength?: number
+        error?: string
+    }>
     copyImageToClipboard(options: { dataBase64: string; fileName?: string }): Promise<{ ok: boolean }>
 
     sqliteSet(options: { key: string; dataBase64: string }): Promise<void>

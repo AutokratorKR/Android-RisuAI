@@ -219,7 +219,7 @@
         schedulePreviewRefresh();
     });
 
-    async function runExport(format: 'txt' | 'html' | 'png', mode: 'copy' | 'save') {
+    async function runExport(format: 'txt' | 'html' | 'png', mode: 'copy' | 'copy_code' | 'save') {
         if (exportBusy || !targetChar) return;
         if (selectedExportItems.length === 0) {
             alertError('추출할 메시지를 1개 이상 선택해 주세요.');
@@ -237,22 +237,30 @@
 
         try {
             if (format === 'txt') {
-                await exportLogAsText(opts, mode);
-                showToast(mode === 'copy' ? '텍스트 로그가 클립보드에 복사되었습니다.' : 'TXT 로그 파일이 저장되었습니다.');
+                const txtMode = mode === 'save' ? 'save' : 'copy';
+                await exportLogAsText(opts, txtMode);
+                showToast(txtMode === 'copy' ? '텍스트 로그가 클립보드에 복사되었습니다.' : 'TXT 로그 파일이 저장되었습니다.');
             } else if (format === 'html') {
                 const htmlRes = await exportLogAsHtml(opts, mode);
                 if (mode === 'copy') {
                     showToast(
                         htmlRes?.compacted
-                            ? 'HTML 로그가 복사되었습니다. (클립보드 용량 최적화 적용)'
-                            : '에셋 포함 HTML 로그가 클립보드에 복사되었습니다.'
+                            ? 'HTML 서식(리치)이 복사되었습니다. (클립보드 용량 최적화 적용)'
+                            : 'HTML 서식(리치)이 클립보드에 복사되었습니다. 에디터에 바로 붙여넣으세요.'
+                    );
+                } else if (mode === 'copy_code') {
+                    showToast(
+                        htmlRes?.compacted
+                            ? 'HTML 코드가 복사되었습니다. (클립보드 용량 최적화 적용)'
+                            : 'HTML 코드가 클립보드에 복사되었습니다. (<> HTML 모드·뷰어에 붙여넣기)'
                     );
                 } else {
                     showToast('에셋 포함 HTML 로그가 저장되었습니다.');
                 }
             } else {
-                const res = await exportLogAsPng(opts, mode);
-                if (mode === 'copy') {
+                const pngMode = mode === 'save' ? 'save' : 'copy';
+                const res = await exportLogAsPng(opts, pngMode);
+                if (pngMode === 'copy') {
                     showToast('PNG 이미지가 클립보드에 복사되었습니다.');
                 } else if (res.partCount > 1) {
                     showToast(`긴 로그가 ${res.partCount}장의 PNG 파일로 분할 저장되었습니다.`);
@@ -597,9 +605,48 @@
         </div>
     {/if}
 
-    <!-- Sticky Bottom Action Bar (TXT / HTML / PNG × Copy & Save) -->
-    <footer class="shrink-0 bg-[#171b24] border-t border-white/10 px-2.5 py-2">
-        <div class="grid grid-cols-3 gap-1.5 sm:gap-2">
+    <!-- Sticky Bottom Action Bar (TXT / PNG + HTML Rich / Code / Save) -->
+    <footer class="shrink-0 bg-[#171b24] border-t border-white/10 px-2.5 py-2 space-y-1.5">
+        <!-- HTML (Rich Paste / HTML Code / File Save) -->
+        <div class="rounded border border-amber-500/25 bg-[#101319] p-1.5 space-y-1">
+            <div class="text-[11px] font-semibold text-amber-300 flex items-center justify-center gap-1">
+                <FileCodeIcon size={12} />
+                <span>HTML (에셋·스타일 포함)</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1">
+                <button
+                    type="button"
+                    disabled={exportBusy || selectedExportItems.length === 0}
+                    class="py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/30 disabled:opacity-40 text-[11px] font-medium flex items-center justify-center gap-1"
+                    title="아카라이브 기본 에디터·블로그·노트 등에 서식과 이미지를 그대로 붙여넣기"
+                    onclick={() => runExport('html', 'copy')}
+                >
+                    <CopyIcon size={11} />
+                    <span>서식 복사</span>
+                </button>
+                <button
+                    type="button"
+                    disabled={exportBusy || selectedExportItems.length === 0}
+                    class="py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] font-medium flex items-center justify-center gap-1"
+                    title="<> HTML 코드 모드·HTML 뷰어에 붙여넣을 HTML 소스 복사"
+                    onclick={() => runExport('html', 'copy_code')}
+                >
+                    <FileCodeIcon size={11} />
+                    <span>코드 복사</span>
+                </button>
+                <button
+                    type="button"
+                    disabled={exportBusy || selectedExportItems.length === 0}
+                    class="py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] font-medium flex items-center justify-center gap-1"
+                    onclick={() => runExport('html', 'save')}
+                >
+                    <DownloadIcon size={11} />
+                    <span>파일 저장</span>
+                </button>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-1.5 sm:gap-2">
             <!-- TXT -->
             <div class="rounded border border-white/10 bg-[#101319] p-1.5 space-y-1">
                 <div class="text-[11px] font-semibold text-sky-300 flex items-center justify-center gap-1">
@@ -621,34 +668,6 @@
                         disabled={exportBusy || selectedExportItems.length === 0}
                         class="flex-1 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-[11px] flex items-center justify-center gap-0.5"
                         onclick={() => runExport('txt', 'save')}
-                    >
-                        <DownloadIcon size={11} />
-                        <span>저장</span>
-                    </button>
-                </div>
-            </div>
-
-            <!-- HTML -->
-            <div class="rounded border border-white/10 bg-[#101319] p-1.5 space-y-1">
-                <div class="text-[11px] font-semibold text-amber-300 flex items-center justify-center gap-1">
-                    <FileCodeIcon size={12} />
-                    <span>HTML</span>
-                </div>
-                <div class="flex gap-1">
-                    <button
-                        type="button"
-                        disabled={exportBusy || selectedExportItems.length === 0}
-                        class="flex-1 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-[11px] flex items-center justify-center gap-0.5"
-                        onclick={() => runExport('html', 'copy')}
-                    >
-                        <CopyIcon size={11} />
-                        <span>복사</span>
-                    </button>
-                    <button
-                        type="button"
-                        disabled={exportBusy || selectedExportItems.length === 0}
-                        class="flex-1 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] flex items-center justify-center gap-0.5"
-                        onclick={() => runExport('html', 'save')}
                     >
                         <DownloadIcon size={11} />
                         <span>저장</span>
