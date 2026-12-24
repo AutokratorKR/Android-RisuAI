@@ -46,4 +46,43 @@ globalThis.WritableStream = globalThis.WritableStream ?? WritableStream
 //@ts-expect-error ponyfill ReadableStream type is incompatible with globalThis.ReadableStream
 globalThis.ReadableStream = globalThis.ReadableStream ?? ReadableStream
 //@ts-expect-error ponyfill TransformStream type is incompatible with globalThis.TransformStream
-globalThis.TransformStream = globalThis.TransformStream ?? TransformStream   
+globalThis.TransformStream = globalThis.TransformStream ?? TransformStream
+
+// Resilient WebAssembly streaming fallback for Android WebView / Capacitor:
+// If WebAssembly.instantiateStreaming or compileStreaming rejects due to an OEM WebView
+// MIME header quirk, transparently fall back to ArrayBuffer compilation without crashing
+// dynamic imports (such as @dqbd/tiktoken, RapidCBS, or wasmoon).
+try {
+  if (typeof WebAssembly !== 'undefined') {
+    if (typeof WebAssembly.instantiateStreaming === 'function') {
+      const origInstantiateStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly)
+      WebAssembly.instantiateStreaming = async (source: Response | PromiseLike<Response>, importObject?: WebAssembly.Imports) => {
+        const resp = await source
+        const fallbackClone = typeof resp?.clone === 'function' ? resp.clone() : null
+        try {
+          return await origInstantiateStreaming(resp, importObject)
+        } catch (err) {
+          if (!fallbackClone) throw err
+          const bytes = await fallbackClone.arrayBuffer()
+          return await WebAssembly.instantiate(bytes, importObject)
+        }
+      }
+    }
+    if (typeof WebAssembly.compileStreaming === 'function') {
+      const origCompileStreaming = WebAssembly.compileStreaming.bind(WebAssembly)
+      WebAssembly.compileStreaming = async (source: Response | PromiseLike<Response>) => {
+        const resp = await source
+        const fallbackClone = typeof resp?.clone === 'function' ? resp.clone() : null
+        try {
+          return await origCompileStreaming(resp)
+        } catch (err) {
+          if (!fallbackClone) throw err
+          const bytes = await fallbackClone.arrayBuffer()
+          return await WebAssembly.compile(bytes)
+        }
+      }
+    }
+  }
+} catch {
+  // Ignore if WebAssembly globals are read-only
+}

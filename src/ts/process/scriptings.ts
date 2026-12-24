@@ -43,9 +43,23 @@ interface LuaScriptingEngineState extends BasicScriptingEngineState {
 
 type ScriptingEngineState = LuaScriptingEngineState;
 
+const MAX_CACHED_LUA_ENGINES = 12
 let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
 let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
+
+function hashLuaScriptKey(mode: string, code: string): string {
+    let h1 = 0xdeadbeef | 0
+    let h2 = 0x41c6ce57 | 0
+    for (let i = 0; i < code.length; i++) {
+        const ch = code.charCodeAt(i)
+        h1 = Math.imul(h1 ^ ch, 2654435761)
+        h2 = Math.imul(h2 ^ ch, 1597334677)
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+    return `${mode}\0${code.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
+}
 
 export async function runScripted(code:string, arg:{
     char?:character|groupChat|simpleCharacterArgument,
@@ -73,7 +87,7 @@ export async function runScripted(code:string, arg:{
     if(type === 'lua'){
         await ensureLuaFactory()
     }
-    let ScriptingEngineState = await getOrCreateEngineState(mode, type);
+    let ScriptingEngineState = await getOrCreateEngineState(mode, type, code);
 
     return await ScriptingEngineState.mutex.runExclusive(async () => {
         ScriptingEngineState.chat = chat
@@ -1203,14 +1217,19 @@ async function ensureLuaFactory() {
 
 async function getOrCreateEngineState(
     mode: string, 
-    type: 'lua'
+    type: 'lua',
+    code: string = ''
 ): Promise<ScriptingEngineState> {
-    let engineState = ScriptingEngines.get(mode);
+    const cacheKey = hashLuaScriptKey(mode, code)
+    let engineState = ScriptingEngines.get(cacheKey);
     if (engineState) {
+        // Refresh LRU order
+        ScriptingEngines.delete(cacheKey);
+        ScriptingEngines.set(cacheKey, engineState);
         return engineState;
     }
     
-    let pendingCreation = pendingEngineCreations.get(mode);
+    let pendingCreation = pendingEngineCreations.get(cacheKey);
     if (pendingCreation) {
         return pendingCreation;
     }
@@ -1220,14 +1239,30 @@ async function getOrCreateEngineState(
             mutex: new Mutex(),
             type: type,
         };
-        ScriptingEngines.set(mode, engineState);
+        ScriptingEngines.set(cacheKey, engineState);
 
-        pendingEngineCreations.delete(mode);
+        while (ScriptingEngines.size > MAX_CACHED_LUA_ENGINES) {
+            const oldestKey = ScriptingEngines.keys().next().value;
+            if (oldestKey === undefined || oldestKey === cacheKey) break;
+            const evicted = ScriptingEngines.get(oldestKey);
+            ScriptingEngines.delete(oldestKey);
+            if (evicted) {
+                void evicted.mutex.runExclusive(() => {
+                    try {
+                        evicted.engine?.global.close();
+                    } catch {}
+                    evicted.engine = undefined;
+                    evicted.code = undefined;
+                });
+            }
+        }
+
+        pendingEngineCreations.delete(cacheKey);
 
         return Promise.resolve(engineState);
     })();
     
-    pendingEngineCreations.set(mode, creationPromise);
+    pendingEngineCreations.set(cacheKey, creationPromise);
     
     return creationPromise;
 }

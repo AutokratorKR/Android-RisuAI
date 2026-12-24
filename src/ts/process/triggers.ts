@@ -1067,6 +1067,30 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
     tempVars?: Record<string, string>
 }){
     arg.recursiveCount ??= 0
+    if (arg.displayMode || mode === 'display') {
+        const modTriggers = getModuleTriggers()
+        let hasDisplayTrigger = false
+        for (let i = 0; i < (char.triggerscript?.length ?? 0); i++) {
+            const t = char.triggerscript[i]
+            if (t?.type === mode && t?.effect?.[0]?.type !== 'triggerlua') {
+                hasDisplayTrigger = true
+                break
+            }
+        }
+        if (!hasDisplayTrigger) {
+            for (let i = 0; i < modTriggers.length; i++) {
+                const t = modTriggers[i]
+                if (t?.type === mode && t?.effect?.[0]?.type !== 'triggerlua') {
+                    hasDisplayTrigger = true
+                    break
+                }
+            }
+        }
+        if (!hasDisplayTrigger) {
+            return null
+        }
+    }
+
     char = arg.displayMode ? char : safeStructuredClone(char)
     let varChanged = false
     let stopSending = arg.stopSending ?? false

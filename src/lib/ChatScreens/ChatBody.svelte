@@ -1,5 +1,4 @@
 <script lang="ts">
-    import isEqual from "lodash/isEqual"
     import { DBState } from 'src/ts/stores.svelte'
     import { sleep } from "src/ts/util"
     import { alertError } from "../../ts/alert"
@@ -68,6 +67,21 @@
 
     let shouldRenderRawStreaming = $derived(renderRawStreaming && !translated && !retranslate)
 
+    // Fast shallow comparison for simpleCharacterArgument (avoids deep lodash/isEqual over
+    // megabytes of customscript / triggerscript / additionalAssets on every chat bubble).
+    function isSameCharArg(a: string | simpleCharacterArgument | null, b: string | simpleCharacterArgument | null): boolean {
+        if (a === b) return true
+        if (!a || !b || typeof a === 'string' || typeof b === 'string') return false
+        return (
+            a.chaId === b.chaId &&
+            a.customscript === b.customscript &&
+            a.triggerscript === b.triggerscript &&
+            a.additionalAssets === b.additionalAssets &&
+            a.emotionImages === b.emotionImages &&
+            a.virtualscript === b.virtualscript
+        )
+    }
+
     const markParsing = async (data: string, charArg: string | simpleCharacterArgument, chatID: number, requestedRevision: number, tries?:number) => {
         // track 'translated' and 'retranslate' state
         translated;
@@ -76,7 +90,7 @@
         let lastParsedQueue = ''
         let mode = 'notrim' as const
         try {
-            if((!isEqual(lastCharArg, charArg)) || (chatID !== lastChatId)){
+            if((!isSameCharArg(lastCharArg, charArg)) || (chatID !== lastChatId)){
                 lastParsedQueue = ''
                 lastCharArg = charArg
                 lastChatId = chatID

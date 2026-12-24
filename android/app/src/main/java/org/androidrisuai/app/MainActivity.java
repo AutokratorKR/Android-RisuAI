@@ -311,11 +311,23 @@ public class MainActivity extends BridgeActivity {
                     }
                     WebResourceResponse resp = super.shouldInterceptRequest(view, request);
                     if (resp != null && path != null && path.endsWith(".wasm")) {
+                        // Android WebView automatically builds the Content-Type HTTP header from
+                        // resp.getMimeType() (and appends charset if encoding is non-null).
+                        // Putting "Content-Type" in responseHeaders too causes Chromium to emit a
+                        // duplicate "application/wasm, application/wasm" header, which fails
+                        // WebAssembly.compileStreaming / instantiateStreaming MIME validation.
                         resp.setMimeType("application/wasm");
+                        resp.setEncoding(null);
                         Map<String, String> existing = resp.getResponseHeaders();
-                        Map<String, String> headers = existing != null ? new HashMap<>(existing) : new HashMap<>();
-                        headers.put("Content-Type", "application/wasm");
-                        resp.setResponseHeaders(headers);
+                        if (existing != null) {
+                            Map<String, String> cleaned = new HashMap<>();
+                            for (Map.Entry<String, String> entry : existing.entrySet()) {
+                                if (entry.getKey() != null && !"content-type".equalsIgnoreCase(entry.getKey())) {
+                                    cleaned.put(entry.getKey(), entry.getValue());
+                                }
+                            }
+                            resp.setResponseHeaders(cleaned);
+                        }
                     }
                     return resp;
                 }

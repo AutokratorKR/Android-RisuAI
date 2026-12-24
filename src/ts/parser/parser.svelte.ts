@@ -770,6 +770,9 @@ function parseThoughtsAndTools(data:string){
     })
 }
 
+const BACK_PIPELINE_CACHE_MAX = 16
+const backPipelineCache = new Map<string, string>()
+
 export async function ParseMarkdown(
     data:string,
     charArg:(character|simpleCharacterArgument | groupChat | string) = null,
@@ -801,6 +804,24 @@ export async function ParseMarkdown(
     data = await parseInlayAssets(data ?? '')
 
     data = parseThoughtsAndTools(data)
+
+    if (mode === 'back' && data && !data.includes('{{')) {
+        const backCacheKey = `${DBState.db?.hideAllImages ? 1 : 0}|${DBState.db?.returnCSSError ? 1 : 0}|${DBState.db?.colorSchemeName ?? ''}|${data}`
+        const cachedBack = backPipelineCache.get(backCacheKey)
+        if (cachedBack !== undefined) {
+            backPipelineCache.delete(backCacheKey)
+            backPipelineCache.set(backCacheKey, cachedBack)
+            return cachedBack
+        }
+        const encoded = encodeStyle(data)
+        const result = trimMarkdown(encoded, trimPurifyConfig, { themeHiddenImages: true })
+        backPipelineCache.set(backCacheKey, result)
+        if (backPipelineCache.size > BACK_PIPELINE_CACHE_MAX) {
+            const oldest = backPipelineCache.keys().next().value
+            if (oldest !== undefined) backPipelineCache.delete(oldest)
+        }
+        return result
+    }
 
     data = encodeStyle(data)
     if(mode === 'normal' || mode === 'notrim'){
@@ -847,13 +868,30 @@ export async function parseOnboardingHTML(data:string, char:character){
     return trimMarkdown(data, onboardingPurifyConfig)
 }
 
+const TRIM_CACHE_MAX_ENTRIES = 64
+const TRIM_CACHE_MAX_CHARS = 6 * 1024 * 1024
+const trimMarkdownCache = new Map<string, string>()
+let trimMarkdownCacheChars = 0
+
+function getTrimCacheKey(
+    data: string,
+    purifyConfig: typeof trimPurifyConfig,
+    themeImages: boolean,
+    hideAllImages: boolean,
+): string {
+    const cfgTag = purifyConfig === trimPurifyConfig ? '0' : (purifyConfig === onboardingPurifyConfig ? '1' : '2')
+    const schemeTag = themeImages ? String(DBState.db?.colorSchemeName ?? '') : ''
+    return `${cfgTag}|${hideAllImages ? 1 : 0}|${themeImages ? 1 : 0}|${schemeTag}|${data}`
+}
+
 export function trimMarkdown(
     data:string,
     purifyConfig:typeof trimPurifyConfig = trimPurifyConfig,
     { themeHiddenImages: theme = true }:{ themeHiddenImages?:boolean } = {},
 ){
     // Placeholders are themed on the DOM, so only real image references change
-    const themeImages = theme && !!DBState.db?.hideAllImages
+    const hideAllImages = !!DBState.db?.hideAllImages
+    const themeImages = theme && hideAllImages
 
     if(!data){
         return ''
@@ -864,8 +902,34 @@ export function trimMarkdown(
     // itself is not trusted input: risu-style is in ADD_TAGS, so cards, model
     // output and user scripts can author one directly. Only its position in the
     // parsed tree is relied on.
-    if(!data.includes('<risu-style') && !themeImages){
-        return DOMPurify.sanitize(data, purifyConfig)
+    const hasRisuStyle = data.includes('<risu-style')
+    const canCacheTrim = !hasRisuStyle && (purifyConfig === trimPurifyConfig || purifyConfig === onboardingPurifyConfig)
+    let trimCacheKey = ''
+    if (canCacheTrim) {
+        trimCacheKey = getTrimCacheKey(data, purifyConfig, themeImages, hideAllImages)
+        const hit = trimMarkdownCache.get(trimCacheKey)
+        if (hit !== undefined) {
+            // refresh LRU order
+            trimMarkdownCache.delete(trimCacheKey)
+            trimMarkdownCache.set(trimCacheKey, hit)
+            return hit
+        }
+    }
+
+    if(!hasRisuStyle && !themeImages){
+        const sanitized = DOMPurify.sanitize(data, purifyConfig)
+        if (canCacheTrim && sanitized.length <= TRIM_CACHE_MAX_CHARS / 2) {
+            trimMarkdownCache.set(trimCacheKey, sanitized)
+            trimMarkdownCacheChars += sanitized.length
+            while (trimMarkdownCache.size > TRIM_CACHE_MAX_ENTRIES || trimMarkdownCacheChars > TRIM_CACHE_MAX_CHARS) {
+                const oldestKey = trimMarkdownCache.keys().next().value
+                if (oldestKey === undefined) break
+                const oldestVal = trimMarkdownCache.get(oldestKey) ?? ''
+                trimMarkdownCache.delete(oldestKey)
+                trimMarkdownCacheChars -= oldestVal.length
+            }
+        }
+        return sanitized
     }
 
     // Decoded CSS must never be handed back to the HTML sanitizer as <style>
@@ -904,7 +968,19 @@ export function trimMarkdown(
         applyHiddenImageTheme(root, DBState.db.colorScheme)
     }
 
-    return root.innerHTML
+    const outHtml = root.innerHTML
+    if (canCacheTrim && outHtml.length <= TRIM_CACHE_MAX_CHARS / 2) {
+        trimMarkdownCache.set(trimCacheKey, outHtml)
+        trimMarkdownCacheChars += outHtml.length
+        while (trimMarkdownCache.size > TRIM_CACHE_MAX_ENTRIES || trimMarkdownCacheChars > TRIM_CACHE_MAX_CHARS) {
+            const oldestKey = trimMarkdownCache.keys().next().value
+            if (oldestKey === undefined) break
+            const oldestVal = trimMarkdownCache.get(oldestKey) ?? ''
+            trimMarkdownCache.delete(oldestKey)
+            trimMarkdownCacheChars -= oldestVal.length
+        }
+    }
+    return outHtml
 }
 
 const metaCodes = [
@@ -1013,22 +1089,24 @@ function encodeStyle(txt:string){
     })
 }
 
+const sharedCssSelectorParser = cssSelectorParser((root) => {
+    root.walkClasses((classes) => {
+        if(classes.type === 'class' && !classes.value.startsWith('x-risu-')){
+            classes.value = 'x-risu-' + classes.value
+        }
+    })
+})
+
+const DECODED_STYLE_CACHE_MAX = 32
+const decodedStyleCache = new Map<string, string>()
+
 function decodeStyleRule(rule:CssAtRuleAST){
     if(rule.type === 'rule'){
         if(rule.selectors){
             for(let i=0;i<rule.selectors.length;i++){
                 let slt:string = rule.selectors[i]
                 if(slt){
-
-                    const parser = cssSelectorParser((root) => {
-                        root.walkClasses((classes) => {
-                            if(classes.type === 'class' && !classes.value.startsWith('x-risu-')){
-                                classes.value = 'x-risu-' + classes.value
-                            }
-                        })
-                    })
-
-                    slt = parser.processSync(slt)
+                    slt = sharedCssSelectorParser.processSync(slt)
 
                     rule.selectors[i] = ".chattext " + slt
                 }
@@ -1058,22 +1136,36 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string}{
     try {
         let text = Buffer.from(hexText, 'hex').toString('utf-8')
         text = risuChatParser(text)
+        const hideAllImages = !!DBState.db?.hideAllImages
+        const cacheKey = (hideAllImages ? '1:' : '0:') + text
+        const cachedCss = decodedStyleCache.get(cacheKey)
+        if (cachedCss !== undefined) {
+            decodedStyleCache.delete(cacheKey)
+            decodedStyleCache.set(cacheKey, cachedCss)
+            return { css: cachedCss }
+        }
         const ast = css.parse(text)
         const rules = ast?.stylesheet?.rules
         if(rules){
             for(let i=0;i<rules.length;i++){
                 rules[i] = decodeStyleRule(rules[i])
-                if(DBState.db?.hideAllImages){
+                if(hideAllImages){
                     hideStyleRuleImages(rules[i])
                 }
             }
             ast.stylesheet.rules = rules
         }
+        const compiledCss = css.stringify(ast, {
+            indent: '',
+            compress: true,
+        })
+        decodedStyleCache.set(cacheKey, compiledCss)
+        if (decodedStyleCache.size > DECODED_STYLE_CACHE_MAX) {
+            const oldest = decodedStyleCache.keys().next().value
+            if (oldest !== undefined) decodedStyleCache.delete(oldest)
+        }
         return {
-            css: css.stringify(ast, {
-                indent: '',
-                compress: true,
-            })
+            css: compiledCss
         }
     } catch (error) {
         if(DBState.db.returnCSSError){

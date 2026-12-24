@@ -83,33 +83,130 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 
 let bestMatchCache = new Map<string, string>()
 let processScriptCache = new Map<string, string>()
+let processScriptCacheChars = 0
+const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = 200
+const PROCESS_SCRIPT_CACHE_MAX_CHARS = 10 * 1024 * 1024
+
+const COMPILED_REGEX_CACHE_MAX = 512
+const compiledRegexCache = new Map<string, RegExp>()
+
+function getCompiledRegex(pattern: string, flags: string): RegExp {
+    const key = flags + '\0' + pattern
+    let reg = compiledRegexCache.get(key)
+    if (reg) {
+        reg.lastIndex = 0
+        return reg
+    }
+    reg = new RegExp(pattern, flags)
+    compiledRegexCache.set(key, reg)
+    if (compiledRegexCache.size > COMPILED_REGEX_CACHE_MAX) {
+        const oldest = compiledRegexCache.keys().next().value
+        if (oldest !== undefined) compiledRegexCache.delete(oldest)
+    }
+    return reg
+}
+
+// Fast 128-bit non-cryptographic sync hash (four independent 32-bit mixers + length)
+// Avoids allocating multi-megabyte concatenated cache key strings for heavy-script bots.
+function hashString128(str: string): string {
+    let h1 = 0xdeadbeef | 0
+    let h2 = 0x41c6ce57 | 0
+    let h3 = 0x9e3779b9 | 0
+    let h4 = 0x85ebca6b | 0
+    const len = str.length
+    for (let i = 0; i < len; i++) {
+        const ch = str.charCodeAt(i)
+        h1 = Math.imul(h1 ^ ch, 2654435761)
+        h2 = Math.imul(h2 ^ ch, 1597334677)
+        h3 = Math.imul(h3 ^ (ch + i), 2246822519)
+        h4 = Math.imul(h4 ^ (ch ^ (i << 1)), 3266489917)
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+    h3 = Math.imul(h3 ^ (h3 >>> 16), 2246822507) ^ Math.imul(h4 ^ (h4 >>> 13), 3266489909)
+    h4 = Math.imul(h4 ^ (h4 >>> 16), 2246822507) ^ Math.imul(h3 ^ (h3 >>> 13), 3266489909)
+    return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}:${(h3 >>> 0).toString(36)}:${(h4 >>> 0).toString(36)}`
+}
+
+const scriptStaticHashCache = new WeakMap<customscript, {
+    inStr: string
+    outStr: string
+    flag: string | undefined
+    ableFlag: boolean | undefined
+    hash: string
+}>()
+
+function getScriptStaticHash(script: customscript): string {
+    const cached = scriptStaticHashCache.get(script)
+    if (
+        cached &&
+        cached.inStr === script.in &&
+        cached.outStr === script.out &&
+        cached.flag === script.flag &&
+        cached.ableFlag === script.ableFlag
+    ) {
+        return cached.hash
+    }
+    const hash = hashString128(`${script.in}\0${script.out}\0${script.flag ?? ''}\0${script.ableFlag ? 1 : 0}`)
+    scriptStaticHashCache.set(script, {
+        inStr: script.in,
+        outStr: script.out,
+        flag: script.flag,
+        ableFlag: script.ableFlag,
+        hash,
+    })
+    return hash
+}
 
 function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
-    let hash = data + '|||' + mode + '|||';
+    let key = `${hashString128(data)}|${mode}|${chatID}|${cbsConditions.firstmsg ? 1 : 0}|${cbsConditions.chatRole ?? ''}`
     for (const script of scripts) {
         if(script.type !== mode){
             continue
         }
-        hash += `${script.flag?.includes('<cbs>') ? risuChatParser(script.in, { chatID: chatID, cbsConditions }) : script.in}|||${script.out}${chatID}|||${script.flag ?? ''}|||${script.ableFlag ? 1 : 0}`;
+        if (script.flag?.includes('<cbs>')) {
+            const parsedIn = risuChatParser(script.in, { chatID: chatID, cbsConditions })
+            key += '|' + hashString128(`${parsedIn}\0${script.out}\0${script.flag ?? ''}\0${script.ableFlag ? 1 : 0}`)
+        } else {
+            key += '|' + getScriptStaticHash(script)
+        }
     }
-    return hash;
+    return key
 }
 
 function cacheScript(hash:string, result:string){
-    processScriptCache.set(hash, result)
-
-    if(processScriptCache.size > 1000){
-        processScriptCache.delete(processScriptCache.keys().next().value)
+    const prev = processScriptCache.get(hash)
+    if (prev !== undefined) {
+        processScriptCacheChars -= prev.length
+        processScriptCache.delete(hash)
     }
+    if (result.length > PROCESS_SCRIPT_CACHE_MAX_CHARS / 2) {
+        return
+    }
+    processScriptCache.set(hash, result)
+    processScriptCacheChars += result.length
 
+    while (processScriptCache.size > PROCESS_SCRIPT_CACHE_MAX_ENTRIES || processScriptCacheChars > PROCESS_SCRIPT_CACHE_MAX_CHARS){
+        const oldestKey = processScriptCache.keys().next().value
+        if (oldestKey === undefined) break
+        const oldestVal = processScriptCache.get(oldestKey) ?? ''
+        processScriptCache.delete(oldestKey)
+        processScriptCacheChars -= oldestVal.length
+    }
 }
 
 function getScriptCache(hash:string){
-    return processScriptCache.get(hash)
+    const hit = processScriptCache.get(hash)
+    if (hit !== undefined) {
+        processScriptCache.delete(hash)
+        processScriptCache.set(hash, hit)
+    }
+    return hit
 }
 
 export function resetScriptCache(){
     processScriptCache = new Map()
+    processScriptCacheChars = 0
 }
 
 export async function processScriptFull(char:character|groupChat|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
@@ -194,7 +291,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                 input = risuChatParser(input, { chatID: chatID, cbsConditions })
             }
 
-            const reg = new RegExp(input, flag)
+            const reg = getCompiledRegex(input, flag)
             if(outScript.startsWith('@@') || pscript.actions.length > 0){
                 if(reg.test(data)){
                     if(outScript.startsWith('@@emo ')){
@@ -333,7 +430,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
     for (const script of scripts){
         if(script.ableFlag && script.flag?.includes('<')){
             const rregex = /<(.+?)>/g
-            const scriptData = safeStructuredClone(script)
+            const scriptData = { ...script }
             let order = 0
             const actions:string[] = []
             scriptData.flag = scriptData.flag?.replace(rregex, (v:string, p1:string) => {
