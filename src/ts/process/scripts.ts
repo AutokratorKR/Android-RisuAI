@@ -232,8 +232,10 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                         const isGlobal = flag.includes('g')
                         const matchAll = isGlobal ? data.matchAll(reg) : [data.match(reg)]
                         data = data.replace(reg, "")
+                        let moved = false
                         for(const matched of matchAll){
                             if(matched){
+                                moved = true
                                 const inData = matched[0]
                                 let out = outScript.replace('@@move_top ', '').replace('@@move_bottom ', '')
                                     .replace(/(?<!\$)\$[0-9]+/g, (v)=>{
@@ -258,6 +260,9 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                                     data = data + '\n' + out
                                 }
                             }
+                        }
+                        if(moved){
+                            data = risuChatParser(data, { chatID: chatID, cbsConditions })
                         }
                     }
                     else{
@@ -284,10 +289,13 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                         }
 
                         const r = lastChat.match(reg)
+                        const beforeRepeat = data
                         if(!v){
-                            data = data + r[0]
+                            if(r?.[0]){
+                                data = data + r[0]
+                            }
                         }
-                        else if(r[0]){
+                        else if(r?.[0]){
                             switch(v){
                                 case 'end':
                                     data = data + r[0]
@@ -303,7 +311,10 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                                     break
                             }
 
-                        }                        
+                        }
+                        if(data !== beforeRepeat){
+                            data = risuChatParser(data, { chatID: chatID, cbsConditions })
+                        }
                     }
                 }
             }

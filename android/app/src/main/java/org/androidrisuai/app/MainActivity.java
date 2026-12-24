@@ -312,6 +312,10 @@ public class MainActivity extends BridgeActivity {
                     WebResourceResponse resp = super.shouldInterceptRequest(view, request);
                     if (resp != null && path != null && path.endsWith(".wasm")) {
                         resp.setMimeType("application/wasm");
+                        Map<String, String> existing = resp.getResponseHeaders();
+                        Map<String, String> headers = existing != null ? new HashMap<>(existing) : new HashMap<>();
+                        headers.put("Content-Type", "application/wasm");
+                        resp.setResponseHeaders(headers);
                     }
                     return resp;
                 }

@@ -159,4 +159,18 @@ describe('processScriptFull CBS reparse gating', () => {
         //initial + 2 matching scripts
         expect(parserMock).toHaveBeenCalledTimes(3)
     })
+
+    it('re-parses CBS introduced by <move_bottom> and <move_top> even when no later script matches', async () => {
+        const scripts: Script[] = [
+            { comment: 'top', in: 'TOP', out: 'header {{marker}}', type: 'editdisplay', flag: 'g<move_top>', ableFlag: true },
+            { comment: 'bottom', in: 'BOT', out: 'footer {{marker}}', type: 'editdisplay', flag: 'g<move_bottom>', ableFlag: true },
+            { comment: 'nomatch', in: 'never-matches', out: 'x', type: 'editdisplay' },
+        ]
+
+        const r = await processScriptFull(makeChar(scripts), 'TOP body BOT', 'editdisplay', -1)
+
+        expect(r.data).toBe('header PARSED\n body \nfooter PARSED')
+        //initial + move_top + move_bottom (non-matching trailing script still skipped)
+        expect(parserMock).toHaveBeenCalledTimes(3)
+    })
 })
