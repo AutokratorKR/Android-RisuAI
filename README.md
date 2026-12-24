@@ -1,6 +1,6 @@
 # Android RisuAI
 
-**Unofficial Android Fork of [RisuAI](https://github.com/kwaroran/RisuAI) (v2026.10.295)**
+**Unofficial Android Fork of [RisuAI](https://github.com/kwaroran/RisuAI) (v2026.12.240)**
 
 - **App Name:** Android RisuAI
 - **Android Package ID:** `org.androidrisuai.app`
@@ -33,15 +33,17 @@ This project stands on the shoulders of remarkable open-source projects. We deep
   - External Android file chooser (`ACTION_GET_CONTENT`) with multi-file module import support
   - Streaming Android `MediaStore` downloads with real-time progress bar (`DownloadProgressBar.svelte`)
   - Native disk-cached `/api/asset/<hex>` streaming for fast chat loading and full plugin/HTML export compatibility (e.g., Clean Log, V3 plugins)
-- **Native SQLite (WAL) Storage & Performance Optimizations** *(inspired by HaejeokRisuai)*
+  - Guaranteed `application/wasm` MIME serving in WebView for native-speed `@panpka/rapidcbs` WASM CBS parsing and Lua execution
+- **Upstream v2026.12.240 Optimizations + Native SQLite (WAL) Storage** *(inspired by RisuAI upstream & HaejeokRisuai)*
+  - Incorporates upstream RisuAI v2026.12.240 core updates: `@panpka/rapidcbs` default CBS engine, opt-in per-chat `RisuSave` blocks (`splitChatSaving`), `saveChangeTracking` (`Reflect.ownKeys`), `streamed_fetch` chunk coalescing, streaming low-RAM module import, `getDatabase`/`patchDatabase` partial writes, Lua edit callback caching, Aurora theme, `--risu-radius-scale`, custom HTML onboarding & floating buttons, GPT-5.6 / Kimi K3 / NAI 5 / Voyage Context 4 support, and Pyodide removal
   - Android native SQLite (WAL mode) + atomic `fsync` file-backed storage (`RisuSqliteStore.java`) with automatic zero-loss IndexedDB→SQLite migration
   - Zero-copy local HTTP binary reads (`/__risu_sqlite__/get/<hex>`) and direct `/api/asset/<hex>` disk streaming without double storage
-  - Native batch streaming backup export & single-transaction batch restore (100% byte-compatible with original RisuAI `.bin` backups)
-  - Event-driven 0ms flush wakeup, 64-bit dual-hash deduplication, active-chat reactive tracking, and full V2/V3 plugin DB write hooks
+  - Native batch streaming backup export (all asset formats including WebP/JPG/MP4/MP3) & single-transaction batch restore (100% byte-compatible with original RisuAI `.bin` backups)
+  - Event-driven 0ms flush wakeup, 64-bit dual-hash deduplication, surgical character/lore/chat reactive tracking, debounced token counting & CBS highlighting, and full V2/V3 plugin DB write hooks
 - **Mobile Chat & Editing Enhancements**
   - Stable edit-mode scroll anchoring (`scrollAnchor.ts`) without internal textarea scrollbars
   - Bulk chat deletion (single message, rewind below, delete above)
-  - Dynamic Chat Editor with line numbers, Find/Replace, undo, and a standalone Log Exporter (TXT/HTML/PNG with asset inlining and `[LBDATA]` filtering)
+  - Dynamic Chat Editor with line numbers, Find/Replace, undo, and a standalone Log Exporter (TXT/HTML/PNG with live browser CSS inlining, split HTML copy/save, asset embedding, and `[LBDATA]` filtering)
   - Adjustable chat-list bottom toggle drawer height
   - Fullscreen code/text editor with wrapped-line-aligned line numbers, Find/Replace, and go-to-line (`FullscreenCodeEditor.svelte`), plus separated Copy/Clear/Expand toolbar and individual Regex & Lorebook export
   - Custom CSS / Custom HTML compatibility fixes and Ollama model loading fixes
@@ -50,7 +52,7 @@ This project stands on the shoulders of remarkable open-source projects. We deep
   - Three-screen Chat Bot settings (`모델` / `매개변수` / `커스텀 모델`)
   - Pinned Character Grid button above character icons and mobile touch long-press drag-and-drop reordering & folder creation (`Sidebar.svelte`)
   - Orphan media/data cleanup tool (`orphanCleanup.ts`, `OrphanCleanupPanel.svelte`) with instant SQLite size indexing
-  - Fullscreen searchable Additional Assets gallery & ghost-free swipe lightbox viewer with animated inline asset renaming (`AssetViewerModal.svelte`)
+  - Fullscreen searchable Additional Assets gallery & ghost-free swipe lightbox viewer with grab-and-drag reordering, replace, sort, and animated inline asset renaming (`AssetViewerModal.svelte`)
 - **Fork Legal & Licensing Compliance**
   - Dedicated `Android RisuAI` Terms of Service & Privacy Policy viewer (`TERMS.md`, `PRIVACY.md`, `LegalDocModal.svelte`)
   - Separate notices and links to original RisuAI/Sionyw legal terms wherever optional RisuAI services (Risu Account login/sync, Risu Realm) are used

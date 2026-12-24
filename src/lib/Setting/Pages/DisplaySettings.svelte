@@ -66,7 +66,7 @@
 <h2 class="mb-3 text-2xl font-bold mt-2 pr-12">{language.display}</h2>
 
 <!-- 2-Screen Switcher inside Sound & Display -->
-<div class="grid grid-cols-2 gap-2 mb-4">
+<div class="grid grid-cols-2 gap-2 mb-4 risu-seg">
     <button
         type="button"
         class="flex items-center justify-center gap-2 px-3 py-2.5 rounded-md border text-sm font-semibold transition-colors"

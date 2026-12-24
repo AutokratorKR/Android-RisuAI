@@ -2,9 +2,10 @@ import { get } from 'svelte/store';
 import { checkNullish, decryptBuffer, encryptBuffer, selectSingleFile } from '../util';
 import { changeLanguage, language } from '../../lang';
 import type { RisuPlugin } from '../plugins/plugins.svelte';
+import type { MessageActionSetting } from '../messageActions';
 import type {triggerscript as triggerscriptMain} from '../process/triggers';
 import { downloadFile, saveAsset as saveImageGlobal } from '../globalApi.svelte';
-import { defaultAutoSuggestPrompt, defaultJailbreak, defaultMainPrompt } from './defaultPrompts';
+import { defaultAutoSuggestPrompt, defaultJailbreak, defaultMainPrompt, legacyAutoSuggestPrompt } from './defaultPrompts';
 import { alertNormal } from '../alert';
 import type { NAISettings } from '../process/models/nai';
 import { prebuiltNAIpresets, prebuiltPresets } from '../process/templates/templates';
@@ -22,10 +23,12 @@ import {
 } from '../chatLoadPages';
 
 //APP_VERSION_POINT is to locate the app version in the database file for version bumping
-export let appVer = "2026.10.295" //<APP_VERSION_POINT>
+export let appVer = "2026.12.240" //<APP_VERSION_POINT>
 export let appSubVer = ''
 
 export type StreamingDisplayOptimizationMode = 'off'|'balanced'|'strong'
+export type InlayImageFormat = 'png'|'webp'|'jpeg'
+export type InlayImageQuality = 'low'|'balanced'|'high'
 
 export function setDatabase(data:Database){
     if(checkNullish(data.characters)){
@@ -351,11 +354,19 @@ export function setDatabase(data:Database){
     }
     data.globalscript ??= []
     data.sendWithEnter ??= true
+    data.useLegacyMacOSCtrlHotkeys ??= false
     data.autoSuggestPrompt ??= defaultAutoSuggestPrompt
+    if(data.autoSuggestPrompt === legacyAutoSuggestPrompt){
+        data.autoSuggestPrompt = defaultAutoSuggestPrompt
+    }
     data.autoSuggestPrefix ??= ""
     data.OAIPrediction ??= ''
+    data.requestLocation ??= ''
     data.autoSuggestClean ??= true
     data.imageCompression ??= true
+    data.inlayImageFormat ??= 'png'
+    data.inlayImageQuality ??= 'balanced'
+    data.inlayPreserveMetadata ??= false
     data.enableBlockPartialEdit ??= false
     data.enableDragPartialEdit ??= false
     if(!data.formatingOrder.includes('personaPrompt')){
@@ -375,15 +386,19 @@ export function setDatabase(data:Database){
     data.ainconfig ??= safeStructuredClone(defaultAIN)
     data.openrouterKey ??= ''
     data.openrouterRequestModel ??= 'openai/gpt-3.5-turbo'
+    data.openrouterRequestModelName ??= ''
+    data.openrouterInputMode ??= 'list'
     data.nanogptKey ??= ''
     data.nanogptRequestModel ??= ''
     data.nanogptRequestModelName ??= ''
+    data.nanogptInputMode ??= data.nanogptRequestModel && !data.nanogptRequestModelName ? 'manual' : 'list'
     data.nanogptProvider ??= ''
     data.nanogptSubscriptionState ??= ''
     data.nanogptUseSubscriptionEndpoint ??= false
     data.NAIsettings ??= safeStructuredClone(prebuiltNAIpresets)
     data.assetWidth ??= -1
     data.animationSpeed ??= 0.4
+    data.radiusScale ??= 1
     data.colorScheme ??= safeStructuredClone(defaultColorScheme)
     data.colorSchemeName ??= 'default'
     data.customColorScheme ??= safeStructuredClone(data.colorSchemeName === 'custom' ? data.colorScheme : defaultColorScheme)
@@ -489,6 +504,9 @@ export function setDatabase(data:Database){
     }
     if (data.botPresets) {
         for (const preset of data.botPresets) {
+            if(preset.autoSuggestPrompt === legacyAutoSuggestPrompt){
+                preset.autoSuggestPrompt = defaultAutoSuggestPrompt
+            }
             if(Array.isArray(preset.promptTemplate)){
                 preset.promptTemplate = normalizePromptTemplate(preset.promptTemplate)
             }
@@ -625,6 +643,12 @@ export function setDatabase(data:Database){
         model: data.hypaCustomSettings?.model ?? ""     
     }
     data.doNotChangeSeperateModels ??= false
+    data.seperateModels ??= {
+        memory: '',
+        emotion: '',
+        translate: '',
+        otherAx: ''
+    }
     data.modelTools ??= []
     data.enableScrollToActiveChar ??= true
     
@@ -700,6 +724,7 @@ export function setDatabase(data:Database){
     }
     data.createFolderOnBranch ??= true
     data.hamburgerButtonBottom ??= false
+    data.confirmOnLeave ??= false
     data.dynamicModelRegistry ??= true
     data.saveSignatures ??= false
     // If the user uses plugins, its probably better to enable RisuAI Pro Tools by default
@@ -717,6 +742,8 @@ export function setDatabase(data:Database){
     data.customSidebarItems ??= []
     data.moveInsteadOfCopyOnCMPConvert ??= false
     data.skipSavingAssetsOnWebSync ??= true
+    data.encryptLocalBackup ??= true
+    data.useLegacyCBS ??= false
     data.coldstorage ??= data?.plugins?.length === 0
     for(const char of data.characters){
         for(const chat of char.chats ?? []){
@@ -912,6 +939,7 @@ export interface Database{
     }
     globalscript: customscript[],
     sendWithEnter:boolean
+    useLegacyMacOSCtrlHotkeys:boolean
     fixedChatTextarea:boolean
     clickToEdit: boolean
     enableBlockPartialEdit: boolean
@@ -926,7 +954,11 @@ export interface Database{
     novellistAPI:string,
     useAutoTranslateInput:boolean
     imageCompression:boolean
+    inlayImageFormat?: InlayImageFormat
+    inlayImageQuality?: InlayImageQuality
+    inlayPreserveMetadata?: boolean
     account?:{
+        /** legacy token; empty for a sionyw-only login */
         token:string
         id:string,
         data: {
@@ -936,6 +968,10 @@ export interface Database{
         }
         useSync?:boolean
         kei?:boolean
+        /** sionyw is the active login (also marked in localStorage, see sionyw.ts) */
+        sionyw?:boolean
+        /** sionyw username, for display only; ownership uses `id` */
+        name?:string
     },
     classicMaxWidth: boolean,
     useChatSticker:boolean,
@@ -949,11 +985,14 @@ export interface Database{
     ainconfig: AINsettings
     personaPrompt:string
     openrouterRequestModel:string
+    openrouterRequestModelName:string
+    openrouterInputMode:'list'|'manual'
     openrouterKey:string
     openrouterMiddleOut:boolean
     nanogptKey:string
     nanogptRequestModel:string
     nanogptRequestModelName:string
+    nanogptInputMode:'list'|'manual'
     nanogptProvider:string
     nanogptSubscriptionState:string
     nanogptUseSubscriptionEndpoint:boolean
@@ -962,9 +1001,11 @@ export interface Database{
     personas:RisuPersona[]
     assetWidth:number
     animationSpeed:number
+    radiusScale:number
     botSettingAtStart:false
     NAIsettings:NAISettings
     hideRealm:boolean
+    hideRelatedLinks:boolean
     blockedRealmCreators:BlockedRealmCreator[]
     colorScheme:ColorScheme
     colorSchemeName:string
@@ -1166,7 +1207,7 @@ export interface Database{
     thinkingType: 'off' | 'budget' | 'adaptive'
     deepseekThinkingType: 'off' | 'enabled'
     adaptiveThinkingEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-    deepseekReasoningEffort: 'high' | 'max'
+    deepseekReasoningEffort: 'low' | 'high' | 'max'
     antiServerOverloads: boolean
     hypaCustomSettings: {
         url: string,
@@ -1258,6 +1299,7 @@ export interface Database{
     settingsCloseButtonSize:number
     promptDiffPrefs:PromptDiffPrefs
     enableBookmark?: boolean
+    messageActions?: MessageActionSetting[]
     hideAllImages?: boolean
     autoScrollToNewMessage?: boolean
     alwaysScrollToNewMessage?: boolean
@@ -1270,7 +1312,10 @@ export interface Database{
     echoDelay?:number
     createFolderOnBranch?:boolean
     hamburgerButtonBottom?:boolean
+    confirmOnLeave?:boolean
     enableRemoteSaving?:boolean
+    /** experimental: save each chat as its own block in database.bin (not used with account storage) */
+    splitChatSaving?:boolean
     blockquoteStyling?:boolean
     dynamicModelRegistry?:boolean
     enableRisuaiProTools?:boolean
@@ -1292,6 +1337,8 @@ export interface Database{
     lastLoadedLoadoutName: string
     moveInsteadOfCopyOnCMPConvert?:boolean
     skipSavingAssetsOnWebSync?:boolean
+    encryptLocalBackup?:boolean
+    useLegacyCBS?:boolean
 }
 
 export interface CustomSideBarItem{
@@ -1315,7 +1362,7 @@ export interface SeparateParameters{
     thinking_type?: 'off' | 'budget' | 'adaptive'
     deepseek_thinking_type?: 'off' | 'enabled'
     adaptive_thinking_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-    deepseek_reasoning_effort?: 'high' | 'max'
+    deepseek_reasoning_effort?: 'low' | 'high' | 'max'
     outputImageModal?:boolean
     verbosity?:number
 }
@@ -1623,6 +1670,7 @@ export interface botPreset{
     bias: [string, number][]
     proxyRequestModel?:string
     openrouterRequestModel?:string
+    openrouterRequestModelName?:string
     proxyKey?:string
     ooba: OobaSettings
     ainconfig: AINsettings
@@ -1680,7 +1728,7 @@ export interface botPreset{
     thinkingType?: 'off' | 'budget' | 'adaptive'
     deepseekThinkingType?: 'off' | 'enabled'
     adaptiveThinkingEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-    deepseekReasoningEffort?: 'high' | 'max'
+    deepseekReasoningEffort?: 'low' | 'high' | 'max'
     outputImageModal?:boolean
     seperateModelsForAxModels?:boolean
     seperateModels?:{
@@ -1716,6 +1764,7 @@ export interface folder{
     id:string
     imgFile?:string
     img?:string
+    icon?:string
 }
 
 
@@ -1883,8 +1932,12 @@ export interface CharacterOnboarding{
     description?:string
     questions:OnboardingQuestion[]
     html?:string
+    /** When true in HTML mode, renders the popup in a frameless full-viewport canvas. */
+    fullCustomHTML?:boolean
     /** Also shows a floating button on the chat screen that opens the onboarding. */
     floatingButton?:boolean
+    /** Custom HTML rendered inside the top-right floating button when floatingButton is enabled. */
+    floatingButtonHTML?:string
 }
 
 export interface ChatFolder{
@@ -1914,6 +1967,9 @@ export interface MessageGenerationInfo{
     inputTokens?: number
     outputTokens?: number
     maxContext?: number
+    tokenBreakdown?: PromptTokenBreakdown
+    stopReason?: string
+    truncated?: boolean
     stageTiming?: {
         stage1?: number
         stage2?: number
@@ -1921,6 +1977,11 @@ export interface MessageGenerationInfo{
         stage4?: number
     }
 }
+
+export type PromptTokenSource = 'prompt'|'description'|'persona'|'authorNote'|'lorebook'|'memory'|'chat'|'postEverything'|'other'
+
+// Input tokens per prompt block. Zero entries are omitted to keep chat saves small.
+export type PromptTokenBreakdown = Partial<Record<PromptTokenSource, number>>
 
 export interface MessagePresetInfo{
     promptName?: string,
@@ -2118,6 +2179,7 @@ export function saveCurrentPreset(){
         ainconfig: safeStructuredClone(db.ainconfig),
         proxyRequestModel: db.proxyRequestModel,
         openrouterRequestModel: db.openrouterRequestModel,
+        openrouterRequestModelName: db.openrouterRequestModelName,
         NAISettings: safeStructuredClone(db.NAIsettings),
         promptTemplate: normalizePromptTemplate(db.promptTemplate) ?? null,
         NAIadventure: db.NAIadventure ?? false,
@@ -2228,7 +2290,15 @@ export function setPreset(db:Database, newPres: botPreset){
     db.proxyKey = newPres.proxyKey ?? db.proxyKey
     db.ooba = safeStructuredClone(newPres.ooba ?? db.ooba)
     db.ainconfig = safeStructuredClone(newPres.ainconfig ?? db.ainconfig)
-    db.openrouterRequestModel = newPres.openrouterRequestModel ?? db.openrouterRequestModel
+    if (newPres.openrouterRequestModel !== undefined) {
+        if (newPres.openrouterRequestModelName !== undefined) {
+            db.openrouterRequestModelName = newPres.openrouterRequestModelName
+        } else if (newPres.openrouterRequestModel !== db.openrouterRequestModel) {
+            // Older presets have no display name; drop the stale one instead of showing it for another model
+            db.openrouterRequestModelName = ''
+        }
+        db.openrouterRequestModel = newPres.openrouterRequestModel
+    }
     db.proxyRequestModel = newPres.proxyRequestModel ?? db.proxyRequestModel
     db.NAIsettings = newPres.NAISettings ?? db.NAIsettings
     db.autoSuggestPrompt = newPres.autoSuggestPrompt ?? db.autoSuggestPrompt

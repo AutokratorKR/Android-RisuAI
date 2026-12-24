@@ -309,7 +309,11 @@ public class MainActivity extends BridgeActivity {
                             }
                         }
                     }
-                    return super.shouldInterceptRequest(view, request);
+                    WebResourceResponse resp = super.shouldInterceptRequest(view, request);
+                    if (resp != null && path != null && path.endsWith(".wasm")) {
+                        resp.setMimeType("application/wasm");
+                    }
+                    return resp;
                 }
             });
 

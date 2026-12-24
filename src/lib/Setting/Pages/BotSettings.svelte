@@ -20,15 +20,9 @@
     import SelectInput from "src/lib/UI/GUI/SelectInput.svelte";
     import OptionInput from "src/lib/UI/GUI/OptionInput.svelte";
     import CheckInput from "src/lib/UI/GUI/CheckInput.svelte";
-    import SegmentedControl from "src/lib/UI/GUI/SegmentedControl.svelte";
-    import { getOpenRouterModels, toModelGridItem as orToGridItem } from "src/ts/model/openrouter";
-    import { getNanoGPTModels, getNanoGPTSubscriptionModels, toModelGridItem as ngToGridItem } from "src/ts/model/nanogpt";
-    import { getOllamaModels } from "src/ts/model/ollama";
-    import { RefreshCwIcon } from "@lucide/svelte";
-    import ModelGrid from "src/lib/UI/ModelGrid.svelte";
+    import ModelGridPicker from "src/lib/UI/ModelGridPicker.svelte";
     import NanoGPTDashboard from "src/lib/UI/NanoGPTDashboard.svelte";
     import NanoGPTProviderPicker from "src/lib/UI/NanoGPTProviderPicker.svelte";
-    import type { ModelGridPinnedItem } from "src/ts/model/modelGrid";
     import OobaSettings from "./OobaSettings.svelte";
     import Accordion from "src/lib/UI/Accordion.svelte";
     import OpenrouterSettings from "./OpenrouterSettings.svelte";
@@ -45,11 +39,6 @@
     import AuxModelSelectors from './Model/AuxModelSelectors.svelte'
     import CustomModelsSettings from "./Advanced/CustomModelsSettings.svelte";
     
-    const openrouterPinnedItems: ModelGridPinnedItem[] = [
-        { id: 'risu/free',       displayName: 'Free Auto',       providerName: 'Risu'       },
-        { id: 'openrouter/auto', displayName: 'OpenRouter Auto', providerName: 'OpenRouter' },
-    ]
-
     // Reset model selection and display name when subscription mode toggles
     let _nanogptSubModeInitialized = false
     $effect(() => {
@@ -117,16 +106,6 @@
     let submenu = $state<0 | 1 | 2>(0)
     let modelInfo = $derived(getModelInfo(DBState.db.aiModel))
     let subModelInfo = $derived(getModelInfo(DBState.db.subModel))
-    let nanogptInputMode = $state<'list' | 'manual'>(DBState.db.nanogptRequestModel && !DBState.db.nanogptRequestModelName ? 'manual' : 'list')
-    // svelte-ignore state_referenced_locally
-    let prevNanogptInputMode = nanogptInputMode;
-    $effect(() => {
-        if (nanogptInputMode !== prevNanogptInputMode) {
-            DBState.db.nanogptRequestModel = '';
-            DBState.db.nanogptRequestModelName = '';
-            prevNanogptInputMode = nanogptInputMode;
-        }
-    });
 
     $effect(() => {
         const resolved = resolveClaudeThinkingType(modelInfo.flags, DBState.db.thinkingType)
@@ -141,7 +120,7 @@
 </script>
 <h2 class="mb-2 text-2xl font-bold mt-2">{language.chatBot}</h2>
 
-<div class="grid grid-cols-3 gap-1.5 mb-4">
+<div class="grid grid-cols-3 gap-1.5 mb-4 risu-seg">
     <button
         type="button"
         onclick={() => { submenu = 0 }}
@@ -302,50 +281,7 @@
         {/if}
 
         {#if usesOllamaCloud}
-        <div class="flex items-center justify-between mt-4">
-            <span class="text-textcolor">Ollama {language.model}</span>
-            {#if DBState.db.ollamaInputMode !== 'manual'}
-                <button
-                    type="button"
-                    class="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-darkborderc bg-darkbg text-textcolor2 hover:text-textcolor hover:border-blue-500 transition-colors"
-                    onclick={() => { ollamaRefreshKey += 1 }}
-                >
-                    <RefreshCwIcon size={12} />
-                    <span>목록 새로고침</span>
-                </button>
-            {/if}
-        </div>
-        <SegmentedControl
-            bind:value={DBState.db.ollamaInputMode}
-            options={[
-                { value: 'list', label: (language as any).nanoGPTSelectFromList || 'Select from List' },
-                { value: 'manual', label: (language as any).nanoGPTManualInput || 'Manual Input' }
-            ]}
-            size="md"
-        />
-
-        {#if DBState.db.ollamaInputMode === 'manual'}
-            <TextInput marginBottom={false} size={"sm"} bind:value={DBState.db.ollamaCloudModel} placeholder="Model" oninput={() => DBState.db.ollamaCloudModelName = ''} />
-        {:else}
-            {#key ollamaRefreshKey}
-                {#await getOllamaModels(DBState.db.ollamaURL, 'cloud', DBState.db.ollamaApiKey)}
-                    <ModelGrid bind:value={DBState.db.ollamaCloudModel} loading={true} />
-                {:then cloudModels}
-                    <ModelGrid
-                        bind:value={DBState.db.ollamaCloudModel}
-                        items={cloudModels ?? []}
-                        selectedLabelOverride={DBState.db.ollamaCloudModel ? `Cloud / ${DBState.db.ollamaCloudModelName || DBState.db.ollamaCloudModel}` : undefined}
-                        onselect={(_id, name) => {
-                            DBState.db.ollamaModelSource = 'cloud'
-                            DBState.db.ollamaCloudModelName = name
-                        }}
-                    />
-                    {#if !cloudModels || cloudModels.length === 0}
-                        <span class="text-xs text-amber-400">모델 목록을 불러오지 못했습니다. 네트워크 상태를 확인하거나 "목록 새로고침"을 눌러 다시 시도하세요.</span>
-                    {/if}
-                {/await}
-            {/key}
-        {/if}
+        <ModelGridPicker source="ollama-cloud" />
 
             <span class="text-textcolor mt-4">Ollama {language.apiKey}</span>
             <TextInput hideText={DBState.db.hideApiKey} marginBottom={false} size={"sm"} bind:value={DBState.db.ollamaApiKey} />
@@ -414,49 +350,20 @@
             </div>
         {/if}
 
-        <span class="text-textcolor mt-4">NanoGPT {language.model}</span>
-        <SegmentedControl
-            bind:value={nanogptInputMode}
-            options={[
-                { value: 'list', label: (language as any).nanoGPTSelectFromList || 'Select from List' },
-                { value: 'manual', label: (language as any).nanoGPTManualInput || 'Manual Input' }
-            ]}
-            size="md"
-        />
-
-        {#if nanogptInputMode === 'manual'}
-            <TextInput marginBottom={false} size={"sm"} bind:value={DBState.db.nanogptRequestModel} placeholder={(language as any).nanoGPTManualModelSelect || "Manual Model Select"} oninput={() => DBState.db.nanogptRequestModelName = ''}/>
-        {:else}
-            {#await Promise.all([getNanoGPTModels(), getNanoGPTSubscriptionModels(DBState.db.nanogptKey)])}
-                <ModelGrid bind:value={DBState.db.nanogptRequestModel} loading={true} />
-            {:then [regular, sub]}
-                <ModelGrid
-                    bind:value={DBState.db.nanogptRequestModel}
-                    items={DBState.db.nanogptUseSubscriptionEndpoint ? (sub ?? []).map(ngToGridItem) : (regular ?? []).map(ngToGridItem)}
-                    showSubBadge={DBState.db.nanogptUseSubscriptionEndpoint}
-                    selectedLabelOverride={DBState.db.nanogptRequestModel && !DBState.db.nanogptRequestModelName ? DBState.db.nanogptRequestModel : undefined}
-                    onselect={(_id, name) => { DBState.db.nanogptRequestModelName = name }}
-                />
-                {#if !DBState.db.nanogptUseSubscriptionEndpoint}
-                    <NanoGPTProviderPicker
-                        apiKey={DBState.db.nanogptKey}
-                        modelId={DBState.db.nanogptRequestModel}
-                        bind:value={DBState.db.nanogptProvider}
-                    />
-                {/if}
-            {/await}
+        <ModelGridPicker source="nanogpt" />
+        {#if DBState.db.nanogptInputMode === 'list' && !DBState.db.nanogptUseSubscriptionEndpoint}
+            <NanoGPTProviderPicker
+                apiKey={DBState.db.nanogptKey}
+                modelId={DBState.db.nanogptRequestModel}
+                bind:value={DBState.db.nanogptProvider}
+            />
         {/if}
     {/if}
     {#if DBState.db.aiModel === 'openrouter' || DBState.db.subModel === 'openrouter'}
         <span class="text-textcolor mt-4">OpenRouter {language.apiKey}</span>
         <TextInput hideText={DBState.db.hideApiKey} marginBottom={false} size={"sm"} bind:value={DBState.db.openrouterKey} />
 
-        <span class="text-textcolor mt-4">OpenRouter {language.model}</span>
-        {#await getOpenRouterModels()}
-            <ModelGrid bind:value={DBState.db.openrouterRequestModel} pinnedItems={openrouterPinnedItems} loading={true} />
-        {:then m}
-            <ModelGrid bind:value={DBState.db.openrouterRequestModel} items={(m ?? []).map(orToGridItem)} pinnedItems={openrouterPinnedItems} />
-        {/await}
+        <ModelGridPicker source="openrouter" />
     {/if}
     {#if DBState.db.aiModel === 'openrouter' || DBState.db.aiModel === 'reverse_proxy'}
         <span class="text-textcolor">{language.tokenizer}</span>
@@ -688,6 +595,7 @@
                 {@render CustomFlagButton('claudeAdaptiveThinking', 22)}
                 {@render CustomFlagButton('claudeXHighEffort', 23)}
                 {@render CustomFlagButton('deepSeekThinkingToggle', 24)}
+                {@render CustomFlagButton('kimiK3PreservedThinking', 28)}
             {/if}
         </Accordion>
     </div>
@@ -882,7 +790,9 @@
             }}><DownloadIcon /></button>
             <button class="font-medium cursor-pointer hover:text-textcolor" onclick={async () => {
                 const sel = await selectSingleFile(['json'])
-                if(!sel) return
+                if(!sel){
+                    return
+                }
                 const utf8 = new TextDecoder().decode(sel.data)
                 if(Array.isArray(JSON.parse(utf8))){
                     DBState.db.bias = JSON.parse(utf8)
