@@ -24,7 +24,6 @@ export type MinimalLogThemeId = 'paper' | 'ink' | 'warm' | 'slate';
 export type TurnFoldMode = 'folded' | 'open' | 'flat';
 export type LogImageQuality = 'compact' | 'balanced' | 'high';
 export type LogTextSourceMode = 'auto' | 'original' | 'gigatrans';
-export type HtmlSplitMode = 'auto_60k' | 'auto_100k' | '1' | '5' | '10' | 'none';
 
 export interface MinimalLogThemePalette {
     id: MinimalLogThemeId;
@@ -121,19 +120,6 @@ export interface LogExportOptions {
     imageWidthPx?: number;
     pixelRatio?: number;
     onProgress?: (percent: number, label: string) => void;
-}
-
-export interface SplitHtmlPart {
-    partNumber: number;
-    totalParts: number;
-    messageCount: number;
-    startTurnLabel: string;
-    endTurnLabel: string;
-    inlineHtml: string;
-    fullHtml: string;
-    plainTextFallback: string;
-    charCount: number;
-    sizeKb: number;
 }
 
 export interface CopyClipboardResult {
@@ -1937,26 +1923,18 @@ function renderMessageHtml(
 
 function renderBotHeaderHtml(
     norm: ReturnType<typeof normalizeOptions>,
-    botMainImageDataUrl: string | null,
-    partInfo?: { partNumber: number; totalParts: number }
+    botMainImageDataUrl: string | null
 ): string {
     if (!norm.includeBotHeader) return '';
     const botName = (norm.char?.name || '').trim();
     if (!botName && !botMainImageDataUrl) return '';
     const t = norm.theme;
-    const partLabel = partInfo && partInfo.totalParts > 1 ? ` · ${partInfo.partNumber}/${partInfo.totalParts}` : '';
-
-    // Show full bot card main image + bot name on Part 1 (or single log);
-    // on Parts 2+, show a sleek 1-line bot name + part index to save image bytes.
-    if (partInfo && partInfo.partNumber > 1) {
-        return `<div style="margin:0 0 12px;padding:0 0 10px;border-bottom:1px solid ${t.rule};font-size:13px;font-weight:600;color:${t.muted}">${escapeHtml(botName)}${partLabel}</div>`;
-    }
 
     const imgCell = botMainImageDataUrl
         ? `<div style="display:table-cell;width:72px;vertical-align:middle"><img src="${botMainImageDataUrl}" width="72" height="72" alt="${escapeHtml(botName)}" style="display:block;width:72px;height:72px;border-radius:12px;object-fit:cover;border:1px solid ${t.rule}"></div>`
         : '';
     const namePad = botMainImageDataUrl ? 'padding-left:14px' : '';
-    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}${partLabel ? `<span style="font-size:12px;font-weight:500;color:${t.muted}">${partLabel}</span>` : ''}</div></div></div>`;
+    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}</div></div></div>`;
 }
 
 function wrapMinimalContainer(
@@ -2067,16 +2045,12 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
     return { norm, extracted, botMainImageDataUrl, totalImages, rawTextChars };
 }
 
-function getTurnLabel(msg: ExtractedMessage): string {
-    return msg.index === -1 ? '첫 메시지' : `#${msg.index + 1}`;
-}
-
 function utf8SizeKb(s: string): number {
     return Math.max(1, Math.round((new TextEncoder().encode(s).byteLength / 1024) * 10) / 10);
 }
 
 // ---------------------------------------------------------------------------
-// Public API — Plain Text, HTML Preview, Split Parts, Unified HTML Copy, PNG
+// Public API — Plain Text, Single Unsplit HTML, Unified HTML Copy, Single PNG
 // ---------------------------------------------------------------------------
 
 export async function buildPlainTextLog(options: LogExportOptions): Promise<string> {
@@ -2115,79 +2089,6 @@ export async function buildHtmlLogPreview(options: LogExportOptions): Promise<Ht
         rawTextChars,
         imageCount: totalImages,
     };
-}
-
-export async function buildSplitHtmlParts(
-    options: LogExportOptions,
-    splitMode: HtmlSplitMode = 'auto_60k'
-): Promise<SplitHtmlPart[]> {
-    const { norm, extracted, botMainImageDataUrl } = await prepareExtractedMessages(options);
-    if (extracted.length === 0) return [];
-
-    const renderedMsgs = extracted.map((m) => ({
-        msg: m,
-        htmlMid: renderMessageHtml(m, norm, false),
-        htmlLast: renderMessageHtml(m, norm, true),
-        plain: `[${String(m.turnSeq).padStart(2, '0')} · ${m.speaker}]\n${m.plainText}`,
-    }));
-
-    const groups: (typeof renderedMsgs)[] = [];
-
-    if (splitMode === 'none') {
-        groups.push(renderedMsgs);
-    } else if (splitMode === '1' || splitMode === '5' || splitMode === '10') {
-        const perPart = parseInt(splitMode, 10);
-        for (let i = 0; i < renderedMsgs.length; i += perPart) {
-            groups.push(renderedMsgs.slice(i, i + perPart));
-        }
-    } else {
-        const charLimit = splitMode === 'auto_100k' ? 95000 : 58000;
-        const shellReserve = 300;
-        const part1HeaderLen = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber: 1, totalParts: 2 }).length;
-        const nextHeaderLen = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber: 2, totalParts: 2 }).length;
-        let current: typeof renderedMsgs = [];
-        let currentChars = shellReserve + part1HeaderLen;
-
-        for (const item of renderedMsgs) {
-            const addedChars = item.htmlMid.length;
-            if (current.length > 0 && currentChars + addedChars > charLimit) {
-                groups.push(current);
-                current = [item];
-                currentChars = shellReserve + nextHeaderLen + addedChars;
-            } else {
-                current.push(item);
-                currentChars += addedChars;
-            }
-        }
-        if (current.length > 0) groups.push(current);
-    }
-
-    const totalParts = groups.length;
-    const parts: SplitHtmlPart[] = [];
-
-    for (let gIdx = 0; gIdx < totalParts; gIdx++) {
-        const grp = groups[gIdx];
-        const partNumber = gIdx + 1;
-        const headerHtml = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber, totalParts });
-        const body = headerHtml + grp.map((item, i) => (i === grp.length - 1 ? item.htmlLast : item.htmlMid)).join('');
-        const wrapped = wrapMinimalContainer(body, norm);
-
-        parts.push({
-            partNumber,
-            totalParts,
-            messageCount: grp.length,
-            startTurnLabel: getTurnLabel(grp[0].msg),
-            endTurnLabel: getTurnLabel(grp[grp.length - 1].msg),
-            inlineHtml: wrapped.inlineHtml,
-            fullHtml: wrapped.fullHtml,
-            plainTextFallback: grp.map((it) => it.plain).join('\n\n'),
-            charCount: wrapped.inlineHtml.length,
-            sizeKb: utf8SizeKb(wrapped.inlineHtml),
-        });
-    }
-
-    norm.onProgress?.(95, `HTML 최적화 완료 (${totalParts}개 파트)`);
-    return parts;
 }
 
 export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): Promise<CopyClipboardResult> {
@@ -2290,26 +2191,6 @@ export async function copyHtmlToClipboard(
     }
 }
 
-export async function copySplitHtmlPart(part: SplitHtmlPart, filePrefix = 'RisuAI'): Promise<void> {
-    const label = `${filePrefix} Log${part.totalParts > 1 ? ` (${part.partNumber}/${part.totalParts})` : ''}`;
-    const res = await copyHtmlToClipboard(part.inlineHtml, label);
-
-    if (!res.ok) {
-        if (res.reason === 'too_large' || res.reason === 'truncated') {
-            throw new Error(
-                `파트 ${part.partNumber} 용량(${part.charCount.toLocaleString()}자 / ${part.sizeKb}KB)이 클립보드 한도를 초과했습니다. 분할 크기를 줄이거나 이미지 화질을 [초경량]으로 낮춰 주세요.`
-            );
-        }
-        throw new Error(`파트 ${part.partNumber} 클립보드 복사에 실패했습니다.`);
-    }
-}
-
-export async function saveSplitHtmlPart(part: SplitHtmlPart, filePrefix = 'risu_log'): Promise<void> {
-    const base = sanitizeFileName(filePrefix);
-    const suffix = part.totalParts > 1 ? `_part${part.partNumber}` : '';
-    await downloadFile(`${base}_log${suffix}.html`, new TextEncoder().encode(part.fullHtml));
-}
-
 export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 'save'): Promise<void> {
     const text = await buildPlainTextLog(options);
     if (!text) throw new Error('추출할 메시지 내용이 없습니다.');
@@ -2324,23 +2205,29 @@ export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 
 
 export async function exportLogAsHtml(
     options: LogExportOptions,
-    mode: 'copy' | 'save',
-    splitMode: HtmlSplitMode = 'auto_60k'
-): Promise<{ parts: SplitHtmlPart[] }> {
+    mode: 'copy' | 'save'
+): Promise<{ charCount: number; sizeKb: number; imageCount: number }> {
     const base = sanitizeFileName(options.char?.name || options.chatName || 'risu_log');
+    const preview = await buildHtmlLogPreview(options);
+    if (!preview.inlineHtml) throw new Error('추출할 메시지 내용이 없습니다.');
+
     if (mode === 'save') {
-        const preview = await buildHtmlLogPreview(options);
-        if (!preview.inlineHtml) throw new Error('추출할 메시지 내용이 없습니다.');
         options.onProgress?.(98, 'HTML 파일 저장 중...');
         await downloadFile(`${base}_log.html`, new TextEncoder().encode(preview.fullHtml));
-        return { parts: [] };
+        return { charCount: preview.charCount, sizeKb: preview.sizeKb, imageCount: preview.imageCount };
     }
 
-    const parts = await buildSplitHtmlParts(options, splitMode);
-    if (parts.length === 0) throw new Error('추출할 메시지 내용이 없습니다.');
-    options.onProgress?.(98, parts.length > 1 ? `파트 1/${parts.length} 복사 중...` : 'HTML 복사 중...');
-    await copySplitHtmlPart(parts[0], base);
-    return { parts };
+    options.onProgress?.(98, 'HTML 복사 중...');
+    const res = await copyHtmlToClipboard(preview.inlineHtml, `${base} Log`);
+    if (!res.ok) {
+        if (res.reason === 'too_large' || res.reason === 'truncated') {
+            throw new Error(
+                `로그 용량(${preview.charCount.toLocaleString()}자 / ${preview.sizeKb}KB)이 안드로이드 클립보드 한도를 초과했습니다. 이미지 화질을 [초경량]으로 낮추거나 [HTML 저장]을 이용해 주세요.`
+            );
+        }
+        throw new Error('HTML 클립보드 복사에 실패했습니다.');
+    }
+    return { charCount: preview.charCount, sizeKb: preview.sizeKb, imageCount: preview.imageCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,96 +2304,53 @@ export async function exportLogAsPng(
     host.appendChild(wrap);
     document.body.appendChild(host);
 
-    const MAX_CANVAS_HEIGHT_PX = 9500;
-    const maxCssHeightPerSlice = Math.floor(MAX_CANVAS_HEIGHT_PX / pixelRatio);
-
     try {
-        const slicesHtml: string[] = [];
-        let currentItems: string[] = [];
-        let currentHeight = 40;
-
         const botHeaderHtml = renderBotHeaderHtml(norm, botMainImageDataUrl);
-        if (botHeaderHtml) {
-            const headerProbe = document.createElement('div');
-            headerProbe.innerHTML = botHeaderHtml;
-            wrap.appendChild(headerProbe);
-            await waitForImagesLoaded(headerProbe);
-            currentHeight += headerProbe.offsetHeight + 14;
-            wrap.removeChild(headerProbe);
-            currentItems.push(botHeaderHtml);
-        }
+        const bodyHtml = botHeaderHtml + extracted.map((m, idx) => renderMessageHtml(m, norm, idx === extracted.length - 1)).join('');
+        wrap.innerHTML = bodyHtml;
+        await waitForImagesLoaded(wrap);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-        for (let i = 0; i < extracted.length; i++) {
-            const nodeHtml = renderMessageHtml(extracted[i], norm, i === extracted.length - 1);
-            const probe = document.createElement('div');
-            probe.innerHTML = nodeHtml;
-            wrap.appendChild(probe);
-            await waitForImagesLoaded(probe);
-            const h = probe.offsetHeight + 12;
-            wrap.removeChild(probe);
-
-            if (currentItems.length > 0 && currentHeight + h > maxCssHeightPerSlice && mode === 'save') {
-                slicesHtml.push(currentItems.join(''));
-                currentItems = [nodeHtml];
-                currentHeight = h + 40;
-            } else {
-                currentItems.push(nodeHtml);
-                currentHeight += h;
-            }
-        }
-        if (currentItems.length > 0) slicesHtml.push(currentItems.join(''));
-
+        const totalHeight = Math.max(1, wrap.scrollHeight);
+        // Never split into parts; only clamp pixelRatio if taller than WebView GPU max canvas height
         let effectiveRatio = pixelRatio;
-        if (mode === 'copy' && currentHeight * effectiveRatio > 11000) {
-            effectiveRatio = Math.max(0.75, Math.min(effectiveRatio, 10000 / Math.max(1, currentHeight)));
+        const maxPixels = mode === 'copy' ? 11000 : 15000;
+        if (totalHeight * effectiveRatio > maxPixels) {
+            effectiveRatio = Math.max(0.5, Math.min(effectiveRatio, maxPixels / totalHeight));
         }
 
         const baseName = sanitizeFileName(norm.char?.name || norm.chatName || 'risu_log');
-        const totalSlices = slicesHtml.length;
+        norm.onProgress?.(88, 'PNG 이미지 렌더링 중...');
 
-        for (let sIdx = 0; sIdx < totalSlices; sIdx++) {
-            const pct = 80 + Math.round(((sIdx + 1) / totalSlices) * 18);
-            norm.onProgress?.(
-                pct,
-                totalSlices > 1 ? `PNG 렌더링 중 (${sIdx + 1}/${totalSlices})...` : 'PNG 이미지 렌더링 중...'
-            );
+        const canvas = await toCanvas(wrap, {
+            width: widthPx,
+            height: totalHeight,
+            pixelRatio: effectiveRatio,
+            backgroundColor: t.bg,
+            cacheBust: false,
+            skipFonts: true,
+        });
+        const pngBytes = await canvasToPngBytes(canvas);
 
-            wrap.innerHTML = slicesHtml[sIdx];
-            await waitForImagesLoaded(wrap);
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-            const canvas = await toCanvas(wrap, {
-                width: widthPx,
-                height: wrap.scrollHeight,
-                pixelRatio: effectiveRatio,
-                backgroundColor: t.bg,
-                cacheBust: false,
-                skipFonts: true,
-            });
-            const pngBytes = await canvasToPngBytes(canvas);
-
-            if (mode === 'copy') {
-                const plugin = getRisuNativePlugin();
-                if (plugin) {
-                    const res = await plugin.copyImageToClipboard({
-                        dataBase64: uint8ToBase64(pngBytes),
-                        fileName: `${baseName}_log.png`,
-                    });
-                    if (!res?.ok) throw new Error('안드로이드 클립보드 이미지 복사에 실패했습니다.');
-                } else if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
-                    const blob = new Blob([pngBytes as unknown as BlobPart], { type: 'image/png' });
-                    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-                } else {
-                    throw new Error('이 환경에서는 이미지 클립보드 복사를 지원하지 않습니다. PNG 저장을 이용해 주세요.');
-                }
-                return { partCount: 1 };
+        if (mode === 'copy') {
+            const plugin = getRisuNativePlugin();
+            if (plugin) {
+                const res = await plugin.copyImageToClipboard({
+                    dataBase64: uint8ToBase64(pngBytes),
+                    fileName: `${baseName}_log.png`,
+                });
+                if (!res?.ok) throw new Error('안드로이드 클립보드 이미지 복사에 실패했습니다.');
+            } else if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+                const blob = new Blob([pngBytes as unknown as BlobPart], { type: 'image/png' });
+                await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
             } else {
-                const suffix = totalSlices > 1 ? `_part${sIdx + 1}` : '';
-                await downloadFile(`${baseName}_log${suffix}.png`, pngBytes);
+                throw new Error('이 환경에서는 이미지 클립보드 복사를 지원하지 않습니다. PNG 저장을 이용해 주세요.');
             }
+        } else {
+            await downloadFile(`${baseName}_log.png`, pngBytes);
         }
 
-        return { partCount: totalSlices };
+        return { partCount: 1 };
     } finally {
         document.body.removeChild(host);
     }

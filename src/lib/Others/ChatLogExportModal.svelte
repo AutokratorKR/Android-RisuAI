@@ -7,7 +7,6 @@
         EyeIcon,
         FileTextIcon,
         ImageIcon,
-        LayersIcon,
         ListChecksIcon,
         RefreshCwIcon,
         SlidersHorizontalIcon,
@@ -17,21 +16,16 @@
     import {
         buildHtmlLogPreview,
         buildPlainTextLog,
-        buildSplitHtmlParts,
-        copySplitHtmlPart,
         exportLogAsHtml,
         exportLogAsPng,
         exportLogAsText,
         MINIMAL_LOG_THEMES,
-        saveSplitHtmlPart,
         stripExcludedLogBlocks,
-        type HtmlSplitMode,
         type LogExportMessageItem,
         type LogExportOptions,
         type LogImageQuality,
         type LogTextSourceMode,
         type MinimalLogThemeId,
-        type SplitHtmlPart,
         type TurnFoldMode,
     } from 'src/ts/gui/chatLogExporter';
     import { chatLogExportStore, closeChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
@@ -53,14 +47,14 @@
         Boolean(firstMessage && firstMessage !== '{{none}}' && firstMessage !== '{{blank}}' && targetChar?.type !== 'group')
     );
 
-    let activeTab = $state<'select' | 'style' | 'preview' | 'split'>('select');
+    let activeTab = $state<'select' | 'style' | 'preview'>('select');
     let previewView = $state<'render' | 'text'>('render');
 
     let rangeStart = $state(1);
     let rangeEnd = $state(Math.max(1, allMessages.length));
     let filterQuery = $state('');
 
-    // Minimalist style & optimization options (bot name + card main image header, NO chat name; per-turn collapsible by default)
+    // Minimalist style & optimization options (single unsplit log; bot name + card main image header, NO chat name)
     let theme = $state<MinimalLogThemeId>('paper');
     let foldMode = $state<TurnFoldMode>('folded');
     let fontSizePx = $state(15);
@@ -75,7 +69,6 @@
     let highlightThoughts = $state(true);
     let textSourceMode = $state<LogTextSourceMode>('auto');
     let stripStatusBrackets = $state(true);
-    let splitMode = $state<HtmlSplitMode>('auto_60k');
     let imageWidthPx = $state(680);
     let pixelRatio = $state(1.5);
 
@@ -89,12 +82,6 @@
     let previewError = $state('');
     let previewSeq = 0;
     let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-    // Split state
-    let splitParts = $state<SplitHtmlPart[]>([]);
-    let splitLoading = $state(false);
-    let splitKey = $state('');
-    let copiedPartNumbers = $state<Set<number>>(new Set());
 
     // Busy & feedback
     let exportBusy = $state(false);
@@ -220,7 +207,6 @@
             highlightThoughts ? 1 : 0,
             textSourceMode,
             stripStatusBrackets ? 1 : 0,
-            splitMode,
         ].join('|');
     }
 
@@ -270,28 +256,6 @@
         }, 120);
     }
 
-    async function refreshSplitParts(force = false) {
-        if (!targetChar) return;
-        const key = currentConfigKey();
-        if (!force && splitKey === key && splitParts.length > 0) return;
-        if (selectedExportItems.length === 0) {
-            splitParts = [];
-            splitKey = key;
-            return;
-        }
-        splitLoading = true;
-        try {
-            const parts = await buildSplitHtmlParts(buildOptions(), splitMode);
-            splitParts = parts;
-            splitKey = key;
-            copiedPartNumbers = new Set();
-        } catch (err) {
-            alertError(err instanceof Error ? err.message : String(err));
-        } finally {
-            splitLoading = false;
-        }
-    }
-
     $effect(() => {
         const _key = currentConfigKey();
         const _tab = activeTab;
@@ -300,39 +264,8 @@
         void _view;
         if (_tab === 'preview') {
             schedulePreview();
-        } else if (_tab === 'split') {
-            void refreshSplitParts(false);
         }
     });
-
-    async function handleCopyPart(part: SplitHtmlPart) {
-        if (exportBusy) return;
-        exportBusy = true;
-        try {
-            await copySplitHtmlPart(part, targetChar?.name || 'RisuAI');
-            const next = new Set(copiedPartNumbers);
-            next.add(part.partNumber);
-            copiedPartNumbers = next;
-            showToast(`파트 ${part.partNumber}/${part.totalParts} HTML 복사됨 (${part.charCount.toLocaleString()}자)`);
-        } catch (err) {
-            alertError(err instanceof Error ? err.message : String(err));
-        } finally {
-            exportBusy = false;
-        }
-    }
-
-    async function handleSavePart(part: SplitHtmlPart) {
-        if (exportBusy) return;
-        exportBusy = true;
-        try {
-            await saveSplitHtmlPart(part, targetChar?.name || 'risu_log');
-            showToast(`파트 ${part.partNumber}/${part.totalParts} 저장 완료`);
-        } catch (err) {
-            alertError(err instanceof Error ? err.message : String(err));
-        } finally {
-            exportBusy = false;
-        }
-    }
 
     async function runExport(
         kind: 'txt_copy' | 'txt_save' | 'html_copy' | 'html_save' | 'png_copy' | 'png_save'
@@ -359,26 +292,23 @@
                 await exportLogAsText(opts, 'save');
                 showToast('TXT 파일을 저장했습니다.');
             } else if (kind === 'html_copy') {
-                const res = await exportLogAsHtml(opts, 'copy', splitMode);
-                const parts = res.parts ?? [];
-                splitParts = parts;
-                splitKey = currentConfigKey();
-                if (parts.length > 1) {
-                    copiedPartNumbers = new Set([1]);
-                    activeTab = 'split';
-                    showToast(`총 ${parts.length}개 파트로 분할됨 · 파트 1 (${parts[0].charCount.toLocaleString()}자) 복사 완료`);
-                } else if (parts.length === 1) {
-                    showToast(`HTML 복사 완료 (${parts[0].charCount.toLocaleString()}자)`);
-                }
+                const res = await exportLogAsHtml(opts, 'copy');
+                previewCharCount = res.charCount;
+                previewSizeKb = res.sizeKb;
+                previewImageCount = res.imageCount;
+                showToast(`HTML 복사 완료 (${res.charCount.toLocaleString()}자 · ${res.sizeKb}KB)`);
             } else if (kind === 'html_save') {
-                await exportLogAsHtml(opts, 'save', 'none');
+                const res = await exportLogAsHtml(opts, 'save');
+                previewCharCount = res.charCount;
+                previewSizeKb = res.sizeKb;
+                previewImageCount = res.imageCount;
                 showToast('HTML 파일을 저장했습니다.');
             } else if (kind === 'png_copy') {
                 await exportLogAsPng(opts, 'copy');
                 showToast('PNG 이미지를 복사했습니다.');
             } else if (kind === 'png_save') {
-                const res = await exportLogAsPng(opts, 'save');
-                showToast(res.partCount > 1 ? `PNG ${res.partCount}장 저장 완료` : 'PNG 이미지를 저장했습니다.');
+                await exportLogAsPng(opts, 'save');
+                showToast('PNG 이미지를 저장했습니다.');
             }
         } catch (err) {
             alertError(err instanceof Error ? err.message : String(err));
@@ -396,12 +326,6 @@
             .replace(/\s+/g, ' ')
             .trim();
         return cleaned.length > 76 ? cleaned.slice(0, 76) + '…' : cleaned || '(빈 메시지)';
-    }
-
-    function charLimitBadgeClass(chars: number): string {
-        if (chars <= 58000) return 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10';
-        if (chars <= 95000) return 'text-amber-300 border-amber-500/40 bg-amber-500/10';
-        return 'text-rose-300 border-rose-500/40 bg-rose-500/10';
     }
 
     function handleKeydown(e: KeyboardEvent) {
@@ -423,12 +347,12 @@
     <!-- Minimal Header -->
     <div class="shrink-0 flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-neutral-800 bg-neutral-950">
         <div class="flex items-center gap-2 min-w-0">
-            <span class="font-semibold text-sm tracking-tight text-neutral-100 truncate">로그 제조기</span>
+            <span class="font-semibold text-sm tracking-tight text-neutral-100 truncate">로그 추출기</span>
             <span class="text-[11px] px-2 py-0.5 rounded-full border border-neutral-800 bg-neutral-900 text-neutral-400 shrink-0">
                 {selectedExportItems.length}턴
             </span>
             {#if previewCharCount > 0}
-                <span class="text-[11px] px-2 py-0.5 rounded-full border shrink-0 {charLimitBadgeClass(previewCharCount)}">
+                <span class="text-[11px] px-2 py-0.5 rounded-full border border-neutral-800 bg-neutral-900 text-neutral-300 shrink-0">
                     {previewCharCount.toLocaleString()}자 · {previewSizeKb}KB
                 </span>
             {/if}
@@ -443,8 +367,8 @@
         </button>
     </div>
 
-    <!-- Clean 4-Tab Bar -->
-    <div class="shrink-0 grid grid-cols-4 border-b border-neutral-800 bg-neutral-950 text-xs">
+    <!-- Clean 3-Tab Bar (No Splitting) -->
+    <div class="shrink-0 grid grid-cols-3 border-b border-neutral-800 bg-neutral-950 text-xs">
         <button
             type="button"
             class="py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition-colors {activeTab === 'select' ? 'border-neutral-100 text-neutral-100 font-medium' : 'border-transparent text-neutral-500 hover:text-neutral-300'}"
@@ -468,14 +392,6 @@
         >
             <EyeIcon size={13} />
             <span>미리보기</span>
-        </button>
-        <button
-            type="button"
-            class="py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition-colors {activeTab === 'split' ? 'border-neutral-100 text-neutral-100 font-medium' : 'border-transparent text-neutral-500 hover:text-neutral-300'}"
-            onclick={() => { activeTab = 'split'; }}
-        >
-            <LayersIcon size={13} />
-            <span>분할{#if splitParts.length > 1} ({splitParts.length}){/if}</span>
         </button>
     </div>
 
@@ -585,29 +501,10 @@
                     </div>
                 </section>
 
-                <!-- HTML Size & Split -->
+                <!-- Asset Image Optimization (No Splitting) -->
                 <section class="space-y-2.5">
-                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">HTML 자수 최적화 · 분할</h3>
-                    <div class="grid grid-cols-3 gap-1.5">
-                        {#each [
-                            { id: 'auto_60k', label: '6만자 자동 분할' },
-                            { id: 'auto_100k', label: '10만자 자동 분할' },
-                            { id: '5', label: '5턴씩 분할' },
-                            { id: '10', label: '10턴씩 분할' },
-                            { id: '1', label: '1턴씩 분할' },
-                            { id: 'none', label: '분할 안 함' },
-                        ] as opt}
-                            <button
-                                type="button"
-                                class="py-1.5 px-2 rounded-md border text-[11px] transition-colors {splitMode === opt.id ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-300 border-neutral-800'}"
-                                onclick={() => { splitMode = opt.id as HtmlSplitMode; }}
-                            >
-                                {opt.label}
-                            </button>
-                        {/each}
-                    </div>
-
-                    <div class="space-y-1.5 pt-1">
+                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">에셋 이미지 최적화</h3>
+                    <div class="space-y-1.5">
                         <label class="flex items-center gap-2 text-neutral-200 cursor-pointer">
                             <input type="checkbox" bind:checked={includeImages} class="accent-neutral-200" />
                             <span>에셋 이미지 포함 (자동 추출 · JPEG 압축)</span>
@@ -687,13 +584,14 @@
 
                     <p class="text-[11px] text-neutral-500 leading-relaxed pt-1">
                         • 상단에 봇 이름과 봇카드 메인 이미지가 표시되며 채팅 이름은 제외됩니다.<br />
+                        • 선택한 응답 전체가 분할 없이 하나의 최적화된 HTML로 출력됩니다.<br />
                         • 정규식·루아(<code>editDisplay</code>) 스크립트의 에셋 표시 변경(교체·합성·필터·반전·숨김)이 자동 반영됩니다.<br />
                         • <code class="text-neutral-400">[LBDATA START]~[LBDATA END]</code> 및 <code class="text-neutral-400">&lt;Thoughts&gt;</code> 블록은 자동 제외됩니다.
                     </p>
                 </section>
             </div>
 
-        {:else if activeTab === 'preview'}
+        {:else}
             <div class="shrink-0 px-3.5 py-2 border-b border-neutral-800 bg-neutral-900/40 flex items-center justify-between gap-2 text-xs">
                 <div class="flex items-center gap-1">
                     <button
@@ -749,66 +647,6 @@
                         value={previewText}
                         class="w-full h-full p-3.5 bg-neutral-950 text-neutral-200 text-xs leading-relaxed resize-none focus:outline-none"
                     ></textarea>
-                {/if}
-            </div>
-
-        {:else}
-            <div class="shrink-0 px-3.5 py-2 border-b border-neutral-800 bg-neutral-900/40 flex items-center justify-between text-xs">
-                <span class="text-neutral-400">
-                    총 <strong class="text-neutral-100">{splitParts.length}</strong>개 파트
-                    {#if splitMode === 'auto_60k'} · 6만자 자동 분할{/if}
-                    {#if splitMode === 'auto_100k'} · 10만자 자동 분할{/if}
-                </span>
-                <button
-                    type="button"
-                    class="flex items-center gap-1 px-2 py-1 rounded border border-neutral-800 hover:border-neutral-600 text-neutral-300"
-                    onclick={() => void refreshSplitParts(true)}
-                >
-                    <RefreshCwIcon size={11} class={splitLoading ? 'animate-spin' : ''} />
-                    <span>다시 계산</span>
-                </button>
-            </div>
-
-            <div class="flex-1 overflow-y-auto p-3 space-y-2">
-                {#if splitLoading}
-                    <div class="py-10 text-center text-xs text-neutral-400">분할 계산 중...</div>
-                {:else if splitParts.length === 0}
-                    <div class="py-10 text-center text-xs text-neutral-500">선택된 메시지가 없습니다.</div>
-                {:else}
-                    {#each splitParts as part (part.partNumber)}
-                        {@const copied = copiedPartNumbers.has(part.partNumber)}
-                        <div class="p-3 rounded-lg border {copied ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-neutral-800 bg-neutral-900/60'} flex flex-col gap-2">
-                            <div class="flex items-center justify-between gap-2 text-xs">
-                                <div class="flex items-center gap-2">
-                                    <span class="font-semibold text-neutral-100">파트 {part.partNumber}/{part.totalParts}</span>
-                                    <span class="text-[11px] text-neutral-400">{part.startTurnLabel} ~ {part.endTurnLabel} ({part.messageCount}턴)</span>
-                                </div>
-                                <span class="text-[11px] px-2 py-0.5 rounded-full border {charLimitBadgeClass(part.charCount)}">
-                                    {part.charCount.toLocaleString()}자 · {part.sizeKb}KB
-                                </span>
-                            </div>
-                            <div class="flex items-center gap-1.5 text-[11px]">
-                                <button
-                                    type="button"
-                                    disabled={exportBusy}
-                                    class="flex-1 py-1.5 px-2 rounded-md bg-neutral-100 text-neutral-950 font-medium hover:bg-white disabled:opacity-40 flex items-center justify-center gap-1"
-                                    onclick={() => void handleCopyPart(part)}
-                                >
-                                    <CopyIcon size={12} />
-                                    <span>HTML 복사</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    disabled={exportBusy}
-                                    class="py-1.5 px-3 rounded-md border border-neutral-800 bg-neutral-950 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 flex items-center justify-center gap-1"
-                                    onclick={() => void handleSavePart(part)}
-                                >
-                                    <DownloadIcon size={12} />
-                                    <span>저장</span>
-                                </button>
-                            </div>
-                        </div>
-                    {/each}
                 {/if}
             </div>
         {/if}

@@ -72,7 +72,6 @@ vi.mock('../capacitorBridge', () => ({
 import {
     buildHtmlLogPreview,
     buildPlainTextLog,
-    buildSplitHtmlParts,
     formatMinimalInlineText,
     MINIMAL_LOG_THEMES,
     minifyInlineHtml,
@@ -332,7 +331,7 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
         expect(origTxt).not.toContain('숨겨야할채팅명');
     });
 
-    it('auto-splits long logs cleanly under 60,000 chars including Part 1 bot card header', async () => {
+    it('exports long logs as one single unsplit HTML document with bot header and all turns', async () => {
         const longPara = '가나다라마바사아자차카타파하 '.repeat(600);
         const messages = Array.from({ length: 10 }, (_, idx) => ({
             index: idx,
@@ -340,25 +339,17 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
             data: longPara,
         }));
 
-        const parts = await buildSplitHtmlParts(
-            {
-                char: dummyChar,
-                chatName: '장문 테스트',
-                messages,
-                includeBotHeader: true,
-                includeImages: false,
-            },
-            'auto_60k'
-        );
+        const res = await buildHtmlLogPreview({
+            char: dummyChar,
+            chatName: '장문 테스트',
+            messages,
+            includeBotHeader: true,
+            includeImages: false,
+        });
 
-        expect(parts.length).toBeGreaterThan(1);
-        // Part 1 includes bot card main image + bot name; Part 2+ includes sleek 1-line header only
-        expect(parts[0].inlineHtml).toContain('width="72" height="72" alt="세라"');
-        expect(parts[1].inlineHtml).not.toContain('width="72" height="72"');
-        expect(parts[1].inlineHtml).toContain(`세라 · 2/${parts.length}`);
-        for (const p of parts) {
-            expect(p.charCount).toBeLessThanOrEqual(60000);
-            expect(p.inlineHtml).not.toContain('장문 테스트');
-        }
+        expect((res.inlineHtml.match(/<details\b/g) || []).length).toBe(10);
+        expect(res.inlineHtml).toContain('width="72" height="72" alt="세라"');
+        expect(res.inlineHtml).not.toContain('장문 테스트');
+        expect(res.inlineHtml).not.toContain('1/2');
     });
 });

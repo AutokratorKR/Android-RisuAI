@@ -1,7 +1,7 @@
 <script lang="ts">
 
     import Suggestion from './Suggestion.svelte';
-    import { CameraIcon, DatabaseIcon, DicesIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, SparkleIcon, CompassIcon, ChevronRightIcon } from "@lucide/svelte";
+    import { CameraIcon, DatabaseIcon, DicesIcon, FileTextIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, SparkleIcon, CompassIcon, ChevronRightIcon } from "@lucide/svelte";
     import { selectedCharID, PlaygroundStore, createSimpleCharacter, hypaV3ModalOpen, ScrollToMessageStore, additionalChatMenu, additionalFloatingActionButtons, easyPanelStore, chatPanelStore, onboardingModalStore } from "../../ts/stores.svelte";
     import { tick } from 'svelte';
     import Chat from "./Chat.svelte";
@@ -34,6 +34,7 @@
     import OnboardingFloatingButton from '../Others/OnboardingFloatingButton.svelte';
     import { getAdditionalChatLoadPages, getInitialChatLoadPages } from 'src/ts/chatLoadPages';
     import { getActiveOnboarding, isOnboardingPending } from 'src/ts/onboarding';
+    import { openChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
 
     const loadPlaygroundMenu = () => import('../Playground/PlaygroundMenu.svelte').then(m => m.default);
     
@@ -65,6 +66,33 @@
 
     function scrollToBottom() {
         chatsInstance?.scrollToLatestMessage();
+    }
+
+    function openChatLogExporterFromChat() {
+        const char = DBState.db.characters[$selectedCharID];
+        if (!char) return;
+        const chat = char.chats?.[char.chatPage];
+        if (!chat) return;
+        let firstMessage = '';
+        if (char.type !== 'group') {
+            const fmIdx = chat.fmIndex ?? -1;
+            firstMessage = fmIdx === -1
+                ? (char.firstMessage ?? '')
+                : (char.alternateGreetings?.[fmIdx] ?? char.firstMessage ?? '');
+        }
+        const items = (chat.message ?? []).map((m, i) => ({
+            index: i,
+            role: (m.role === 'user' ? 'user' : 'char') as 'user' | 'char',
+            data: m.data ?? '',
+            name: m.name,
+            time: m.time,
+        }));
+        openChatLogExportModal({
+            char,
+            chatName: chat.name || 'Chat',
+            firstMessage,
+            messages: items,
+        });
     }
 
     async function appendPostFileResults(results: Awaited<ReturnType<typeof postChatFile>>) {
@@ -974,6 +1002,14 @@
                         }}>
                             <CameraIcon />
                             <span class="ml-2">{language.screenshot}</span>
+                        </div>
+
+                        <div class="flex items-center cursor-pointer hover:text-green-500 transition-colors" onclick={() => {
+                            openChatLogExporterFromChat()
+                            openMenu = false
+                        }}>
+                            <FileTextIcon />
+                            <span class="ml-2">로그 추출기</span>
                         </div>
 
                         <div class="flex items-center cursor-pointer hover:text-green-500 transition-colors" onclick={async () => {
