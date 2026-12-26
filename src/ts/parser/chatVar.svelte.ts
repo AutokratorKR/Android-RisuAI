@@ -3,6 +3,39 @@ import { DBState, selectedCharID } from '../stores.svelte'
 import { parseKeyValue } from '../util'
 import { getCurrentCharacter, getCurrentChat } from '../storage/database.svelte'
 
+let chatVarRevisionCounter = 0
+
+export function getChatVarRevision(): number {
+    return chatVarRevisionCounter
+}
+
+export function bumpChatVarRevision(): void {
+    chatVarRevisionCounter++
+}
+
+const DEFAULT_VAR_CACHE_MAX = 32
+const defaultVarMapCache = new Map<string, Map<string, string>>()
+
+function getDefaultVarMap(raw: string | undefined): Map<string, string> | null {
+    if (!raw) return null
+    let map = defaultVarMapCache.get(raw)
+    if (map) return map
+    map = new Map<string, string>()
+    const pairs = parseKeyValue(raw)
+    for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i]
+        if (pair && !map.has(pair[0])) {
+            map.set(pair[0], pair[1])
+        }
+    }
+    defaultVarMapCache.set(raw, map)
+    if (defaultVarMapCache.size > DEFAULT_VAR_CACHE_MAX) {
+        const oldest = defaultVarMapCache.keys().next().value
+        if (oldest !== undefined) defaultVarMapCache.delete(oldest)
+    }
+    return map
+}
+
 export function getChatVar(key:string): string {
     const selectedChar = get(selectedCharID)
     const char = DBState.db.characters[selectedChar]
@@ -13,12 +46,15 @@ export function getChatVar(key:string): string {
     chat.scriptstate ??= {}
     const state = (chat.scriptstate['$' + key])
     if(state === undefined || state === null){
-        const defaultVariables = parseKeyValue(char.defaultVariables).concat(parseKeyValue(DBState.db.templateDefaultVariables))
-        const findResult = defaultVariables.find((f) => {
-            return f[0] === key
-        })
-        if(findResult){
-            return findResult[1]
+        const charMap = getDefaultVarMap(char.defaultVariables)
+        if (charMap) {
+            const v = charMap.get(key)
+            if (v !== undefined) return v
+        }
+        const tplMap = getDefaultVarMap(DBState.db.templateDefaultVariables)
+        if (tplMap) {
+            const v = tplMap.get(key)
+            if (v !== undefined) return v
         }
         return 'null'
     }
@@ -36,6 +72,7 @@ export function setChatVar(key:string, value:string): boolean {
     }
 
     chat.scriptstate[stateKey] = value
+    chatVarRevisionCounter++
     return true
 }
 
@@ -52,6 +89,7 @@ export function setGLChatVar(key:string, value:string) {
         console.log('setGLChatVar', key, value, chat.GLGlobalVariables)
         chat.GLGlobalVariables ??= {}
         chat.GLGlobalVariables[key] = value
+        chatVarRevisionCounter++
     }
 }
 
@@ -72,6 +110,7 @@ export function setGlobalChatVar(key:string, value:string) {
         delete getCurrentChat().GLGlobalVariables[key]
     }
     DBState.db.globalChatVariables[key] = value
+    chatVarRevisionCounter++
 }
 
 export function isLocallyHandledGlobalChatVar(key:string): boolean {
@@ -81,6 +120,7 @@ export function isLocallyHandledGlobalChatVar(key:string): boolean {
 export function removeLocallyHandledGlobalChatVar(key:string): boolean {
     if(getGLChatVar(key) !== undefined){
         delete getCurrentChat().GLGlobalVariables[key]
+        chatVarRevisionCounter++
         return true
     }
     return false

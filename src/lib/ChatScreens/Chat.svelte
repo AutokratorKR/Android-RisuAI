@@ -407,7 +407,12 @@
     const unsubscribers:Unsubscriber[] = []
 
     onMount(()=>{
+        let initialized = false
         unsubscribers.push(ReloadGUIPointer.subscribe((v) => {
+            if (!initialized) {
+                initialized = true
+                return
+            }
             updateDisplayedMessage()
         }))
     })

@@ -915,8 +915,10 @@ export async function changeChar(index: number, arg:{
             return
         }
     }
+    const targetChar = DBState.db.characters?.[index]
+    const shouldUpdateInteraction = !targetChar?.lastInteraction || (Date.now() - targetChar.lastInteraction > 60_000)
     characterFormatUpdate(index, {
-      updateInteraction: true,
+      updateInteraction: shouldUpdateInteraction,
     });
     selectedCharID.set(index);
 }

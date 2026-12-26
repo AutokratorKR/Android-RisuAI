@@ -27,7 +27,7 @@ import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from
 import { loadRisuAccountData } from "./drive/accounter";
 import { decodeRisuSave, RisuSaveEncoder, type toSaveType } from "./storage/risuSave";
 import { saveKV } from "./storage/saveKV";
-import { registerSaveChangeTracking, trackDeep } from "./storage/saveChangeTracking.svelte";
+import { registerSaveChangeTracking } from "./storage/saveChangeTracking.svelte";
 import { AutoStorage } from "./storage/autoStorage";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -45,7 +45,7 @@ import type { AccountStorage } from "./storage/accountStorage";
 import { getColdStorageItem, makeColdData } from "./process/coldstorage.svelte";
 import { attachFetchLogToResponse, pipeFetchLogEntry } from "./fetchLogPipe";
 import { isTauri, isCapacitor, isNodeServer } from "./platform";
-import { CapacitorDownloadWriter, base64ToUint8, capacitorSaveFileToDownloads, ensureCapacitorAssetUrl, getRisuNativePlugin, mirrorCapacitorAsset, uint8ToBase64 } from "./capacitorBridge";
+import { CapacitorDownloadWriter, base64ToUint8, capacitorSaveFileToDownloads, ensureCapacitorAssetUrl, getRisuNativePlugin, mirrorCapacitorAsset, uint8ToBase64, utf8ToHex } from "./capacitorBridge";
 import { isLocalNetworkUrl } from "./network/localNetwork";
 import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
 import { getNodeServerProxyAuth } from "./storage/nodeStorage";
@@ -165,6 +165,9 @@ export async function getFileSrc(loc: string) {
         return hubURL + `/rs/` + loc
     }
     if (isCapacitor && loc.startsWith('assets')) {
+        if (forageStorage.isCapacitorSqlite) {
+            return `/api/asset/${utf8ToHex(loc)}`
+        }
         const cachedUrl = await ensureCapacitorAssetUrl(
             loc,
             async () => (await forageStorage.getItem(loc)) as unknown as Uint8Array | ArrayBuffer | null
@@ -608,22 +611,22 @@ export async function saveDb() {
             saveTimeoutExecute()
         })
         $effect(() => {
-            trackDeep(DBState.db.modules)
+            $state.snapshot(DBState.db.modules)
             changeTracker.modules = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            trackDeep(DBState.db.loadouts)
+            $state.snapshot(DBState.db.loadouts)
             changeTracker.loadouts = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            trackDeep(DBState.db.plugins)
+            $state.snapshot(DBState.db.plugins)
             changeTracker.plugins = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            trackDeep(DBState.db.pluginCustomStorage)
+            $state.snapshot(DBState.db.pluginCustomStorage)
             changeTracker.pluginCustomStorage = true
             saveTimeoutExecute()
         })

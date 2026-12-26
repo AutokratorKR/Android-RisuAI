@@ -28,46 +28,6 @@ function ownKeys(obj: any): string[] {
     return Reflect.ownKeys(obj).filter((key): key is string => typeof key === 'string')
 }
 
-/**
- * Read-only deep reactive traversal for Svelte 5 $state proxies.
- * Registers the exact same signal dependencies as `$state.snapshot(value)` WITHOUT allocating
- * tens of megabytes of discarded deep-cloned objects on every character click/switch.
- */
-export function trackDeep(value: unknown, seen?: WeakSet<object>): void {
-    if (!value || typeof value !== 'object') {
-        return
-    }
-    if (
-        value instanceof Uint8Array ||
-        value instanceof ArrayBuffer ||
-        value instanceof Date ||
-        value instanceof RegExp
-    ) {
-        return
-    }
-    const obj = value as Record<string, unknown>
-    if (seen) {
-        if (seen.has(obj)) return
-        seen.add(obj)
-    }
-    if (Array.isArray(obj)) {
-        const len = obj.length
-        for (let i = 0; i < len; i++) {
-            const item = obj[i]
-            if (item && typeof item === 'object') {
-                trackDeep(item, seen ?? (seen = new WeakSet([obj])))
-            }
-        }
-        return
-    }
-    for (const key in obj) {
-        const item = obj[key]
-        if (item && typeof item === 'object') {
-            trackDeep(item, seen ?? (seen = new WeakSet([obj])))
-        }
-    }
-}
-
 export function registerSaveChangeTracking(arg: {
     tracker: toSaveType
     getDb: () => any
@@ -101,7 +61,7 @@ export function registerSaveChangeTracking(arg: {
                 key !== 'characters' && key !== 'botPresets' && key !== 'modules' &&
                 key !== 'loadouts' && key !== 'plugins' && key !== 'pluginCustomStorage'
             ) {
-                trackDeep(db[key])
+                $state.snapshot(db[key])
             }
         }
         untrack(() => {
@@ -131,7 +91,7 @@ export function registerSaveChangeTracking(arg: {
                 key !== 'emotionImages' &&
                 key !== 'ccAssets'
             ) {
-                trackDeep(character[key])
+                $state.snapshot(character[key])
             }
         }
         untrack(() => {
@@ -145,7 +105,7 @@ export function registerSaveChangeTracking(arg: {
         if (!character || !('globalLore' in character)) {
             return
         }
-        trackDeep(character.globalLore)
+        $state.snapshot(character.globalLore)
         untrack(() => {
             markCharacterDirty(character.chaId)
         })
@@ -159,11 +119,11 @@ export function registerSaveChangeTracking(arg: {
         }
         let tracked = false
         if ('customscript' in character) {
-            trackDeep(character.customscript)
+            $state.snapshot(character.customscript)
             tracked = true
         }
         if ('triggerscript' in character) {
-            trackDeep(character.triggerscript)
+            $state.snapshot(character.triggerscript)
             tracked = true
         }
         if (!tracked) {
@@ -182,15 +142,15 @@ export function registerSaveChangeTracking(arg: {
         }
         let tracked = false
         if ('additionalAssets' in character) {
-            trackDeep(character.additionalAssets)
+            $state.snapshot(character.additionalAssets)
             tracked = true
         }
         if ('emotionImages' in character) {
-            trackDeep(character.emotionImages)
+            $state.snapshot(character.emotionImages)
             tracked = true
         }
         if ('ccAssets' in character) {
-            trackDeep(character.ccAssets)
+            $state.snapshot(character.ccAssets)
             tracked = true
         }
         if (!tracked) {
@@ -213,12 +173,12 @@ export function registerSaveChangeTracking(arg: {
             const length = chats.length
             for (let i = 0; i < length; i++) {
                 if (i !== chatPage) {
-                    trackDeep(chats[i])
+                    $state.snapshot(chats[i])
                 }
             }
         }
         else {
-            trackDeep(chats)
+            $state.snapshot(chats)
         }
         untrack(() => {
             markCharacterDirty(character.chaId)
@@ -234,7 +194,7 @@ export function registerSaveChangeTracking(arg: {
         }
         character.reloadKeys
         const currentChat = character.chats?.[character.chatPage]
-        trackDeep(currentChat)
+        $state.snapshot(currentChat)
         untrack(() => {
             markCharacterDirty(character.chaId)
             if (currentChat) {

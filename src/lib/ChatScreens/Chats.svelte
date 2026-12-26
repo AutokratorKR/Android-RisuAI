@@ -49,13 +49,13 @@
     let mountInstances: Map<number, ChatInstance> = new Map();
     let elementByHash: Map<number, HTMLElement> = new Map();
     let hydrationSeq = 0;
-    let hydrationRaf = 0;
+    let hydrationTimer: ReturnType<typeof setTimeout> | null = null;
 
     function cancelPendingHydration() {
         hydrationSeq++;
-        if (hydrationRaf) {
-            cancelAnimationFrame(hydrationRaf);
-            hydrationRaf = 0;
+        if (hydrationTimer !== null) {
+            clearTimeout(hydrationTimer);
+            hydrationTimer = null;
         }
     }
 
@@ -73,7 +73,7 @@
         return hash;
     }
 
-    const INITIAL_SYNC_MOUNT_COUNT = 5;
+    const INITIAL_SYNC_MOUNT_COUNT = 4;
     const CHUNK_MOUNT_COUNT = 4;
 
     const updateChatBody = () => {
@@ -235,7 +235,7 @@
         if (nextIdx < planned.length) {
             const seq = hydrationSeq;
             const pump = () => {
-                hydrationRaf = 0;
+                hydrationTimer = null;
                 if (seq !== hydrationSeq || !chatBody) return;
                 let batch = 0;
                 while (nextIdx < planned.length && batch < CHUNK_MOUNT_COUNT) {
@@ -244,10 +244,10 @@
                     batch++;
                 }
                 if (nextIdx < planned.length) {
-                    hydrationRaf = requestAnimationFrame(pump);
+                    hydrationTimer = setTimeout(pump, 32);
                 }
             };
-            hydrationRaf = requestAnimationFrame(pump);
+            hydrationTimer = setTimeout(pump, 32);
         }
     };
 

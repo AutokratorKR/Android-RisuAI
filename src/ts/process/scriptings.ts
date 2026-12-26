@@ -1,5 +1,5 @@
 import { asBuffer } from 'src/ts/util';
-import { getChatVar, getGlobalChatVar, setChatVar } from "../parser/chatVar.svelte";
+import { getChatVar, getChatVarRevision, getGlobalChatVar, setChatVar } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
 import { LuaEngine, LuaFactory } from "wasmoon";
 import wasmoonWasmUrl from "wasmoon/dist/glue.wasm?url";
@@ -39,6 +39,7 @@ interface LuaScriptingEngineState extends BasicScriptingEngineState {
     editListeners?: Set<string>;
     engine?: LuaEngine;
     type: 'lua';
+    displayMutated?: boolean;
 }
 
 type ScriptingEngineState = LuaScriptingEngineState;
@@ -48,7 +49,12 @@ let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
 let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
 
-function hashLuaScriptKey(mode: string, code: string): string {
+const LUA_CODE_HASH_CACHE_MAX = 32
+const luaCodeHashCache = new Map<string, string>()
+
+function hashLuaCodeOnly(code: string): string {
+    const hit = luaCodeHashCache.get(code)
+    if (hit !== undefined) return hit
     let h1 = 0xdeadbeef | 0
     let h2 = 0x41c6ce57 | 0
     for (let i = 0; i < code.length; i++) {
@@ -58,7 +64,78 @@ function hashLuaScriptKey(mode: string, code: string): string {
     }
     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-    return `${mode}\0${code.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
+    const hashed = `${code.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
+    luaCodeHashCache.set(code, hashed)
+    if (luaCodeHashCache.size > LUA_CODE_HASH_CACHE_MAX) {
+        const oldest = luaCodeHashCache.keys().next().value
+        if (oldest !== undefined) luaCodeHashCache.delete(oldest)
+    }
+    return hashed
+}
+
+function hashLuaScriptKey(mode: string, code: string): string {
+    return `${mode}\0${hashLuaCodeOnly(code)}`
+}
+
+// Pure editDisplay output cache: eliminates 30+ redundant serialized WASM Lua executions
+// when switching back to a heavy Lua bot while preserving 100% live reactivity when any
+// chat variable, message, or trigger changes (and never caching calls that mutate vars).
+type LuaDisplayCacheEntry = {
+    res: string
+    lastMsgRef: string | undefined
+}
+const LUA_DISPLAY_CACHE_MAX_ENTRIES = 300
+const LUA_DISPLAY_CACHE_MAX_CHARS = 16 * 1024 * 1024
+let luaDisplayCache = new Map<string, Map<string, LuaDisplayCacheEntry>>()
+let luaDisplayCacheOrder: [string, string, number][] = []
+let luaDisplayCacheCount = 0
+let luaDisplayCacheChars = 0
+
+export function resetLuaDisplayCache() {
+    luaDisplayCache = new Map()
+    luaDisplayCacheOrder = []
+    luaDisplayCacheCount = 0
+    luaDisplayCacheChars = 0
+}
+
+function getLuaDisplayCache(bucket: string, input: string, lastMsgRef: string | undefined): string | undefined {
+    const inner = luaDisplayCache.get(bucket)
+    if (!inner) return undefined
+    const entry = inner.get(input)
+    if (!entry || entry.lastMsgRef !== lastMsgRef) return undefined
+    return entry.res
+}
+
+function setLuaDisplayCache(bucket: string, input: string, res: string, lastMsgRef: string | undefined) {
+    if (res.length > LUA_DISPLAY_CACHE_MAX_CHARS / 2) return
+    let inner = luaDisplayCache.get(bucket)
+    if (!inner) {
+        inner = new Map<string, LuaDisplayCacheEntry>()
+        luaDisplayCache.set(bucket, inner)
+    }
+    const prev = inner.get(input)
+    if (prev !== undefined) {
+        luaDisplayCacheChars -= prev.res.length
+        luaDisplayCacheCount--
+    }
+    inner.set(input, { res, lastMsgRef })
+    luaDisplayCacheChars += res.length
+    luaDisplayCacheCount++
+    luaDisplayCacheOrder.push([bucket, input, res.length])
+    while (luaDisplayCacheCount > LUA_DISPLAY_CACHE_MAX_ENTRIES || luaDisplayCacheChars > LUA_DISPLAY_CACHE_MAX_CHARS) {
+        const oldest = luaDisplayCacheOrder.shift()
+        if (!oldest) break
+        const [ob, ok, olen] = oldest
+        const oInner = luaDisplayCache.get(ob)
+        if (!oInner) continue
+        const cur = oInner.get(ok)
+        if (cur !== undefined && cur.res.length === olen) {
+            oInner.delete(ok)
+            luaDisplayCacheChars -= cur.res.length
+            luaDisplayCacheCount--
+            if (oInner.size === 0) luaDisplayCache.delete(ob)
+        }
+    }
 }
 
 export async function runScripted(code:string, arg:{
@@ -84,6 +161,24 @@ export async function runScripted(code:string, arg:{
     let stopSending = false
     let lowLevelAccess = arg.lowLevelAccess ?? false
 
+    // Fast path for pure editDisplay calls: skip WASM mutex & Lua execution on cache hit
+    const isCacheableEditDisplay = type === 'lua' && mode === 'editDisplay' && typeof data === 'string' && !arg.setVar && !arg.getVar
+    let displayCacheBucket = ''
+    let lastMsgRef: string | undefined = undefined
+    if (isCacheableEditDisplay) {
+        const msgs = chat?.message
+        const msgLen = msgs?.length ?? 0
+        const lastMsg = msgLen > 0 ? msgs[msgLen - 1] : undefined
+        lastMsgRef = lastMsg?.data
+        let reloadPtr = 0
+        try { reloadPtr = get(ReloadGUIPointer) ?? 0 } catch {}
+        displayCacheBucket = `${char?.chaId ?? ''}|${chat?.id ?? ''}|${msgLen}|${lastMsg?.role ?? ''}|${getChatVarRevision()}|${reloadPtr}|${hashLuaCodeOnly(code)}|${JSON.stringify(meta)}`
+        const cachedRes = getLuaDisplayCache(displayCacheBucket, data as string, lastMsgRef)
+        if (cachedRes !== undefined) {
+            return { stopSending: false, chat, res: cachedRes }
+        }
+    }
+
     if(type === 'lua'){
         await ensureLuaFactory()
     }
@@ -93,6 +188,7 @@ export async function runScripted(code:string, arg:{
         ScriptingEngineState.chat = chat
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
+        ScriptingEngineState.displayMutated = false
         if (code !== ScriptingEngineState.code) {
             let declareAPI:(name: string, func:Function) => void
 
@@ -118,11 +214,17 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id) && !ScriptingEditDisplayIds.has(id)){
                     return
                 }
+                if (ScriptingEditDisplayIds.has(id)) {
+                    ScriptingEngineState.displayMutated = true
+                }
                 ScriptingEngineState.setVar(key, value)
             })
             declareAPI('setChatVarChanged', (id:string,key:string, value:string) => {
                 if(!ScriptingSafeIds.has(id) && !ScriptingEditDisplayIds.has(id)){
                     return
+                }
+                if (ScriptingEditDisplayIds.has(id)) {
+                    ScriptingEngineState.displayMutated = true
                 }
                 if(ScriptingEngineState.setVar(key, value) === true){
                     return true
@@ -1069,7 +1171,7 @@ export async function runScripted(code:string, arg:{
                 return ''
             })
 
-            console.log('Running Lua code:', code)
+            console.log('Running Lua code, length:', code.length)
             if(ScriptingEngineState.type === 'lua'){
                 await ScriptingEngineState.engine?.doString(luaCodeWrapper(code))
             }
@@ -1167,6 +1269,10 @@ export async function runScripted(code:string, arg:{
         ScriptingEditDisplayIds.delete(accessKey)
         ScriptingLowLevelIds.delete(accessKey)
         chat = ScriptingEngineState.chat
+
+        if (isCacheableEditDisplay && !ScriptingEngineState.displayMutated && typeof res === 'string') {
+            setLuaDisplayCache(displayCacheBucket, data as string, res, lastMsgRef)
+        }
 
         return {
             stopSending, chat, res

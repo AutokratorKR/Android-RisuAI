@@ -82,7 +82,9 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 }
 
 let bestMatchCache = new Map<string, string>()
-let processScriptCache = new Map<string, string>()
+let processScriptCache = new Map<string, Map<string, string>>()
+let processScriptCacheOrder: [string, string, number][] = []
+let processScriptCacheCount = 0
 let processScriptCacheChars = 0
 const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = 300
 const PROCESS_SCRIPT_CACHE_MAX_CHARS = 16 * 1024 * 1024
@@ -158,8 +160,23 @@ function getScriptStaticHash(script: customscript): string {
     return hash
 }
 
-function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
-    let key = `${hashString128(data)}|${mode}|${chatID}|${cbsConditions.firstmsg ? 1 : 0}|${cbsConditions.chatRole ?? ''}`
+const preparedOutCache = new WeakMap<customscript, { rawOut: string; noEndNl: boolean; prepared: string }>()
+
+function getPreparedOutScript(script: customscript, noEndNl: boolean): string {
+    const cached = preparedOutCache.get(script)
+    if (cached && cached.rawOut === script.out && cached.noEndNl === noEndNl) {
+        return cached.prepared
+    }
+    let outScript = script.out.replaceAll("$n", "\n").replace(dreg, "$&")
+    if (outScript.endsWith('>') && !noEndNl) {
+        outScript += '\n'
+    }
+    preparedOutCache.set(script, { rawOut: script.out, noEndNl, prepared: outScript })
+    return outScript
+}
+
+function generateScriptCacheBucket(scripts: customscript[], mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
+    let key = `${mode}|${chatID}|${cbsConditions.firstmsg ? 1 : 0}|${cbsConditions.chatRole ?? ''}`
     for (const script of scripts) {
         if(script.type !== mode){
             continue
@@ -174,38 +191,51 @@ function generateScriptCacheKey(scripts: customscript[], data: string, mode: Scr
     return key
 }
 
-function cacheScript(hash:string, result:string){
-    const prev = processScriptCache.get(hash)
-    if (prev !== undefined) {
-        processScriptCacheChars -= prev.length
-        processScriptCache.delete(hash)
-    }
+function cacheScript(bucket:string, inputData:string, result:string){
     if (result.length > PROCESS_SCRIPT_CACHE_MAX_CHARS / 2) {
         return
     }
-    processScriptCache.set(hash, result)
+    let inner = processScriptCache.get(bucket)
+    if (!inner) {
+        inner = new Map<string, string>()
+        processScriptCache.set(bucket, inner)
+    }
+    const prev = inner.get(inputData)
+    if (prev !== undefined) {
+        processScriptCacheChars -= prev.length
+        processScriptCacheCount--
+    }
+    inner.set(inputData, result)
     processScriptCacheChars += result.length
+    processScriptCacheCount++
+    processScriptCacheOrder.push([bucket, inputData, result.length])
 
-    while (processScriptCache.size > PROCESS_SCRIPT_CACHE_MAX_ENTRIES || processScriptCacheChars > PROCESS_SCRIPT_CACHE_MAX_CHARS){
-        const oldestKey = processScriptCache.keys().next().value
-        if (oldestKey === undefined) break
-        const oldestVal = processScriptCache.get(oldestKey) ?? ''
-        processScriptCache.delete(oldestKey)
-        processScriptCacheChars -= oldestVal.length
+    while (processScriptCacheCount > PROCESS_SCRIPT_CACHE_MAX_ENTRIES || processScriptCacheChars > PROCESS_SCRIPT_CACHE_MAX_CHARS){
+        const oldest = processScriptCacheOrder.shift()
+        if (!oldest) break
+        const [ob, ok, olen] = oldest
+        const oInner = processScriptCache.get(ob)
+        if (!oInner) continue
+        const cur = oInner.get(ok)
+        if (cur !== undefined && cur.length === olen) {
+            oInner.delete(ok)
+            processScriptCacheChars -= cur.length
+            processScriptCacheCount--
+            if (oInner.size === 0) processScriptCache.delete(ob)
+        }
     }
 }
 
-function getScriptCache(hash:string){
-    const hit = processScriptCache.get(hash)
-    if (hit !== undefined) {
-        processScriptCache.delete(hash)
-        processScriptCache.set(hash, hit)
-    }
-    return hit
+function getScriptCache(bucket:string, inputData:string){
+    const inner = processScriptCache.get(bucket)
+    if (!inner) return undefined
+    return inner.get(inputData)
 }
 
 export function resetScriptCache(){
     processScriptCache = new Map()
+    processScriptCacheOrder = []
+    processScriptCacheCount = 0
     processScriptCacheChars = 0
 }
 
@@ -244,15 +274,16 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
     }
 
     data = risuChatParser(data, { chatID: chatID, cbsConditions })
+    const initialData = data
     const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
-    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
-    const cached = getScriptCache(hash)
-    if(cached){
+    const cacheBucket = generateScriptCacheBucket(scripts, mode, chatID, cbsConditions)
+    const cached = getScriptCache(cacheBucket, initialData)
+    if(cached !== undefined){
         return {data: cached, emoChanged: false}
     }
     
     if(scripts.length === 0 && !db.dynamicAssets){
-        cacheScript(hash, data)
+        cacheScript(cacheBucket, initialData, data)
         return {data, emoChanged}
     }
     function executeScript(pscript:pScript){
@@ -263,18 +294,20 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
         }
 
         if(script.type === mode){
+            const rawOut = script.out
+            const hasAtAction = rawOut.startsWith('@@')
+            const isMoveAction =
+                rawOut.startsWith('@@move_top') ||
+                rawOut.startsWith('@@move_bottom') ||
+                pscript.actions.includes('move_top') ||
+                pscript.actions.includes('move_bottom')
 
-            let outScript2 = script.out.replaceAll("$n", "\n")
-            let outScript = outScript2.replace(dreg, "$&")
             let flag = 'g'
             if(script.ableFlag){
                 flag = script.flag || 'g'
             }
-            if(outScript.startsWith('@@move_top') || outScript.startsWith('@@move_bottom') || pscript.actions.includes('move_top') || pscript.actions.includes('move_bottom')){
+            if(isMoveAction){
                 flag = flag.replace('g', '') //temperary fix
-            }
-            if(outScript.endsWith('>') && !pscript.actions.includes('no_end_nl')){
-                outScript += '\n'
             }
             //remove unsupported flag
             flag = flag.trim().replace(/[^dgimsuvy]/g, '')
@@ -292,8 +325,9 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
             }
 
             const reg = getCompiledRegex(input, flag)
-            if(outScript.startsWith('@@') || pscript.actions.length > 0){
+            if(hasAtAction || pscript.actions.length > 0){
                 if(reg.test(data)){
+                    const outScript = getPreparedOutScript(script, pscript.actions.includes('no_end_nl'))
                     if(outScript.startsWith('@@emo ')){
                         const emoName = script.out.substring(6).trim()
                         let charemotions = get(CharEmotion)
@@ -371,7 +405,8 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                     }
                 }
                 else{
-                    if((outScript.startsWith('@@repeat_back') || pscript.actions.includes('repeat_back'))  && chatID !== -1){
+                    if((rawOut.startsWith('@@repeat_back') || pscript.actions.includes('repeat_back'))  && chatID !== -1){
+                        const outScript = getPreparedOutScript(script, pscript.actions.includes('no_end_nl'))
                         const v = outScript.split(' ', 2)[1]
                         const selchar = db.characters[get(selectedCharID)]
                         const chat = selchar.chats[selchar.chatPage]
@@ -416,10 +451,14 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                 }
             }
             else{
-                const replaced = data.replace(reg, outScript)
-                //only re-run the CBS parser when the script actually changed the text
-                if(replaced !== data){
-                    data = risuChatParser(replaced, { chatID: chatID, cbsConditions })
+                if(reg.test(data)){
+                    reg.lastIndex = 0
+                    const outScript = getPreparedOutScript(script, pscript.actions.includes('no_end_nl'))
+                    const replaced = data.replace(reg, outScript)
+                    //only re-run the CBS parser when the script actually changed the text
+                    if(replaced !== data){
+                        data = risuChatParser(replaced, { chatID: chatID, cbsConditions })
+                    }
                 }
             }
         }
@@ -477,7 +516,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
     if(db.dynamicAssets && (char.type === 'simple' || char.type === 'character') && char.additionalAssets && char.additionalAssets.length > 0){
         if((!db.dynamicAssetsEditDisplay && mode === 'editdisplay')
             || mode === 'editinput' || mode === 'editprocess'){
-            cacheScript(hash, data)
+            cacheScript(cacheBucket, initialData, data)
             return {data, emoChanged}
         }
         const assetNames = char.additionalAssets.map((v) => v[0])
@@ -518,7 +557,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
         }
     }
 
-    cacheScript(hash, data)
+    cacheScript(cacheBucket, initialData, data)
 
     return {data, emoChanged}
 }
