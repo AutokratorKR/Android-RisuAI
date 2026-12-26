@@ -5,6 +5,8 @@ type HighlightInt = [HighLightRange, HighlightType]
 type HighlightIntRanged = [Range, HighlightType]
 
 let highLights = new Map<number, HighlightIntRanged[]>();
+const MAX_HIGHLIGHT_CHARS = 8000;
+const MAX_HIGHLIGHT_RANGES = 400;
 
 export const highlighter = (highlightDom:HTMLElement, id:number) => {
     try {
@@ -21,10 +23,18 @@ export const highlighter = (highlightDom:HTMLElement, id:number) => {
             let fullText = ''
             let pointer = 0
             while (currentNode) {
-                pointer += currentNode.textContent.length;
+                const chunk = currentNode.textContent ?? ''
+                pointer += chunk.length;
+                if (pointer > MAX_HIGHLIGHT_CHARS) {
+                    if (highLights.has(id)) {
+                        highLights.delete(id)
+                        runHighlight()
+                    }
+                    return
+                }
                 nodes.push(currentNode);
                 nodePointers.push(pointer);
-                fullText += currentNode.textContent;
+                fullText += chunk;
                 currentNode = walker.nextNode();
             }
 
@@ -34,9 +44,22 @@ export const highlighter = (highlightDom:HTMLElement, id:number) => {
             const ranges:HighlightIntRanged[] = []
             const parsed = simpleCBSHighlightParser(fullText)
 
+            const findNodeIndex = (offset: number): number => {
+                if (nodes.length === 1) return offset <= nodePointers[0] ? 0 : -1
+                let lo = 0
+                let hi = nodePointers.length - 1
+                while (lo < hi) {
+                    const mid = (lo + hi) >>> 1
+                    if (nodePointers[mid] < offset) lo = mid + 1
+                    else hi = mid
+                }
+                return nodePointers[lo] >= offset ? lo : -1
+            }
+
             const convertToDomRange = (start:number, end:number):Range[] => {
-                const startNodeIndex = nodePointers.findIndex((pointer) => pointer >= start);
-                const endNodeIndex = nodePointers.findIndex((pointer) => pointer >= end);
+                if (start < 0 || end <= start || end > pointer) return []
+                const startNodeIndex = findNodeIndex(start);
+                const endNodeIndex = findNodeIndex(end);
 
                 if (startNodeIndex === -1 || endNodeIndex === -1) {
                     return [];
@@ -47,8 +70,9 @@ export const highlighter = (highlightDom:HTMLElement, id:number) => {
 
                 if(startNode === endNode){
                     const range = new Range();
-                    range.setStart(startNode, start - (startNodeIndex > 0 ? nodePointers[startNodeIndex - 1] : 0));
-                    range.setEnd(endNode, end - (endNodeIndex > 0 ? nodePointers[endNodeIndex - 1] : 0));
+                    const base = startNodeIndex > 0 ? nodePointers[startNodeIndex - 1] : 0
+                    range.setStart(startNode, start - base);
+                    range.setEnd(endNode, end - base);
                     return [range];
                 }
                 else{
@@ -62,25 +86,29 @@ export const highlighter = (highlightDom:HTMLElement, id:number) => {
                 }
             }
             
-            for(let i=0;i<parsed.length;i++){
+            for(let i=0;i<parsed.length && ranges.length < MAX_HIGHLIGHT_RANGES;i++){
                 const rinit = parsed[i]
                 const r = rinit[0]
                 const domRange = convertToDomRange(r[0], r[1]);
                 for(const range of domRange){
                     ranges.push([range, rinit[1]]);
+                    if (ranges.length >= MAX_HIGHLIGHT_RANGES) break
                 }
             }
 
             for(const syntax of highlighterSyntax){
+                if (ranges.length >= MAX_HIGHLIGHT_RANGES) break
                 const regex = syntax.regex
+                regex.lastIndex = 0
                 let match:RegExpExecArray | null;
-                while ((match = regex.exec(fullText)) !== null) {
+                while ((match = regex.exec(fullText)) !== null && ranges.length < MAX_HIGHLIGHT_RANGES) {
                     const length = match[0].length;
                     const index = match.index;
                     const converted = convertToDomRange(index, index + length);
                     if (converted) {
                         for(const range of converted){
                             ranges.push([range, syntax.type]);
+                            if (ranges.length >= MAX_HIGHLIGHT_RANGES) break
                         }
                     }
                 }
@@ -95,7 +123,12 @@ export const highlighter = (highlightDom:HTMLElement, id:number) => {
     }
 }
 
+const ALL_HIGHLIGHT_KEYS: HighlightType[] = [
+    'decorator', 'deprecated', 'cbsnest0', 'cbsnest1', 'cbsnest2', 'cbsnest3', 'cbsnest4', 'cbsdisplay', 'comment'
+]
+
 const runHighlight = () => {
+    if (!CSS.highlights) return
     const formatedRanges:{[key:string]:Range[]} = {}
     for(const h of highLights){
         for(const range of h[1]){
@@ -107,11 +140,14 @@ const runHighlight = () => {
         }
     }
 
-    for(const key in formatedRanges){
-        const highlight = new Highlight(...formatedRanges[key]);
-        CSS.highlights.set(key, highlight);
+    for (const key of ALL_HIGHLIGHT_KEYS) {
+        const list = formatedRanges[key]
+        if (list && list.length > 0) {
+            CSS.highlights.set(key, new Highlight(...list));
+        } else {
+            CSS.highlights.delete(key);
+        }
     }
-
 }
 
 let highlightIds = 0
@@ -121,7 +157,9 @@ export const getNewHighlightId = () => {
 }
 
 export const removeHighlight = (id:number) => {
-    highLights.delete(id)
+    if (highLights.delete(id)) {
+        runHighlight()
+    }
 }
 
 const normalCBS = [
@@ -199,8 +237,8 @@ const highlighterSyntax = [
 function simpleCBSHighlightParser(text:string){
     let depth = 0
     let pointer = 0
-    let depthStarts = new Uint8Array(100)
-    let highlightMode = new Uint8Array(100)
+    let depthStarts = new Int32Array(128)
+    let highlightMode = new Uint8Array(128)
 
     const ranges:HighlightInt[] = []
     const excludesRanges:[number,number][] = []
@@ -299,7 +337,7 @@ function simpleCBSHighlightParser(text:string){
         const nextC = text[pointer + 1]
         if(c === '{' && nextC === '{'){
             checkHighlight()
-            depth++
+            if (depth < 126) depth++
             pointer++
             depthStarts[depth] = pointer + 1
             highlightMode[depth] = 0
@@ -310,7 +348,7 @@ function simpleCBSHighlightParser(text:string){
             else{
                 colorHighlight()
             }
-            depth--
+            if (depth > 0) depth--
             pointer++
             depthStarts[depth] = pointer
         }

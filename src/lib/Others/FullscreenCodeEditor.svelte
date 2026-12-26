@@ -51,9 +51,13 @@
     let searchInputEl: HTMLInputElement | null = $state(null);
 
     let viewportHeight = $state(400);
+    let scrollTop = $state(0);
     let codeViewportWidth = $state(300);
     let noWrapContentWidth = $state(300);
     let lastMeasuredWidth = 0;
+    let cachedFontSize = 0;
+    let cachedAsciiCharW = 7.8;
+    let cachedCjkCharW = 13;
 
     let lineHeightPx = $derived(Math.max(18, Math.round(fontSize * 1.55)));
     let lines = $derived(draft.split('\n'));
@@ -62,26 +66,104 @@
     // Exact visual row count per logical line when wordWrap is ON
     let wrappedRows = $state<number[]>([]);
     let measureRaf = 0;
+    let measureDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-    let totalVisualRows = $derived.by(() => {
-        if (!wordWrap) return lines.length;
-        if (wrappedRows.length === lines.length) {
-            let sum = 0;
-            for (let i = 0; i < wrappedRows.length; i++) sum += wrappedRows[i];
-            return Math.max(1, sum);
+    // Prefix sum of visual rows for O(log N) virtualized gutter/guide rendering
+    let rowPrefixSums = $derived.by(() => {
+        const len = lines.length;
+        const sums = new Int32Array(len + 1);
+        const hasWrap = wordWrap && wrappedRows.length === len;
+        let acc = 0;
+        for (let i = 0; i < len; i++) {
+            sums[i] = acc;
+            acc += hasWrap ? (wrappedRows[i] || 1) : 1;
         }
-        return lines.length;
+        sums[len] = acc;
+        return sums;
+    });
+
+    let totalVisualRows = $derived(Math.max(1, rowPrefixSums[lines.length] || lines.length));
+
+    // Virtualized visible line window so 3,000–15,000 line regex OUT scripts render only ~70 DOM nodes!
+    let visibleWindow = $derived.by(() => {
+        const len = lines.length;
+        if (len <= 250) {
+            return { start: 0, end: len, topSpacerPx: 0 };
+        }
+        const padRows = 25;
+        const firstRow = Math.max(0, Math.floor(scrollTop / lineHeightPx) - padRows);
+        const lastRow = Math.ceil((scrollTop + viewportHeight) / lineHeightPx) + padRows;
+
+        // Binary search first line whose end visual row > firstRow
+        let lo = 0;
+        let hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (rowPrefixSums[mid + 1] <= firstRow) lo = mid + 1;
+            else hi = mid;
+        }
+        const start = Math.min(lo, len);
+
+        lo = start;
+        hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (rowPrefixSums[mid] <= lastRow) lo = mid + 1;
+            else hi = mid;
+        }
+        const end = Math.min(len, Math.max(start + 1, lo));
+        return { start, end, topSpacerPx: rowPrefixSums[start] * lineHeightPx };
+    });
+
+    let visibleLineIndices = $derived.by(() => {
+        const arr: number[] = [];
+        for (let i = visibleWindow.start; i < visibleWindow.end; i++) arr.push(i);
+        return arr;
     });
 
     // Full height inside single scroll container (20px = py-2.5 top+bottom, +120px comfortable bottom breathing room)
     let contentHeightPx = $derived(Math.max(viewportHeight, totalVisualRows * lineHeightPx + 140));
 
-    function scheduleMeasureLayout() {
-        if (measureRaf) cancelAnimationFrame(measureRaf);
-        measureRaf = requestAnimationFrame(() => {
-            measureRaf = 0;
-            measureLayoutNow();
-        });
+    function scheduleMeasureLayout(debounceMs = 0) {
+        if (measureDebounceTimer) {
+            clearTimeout(measureDebounceTimer);
+            measureDebounceTimer = null;
+        }
+        const run = () => {
+            if (measureRaf) cancelAnimationFrame(measureRaf);
+            measureRaf = requestAnimationFrame(() => {
+                measureRaf = 0;
+                measureLayoutNow();
+            });
+        };
+        if (debounceMs > 0) {
+            measureDebounceTimer = setTimeout(() => {
+                measureDebounceTimer = null;
+                run();
+            }, debounceMs);
+        } else {
+            run();
+        }
+    }
+
+    function ensureMonospaceCharMetrics(computed: CSSStyleDeclaration) {
+        if (!mirrorEl || cachedFontSize === fontSize) return;
+        mirrorEl.style.fontFamily = computed.fontFamily;
+        mirrorEl.style.fontSize = computed.fontSize;
+        mirrorEl.style.fontWeight = computed.fontWeight;
+        mirrorEl.style.letterSpacing = computed.letterSpacing;
+        mirrorEl.style.wordSpacing = computed.wordSpacing;
+        mirrorEl.style.width = 'auto';
+        mirrorEl.style.whiteSpace = 'pre';
+        mirrorEl.innerHTML = '<span>0123456789</span><span>가나다라마바사아자차</span>';
+        const s0 = mirrorEl.children[0] as HTMLElement | undefined;
+        const s1 = mirrorEl.children[1] as HTMLElement | undefined;
+        const aW = s0 ? s0.getBoundingClientRect().width / 10 : fontSize * 0.6;
+        const cW = s1 ? s1.getBoundingClientRect().width / 10 : fontSize;
+        if (aW > 2) cachedAsciiCharW = aW;
+        if (cW > 2) cachedCjkCharW = cW;
+        cachedFontSize = fontSize;
+        mirrorEl.innerHTML = '';
     }
 
     function measureLayoutNow() {
@@ -95,6 +177,57 @@
         const computed = getComputedStyle(textareaEl);
         const padL = parseFloat(computed.paddingLeft) || 12;
         const padR = parseFloat(computed.paddingRight) || 12;
+        ensureMonospaceCharMetrics(computed);
+
+        const textLines = lines;
+
+        if (!wordWrap) {
+            wrappedRows = [];
+            let maxPx = 0;
+            const asciiW = cachedAsciiCharW;
+            const cjkW = cachedCjkCharW;
+            for (let i = 0; i < textLines.length; i++) {
+                const s = textLines[i];
+                // Fast upper-bound prune so short lines skip inner loop
+                if (s.length * cjkW <= maxPx) continue;
+                let w = 0;
+                for (let j = 0; j < s.length; j++) {
+                    const c = s.charCodeAt(j);
+                    w += c === 9 ? asciiW * 4 : c > 0x2e7f ? cjkW : asciiW;
+                }
+                if (w > maxPx) maxPx = w;
+            }
+            const measuredW = Math.ceil(maxPx) + padL + padR + 40;
+            noWrapContentWidth = Math.max(codeViewportWidth, measuredW);
+            return;
+        }
+
+        const innerW = Math.max(24, codeViewportWidth - padL - padR);
+        lastMeasuredWidth = innerW;
+
+        // For large scripts (> 15KB or > 400 lines), compute wrapped row counts in ~0.3ms pure math
+        // instead of creating thousands of mirror DOM nodes and triggering synchronous layout reflows!
+        if (draft.length > 15000 || textLines.length > 400) {
+            const rows = new Array<number>(textLines.length);
+            const asciiW = cachedAsciiCharW;
+            const cjkW = cachedCjkCharW;
+            const safeW = Math.max(asciiW * 4, innerW - 2);
+            for (let i = 0; i < textLines.length; i++) {
+                const s = textLines[i];
+                if (s.length === 0 || s.length * cjkW <= safeW) {
+                    rows[i] = 1;
+                    continue;
+                }
+                let w = 0;
+                for (let j = 0; j < s.length; j++) {
+                    const c = s.charCodeAt(j);
+                    w += c === 9 ? asciiW * 4 : c > 0x2e7f ? cjkW : asciiW;
+                }
+                rows[i] = Math.max(1, Math.ceil(w / safeW));
+            }
+            wrappedRows = rows;
+            return;
+        }
 
         mirrorEl.style.fontFamily = computed.fontFamily;
         mirrorEl.style.fontSize = computed.fontSize;
@@ -103,48 +236,6 @@
         mirrorEl.style.wordSpacing = computed.wordSpacing;
         mirrorEl.style.lineHeight = `${lineHeightPx}px`;
         mirrorEl.style.tabSize = computed.tabSize;
-
-        const textLines = draft.split('\n');
-
-        if (!wordWrap) {
-            wrappedRows = [];
-            // Measure longest line width in px so horizontal scroll fits all lines cleanly
-            let longestLine = '';
-            let longestScore = 0;
-            for (let i = 0; i < textLines.length; i++) {
-                const s = textLines[i];
-                // Quick heuristic weight (CJK counts ~2, tabs ~4) to pick candidate lines
-                if (s.length * 2 > longestScore) {
-                    let score = 0;
-                    for (let j = 0; j < s.length; j++) {
-                        const c = s.charCodeAt(j);
-                        score += c === 9 ? 4 : c > 0x2e7f ? 2 : 1;
-                    }
-                    if (score > longestScore) {
-                        longestScore = score;
-                        longestLine = s;
-                    }
-                }
-            }
-            mirrorEl.style.width = 'auto';
-            mirrorEl.style.whiteSpace = 'pre';
-            mirrorEl.innerHTML = '';
-            const span = document.createElement('span');
-            span.textContent = longestLine || ' ';
-            mirrorEl.appendChild(span);
-            const measuredW = Math.ceil(span.getBoundingClientRect().width) + padL + padR + 32;
-            noWrapContentWidth = Math.max(codeViewportWidth, measuredW);
-            return;
-        }
-
-        if (textLines.length > 6000) {
-            wrappedRows = [];
-            return;
-        }
-
-        const innerW = Math.max(24, codeViewportWidth - padL - padR);
-        lastMeasuredWidth = innerW;
-
         mirrorEl.style.width = `${innerW}px`;
         mirrorEl.style.whiteSpace = 'pre-wrap';
 
@@ -260,12 +351,11 @@
 
     function updateCursorInfo() {
         if (!textareaEl) return;
-        const pos = textareaEl.selectionStart ?? 0;
-        const before = draft.slice(0, pos);
+        const pos = Math.min(textareaEl.selectionStart ?? 0, draft.length);
         let line = 1;
         let lastNl = -1;
-        for (let i = 0; i < before.length; i++) {
-            if (before.charCodeAt(i) === 10) {
+        for (let i = 0; i < pos; i++) {
+            if (draft.charCodeAt(i) === 10) {
                 line++;
                 lastNl = i;
             }
@@ -456,6 +546,7 @@
     });
 
     onDestroy(() => {
+        if (measureDebounceTimer) clearTimeout(measureDebounceTimer);
         if (measureRaf) cancelAnimationFrame(measureRaf);
         resizeObserver?.disconnect();
         window.removeEventListener('keydown', handleGlobalKeydown);
@@ -465,7 +556,7 @@
         void draft;
         void wordWrap;
         void fontSize;
-        scheduleMeasureLayout();
+        scheduleMeasureLayout(draft.length > 15000 ? 160 : 0);
     });
 </script>
 
@@ -688,10 +779,13 @@
     <!-- SINGLE unified vertical scroll container so gutter, guides, highlights, and text scroll as ONE 100% locked layer -->
     <div
         bind:this={scrollContainerEl}
+        onscroll={(e) => {
+            scrollTop = e.currentTarget.scrollTop;
+        }}
         class="fs-editor-root flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative bg-darkbg"
     >
         <div class="flex items-stretch w-full" style:min-height="{contentHeightPx}px">
-            <!-- Line Number Gutter (scrolls natively with the exact same parent container — zero lag!) -->
+            <!-- Virtualized Line Number Gutter (scrolls natively with the exact same parent container — zero lag!) -->
             <div
                 class="fs-gutter select-none text-right border-r border-darkborderc bg-bgcolor/70 text-textcolor2 shrink-0 py-2.5 px-2"
                 style:font-size="{fontSize}px"
@@ -700,7 +794,10 @@
                 style:height="{contentHeightPx}px"
                 aria-hidden="true"
             >
-                {#each lines as _, i}
+                {#if visibleWindow.topSpacerPx > 0}
+                    <div style:height="{visibleWindow.topSpacerPx}px"></div>
+                {/if}
+                {#each visibleLineIndices as i (i)}
                     {@const rowCount = getVisualRowCount(i)}
                     <div
                         class="fs-gutter-line tabular-nums box-border border-b border-darkborderc/25"
@@ -729,12 +826,15 @@
                     style:height="{contentHeightPx}px"
                     style:width={wordWrap ? '100%' : `${noWrapContentWidth}px`}
                 >
-                    <!-- Horizontal Line Guides & Active Line Highlight -->
+                    <!-- Virtualized Horizontal Line Guides & Active Line Highlight -->
                     <div
                         class="pointer-events-none absolute inset-0 py-2.5 z-0"
                         aria-hidden="true"
                     >
-                        {#each lines as _, i}
+                        {#if visibleWindow.topSpacerPx > 0}
+                            <div style:height="{visibleWindow.topSpacerPx}px"></div>
+                        {/if}
+                        {#each visibleLineIndices as i (i)}
                             {@const rowCount = getVisualRowCount(i)}
                             <div
                                 class="w-full box-border border-b border-darkborderc/20"

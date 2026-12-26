@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onDestroy } from "svelte";
     import { CheckIcon, CopyIcon, DownloadIcon, EraserIcon, Maximize2Icon, XIcon } from "@lucide/svelte";
     import { openFullscreenEditor } from "src/ts/gui/fullscreenEditorStore.svelte";
     import { exportSingleRegex } from "src/ts/process/scripts";
@@ -82,6 +83,33 @@ interface Props {
 
     let open = $state(false)
     let copiedIn = $state(false)
+    let guiReloadTimer: ReturnType<typeof setTimeout> | null = null
+    let guiReloadPending = false
+
+    function scheduleGuiReload(delayMs = 500) {
+        guiReloadPending = true
+        if (guiReloadTimer) clearTimeout(guiReloadTimer)
+        guiReloadTimer = setTimeout(() => {
+            guiReloadTimer = null
+            guiReloadPending = false
+            $ReloadGUIPointer += 1
+        }, delayMs)
+    }
+
+    function flushGuiReload() {
+        if (guiReloadTimer) {
+            clearTimeout(guiReloadTimer)
+            guiReloadTimer = null
+        }
+        if (guiReloadPending) {
+            guiReloadPending = false
+            $ReloadGUIPointer += 1
+        }
+    }
+
+    onDestroy(() => {
+        flushGuiReload()
+    })
     async function copyRegexIn() {
         const text = value.in ?? ''
         try {
@@ -210,9 +238,20 @@ interface Props {
             </div>
             <TextInput size="sm" bind:value={value.in} />
             <span class="text-textcolor mt-6">OUT:</span>
-            <TextAreaInput highlight autocomplete="off" size="sm" editorTitle={`${value.comment || language.regexScript} (OUT)`} popupLanguage="html" bind:value={value.out} onInput={(e) => {
-                $ReloadGUIPointer += 1
-            }} />
+            <TextAreaInput
+                highlight
+                autocomplete="off"
+                size="sm"
+                editorTitle={`${value.comment || language.regexScript} (OUT)`}
+                popupLanguage="html"
+                bind:value={value.out}
+                onInput={() => {
+                    scheduleGuiReload(500)
+                }}
+                onchange={() => {
+                    flushGuiReload()
+                }}
+            />
             {#if value.ableFlag}
                 <!-- <span class="text-textcolor mt-6">FLAG:</span>
                 <TextInput size="sm" bind:value={value.flag} /> -->

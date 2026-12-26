@@ -56,7 +56,7 @@
             <button
                 type="button"
                 class="p-1 rounded bg-darkbg/90 border border-darkborderc/80 text-textcolor2 hover:text-red-400 hover:border-red-500/70 transition-colors disabled:opacity-35"
-                disabled={!value}
+                disabled={!localValue}
                 title="입력란 비우기"
                 aria-label="입력란 비우기"
                 onclick={clearFieldValue}
@@ -75,28 +75,35 @@
         </div>
     {/if}
     <div class="relative flex-1 min-h-0 w-full">
-    {#if !highlight || $disableHighlight}
+    {#if useNativeTextarea}
         <textarea
+            bind:this={textareaDom}
             class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto"
             class:px-4={padding}
             class:py-2={padding}
             {autocomplete}
+            spellcheck={enableSpellcheck}
+            autocorrect={enableSpellcheck ? 'on' : 'off'}
+            autocapitalize={enableSpellcheck ? 'sentences' : 'off'}
             {placeholder}
             id={id}
-            bind:value={value}
+            value={localValue}
             oncompositionstart={() => {
                 isComposing = true
             }}
-            oncompositionend={() => {
+            oncompositionend={(e) => {
                 isComposing = false
-                onInput()
+                handleTextareaInput(e.currentTarget.value)
             }}
-            oninput={() => {
-                if (isComposing) return
-                onInput()
+            oninput={(e) => {
+                handleTextareaInput(e.currentTarget.value)
+            }}
+            onblur={() => {
+                flushLocalValue(true)
             }}
             onchange={(e) => {
-                onInput()
+                localValue = e.currentTarget.value
+                flushLocalValue(true)
                 onchange(e)
             }}
             onkeydown={async (e) => {
@@ -109,7 +116,8 @@
                     && hotkeyMatches(DBState.db.hotkeys.find(hk => hk.action === 'popupEditor'), e, hotkeyModifierOptions)
                 ){
                     e.preventDefault()
-                    popUpEditorStore.value = value
+                    flushLocalValue(false)
+                    popUpEditorStore.value = localValue
                     popUpEditorStore.mode = 'default'
                     popUpEditorStore.language = popupLanguage
                     popUpEditorStore.open = true
@@ -119,15 +127,16 @@
                         await sleep(100)
                     }
 
-                    value = popUpEditorStore.value
-                    onInput()
+                    localValue = popUpEditorStore.value
+                    flushLocalValue(true)
                 }
             }}
 
             oncontextmenu={(e) => {
                 if(DBState.db.longPressToPopupEditor){
                     e.preventDefault()
-                    popUpEditorStore.value = value
+                    flushLocalValue(false)
+                    popUpEditorStore.value = localValue
                     popUpEditorStore.mode = 'default'
                     popUpEditorStore.language = popupLanguage
                     popUpEditorStore.open = true
@@ -135,8 +144,8 @@
                     //lazy wait
                     const checkInterval = setInterval(() => {
                         if(!popUpEditorStore.open){
-                            value = popUpEditorStore.value
-                            onInput()
+                            localValue = popUpEditorStore.value
+                            flushLocalValue(true)
                             clearInterval(checkInterval)
                         }
                     }, 100)
@@ -147,7 +156,54 @@
     <div
         class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto px-4 py-2 wrap-break-word whitespace-pre-wrap"
         contenteditable="true"
-        bind:textContent={value}
+        spellcheck="false"
+        bind:textContent={localValue}
+        onpaste={(e) => {
+            const pasted = e.clipboardData?.getData('text/plain')
+            if (typeof pasted !== 'string') return
+            e.preventDefault()
+            const sel = window.getSelection()
+            const cur = inputDom?.textContent ?? localValue ?? ''
+            let start = cur.length
+            let end = cur.length
+            if (sel && sel.rangeCount > 0 && inputDom?.contains(sel.anchorNode)) {
+                const range = sel.getRangeAt(0)
+                const pre = range.cloneRange()
+                pre.selectNodeContents(inputDom)
+                pre.setEnd(range.startContainer, range.startOffset)
+                start = pre.toString().length
+                end = start + range.toString().length
+            }
+            const nextVal = cur.slice(0, start) + pasted.replace(/\r\n?/g, '\n') + cur.slice(end)
+            const caretPos = start + pasted.replace(/\r\n?/g, '\n').length
+            if (nextVal.length > HIGHLIGHT_MAX_CHARS) {
+                localValue = nextVal
+                scheduleCommit(280)
+                requestAnimationFrame(() => {
+                    if (textareaDom) {
+                        textareaDom.focus()
+                        try { textareaDom.setSelectionRange(caretPos, caretPos) } catch {}
+                    }
+                })
+                return
+            }
+            localValue = nextVal
+            if (inputDom) {
+                inputDom.textContent = nextVal
+                try {
+                    const r = document.createRange()
+                    if (inputDom.firstChild) {
+                        const pos = Math.min(caretPos, inputDom.firstChild.textContent?.length ?? 0)
+                        r.setStart(inputDom.firstChild, pos)
+                        r.setEnd(inputDom.firstChild, pos)
+                        sel?.removeAllRanges()
+                        sel?.addRange(r)
+                    }
+                } catch {}
+            }
+            handleTextareaInput(nextVal)
+            scheduleHighlight()
+        }}
         oncompositionstart={() => {
             isComposing = true
             if (highlightTimer) {
@@ -157,22 +213,25 @@
         }}
         oncompositionend={() => {
             isComposing = false
-            onInput()
+            handleTextareaInput(inputDom?.textContent ?? localValue)
             scheduleHighlight()
         }}
         onkeydown={(e) => {
             handleKeyDown(e)
-            if (!isComposing) {
-                onInput()
-            }
         }}
         role="textbox"
         tabindex="0"
         oninput={() => {
             if (isComposing) return
+            handleTextareaInput(inputDom?.textContent ?? localValue)
             autoComplete()
+            scheduleHighlight()
+        }}
+        onblur={() => {
+            flushLocalValue(true)
         }}
         onchange={(e) => {
+            flushLocalValue(true)
             onchange(e)
         }}
         bind:this={inputDom}
@@ -240,13 +299,66 @@
         expandable = true
     }: Props = $props();
 
+    const HIGHLIGHT_MAX_CHARS = 8000;
     let copied = $state(false);
     let copyTimer: ReturnType<typeof setTimeout> | null = null;
+    let commitTimer: ReturnType<typeof setTimeout> | null = null;
+    // Unproxied local draft keeps typing/pasting/backspacing on 100KB–350KB regex OUT fields at 60 FPS
+    // without triggering reactive DBState deep-snapshots on every keystroke.
+    // svelte-ignore state_referenced_locally
+    let localValue = $state(value ?? '');
+    // svelte-ignore state_referenced_locally
+    let lastCommittedValue = value ?? '';
+    let textareaDom: HTMLTextAreaElement = $state();
+
+    let useNativeTextarea = $derived(!highlight || $disableHighlight || (localValue?.length ?? 0) > HIGHLIGHT_MAX_CHARS);
+    let enableSpellcheck = $derived(!highlight && popupLanguage === 'markdown' && (localValue?.length ?? 0) <= 6000);
+
+    function flushLocalValue(fireOnInput: boolean) {
+        if (commitTimer) {
+            clearTimeout(commitTimer);
+            commitTimer = null;
+        }
+        const next = (useNativeTextarea && textareaDom) ? textareaDom.value : (localValue ?? '');
+        if (localValue !== next) {
+            localValue = next;
+        }
+        const changed = next !== lastCommittedValue || next !== (value ?? '');
+        if (changed) {
+            lastCommittedValue = next;
+            value = next;
+        }
+        if (fireOnInput && changed) {
+            onInput();
+        }
+    }
+
+    function scheduleCommit(delayMs: number) {
+        if (commitTimer) {
+            clearTimeout(commitTimer);
+        }
+        commitTimer = setTimeout(() => {
+            commitTimer = null;
+            flushLocalValue(true);
+        }, delayMs);
+    }
+
+    function handleTextareaInput(nextVal: string) {
+        if (isComposing) return;
+        localValue = nextVal;
+        const len = nextVal.length;
+        if (len <= 2000) {
+            flushLocalValue(true);
+        } else {
+            scheduleCommit(len > 12000 ? 280 : 150);
+        }
+    }
 
     function notifyTextChanged() {
+        flushLocalValue(false);
         onInput();
         try {
-            const target = inputDom ?? (highlightDom?.querySelector('textarea') as HTMLTextAreaElement | null);
+            const target = textareaDom ?? inputDom ?? (highlightDom?.querySelector('textarea') as HTMLTextAreaElement | null);
             if (target) {
                 onchange({ currentTarget: target });
             }
@@ -256,7 +368,8 @@
     async function copyFieldValue(e: MouseEvent) {
         e.preventDefault();
         e.stopPropagation();
-        const text = value ?? '';
+        flushLocalValue(false);
+        const text = localValue ?? '';
         try {
             if (navigator.clipboard?.writeText) {
                 await navigator.clipboard.writeText(text);
@@ -283,9 +396,11 @@
     async function clearFieldValue(e: MouseEvent) {
         e.preventDefault();
         e.stopPropagation();
-        if (!value) return;
+        if (!localValue) return;
         const ok = await alertConfirm('이 입력란의 내용을 모두 지울까요?');
         if (!ok) return;
+        localValue = '';
+        lastCommittedValue = '';
         value = '';
         notifyTextChanged();
     }
@@ -293,11 +408,14 @@
     function openLargeEditor(e: MouseEvent) {
         e.preventDefault();
         e.stopPropagation();
+        flushLocalValue(false);
         openFullscreenEditor({
             title: editorTitle || placeholder || '전체화면 편집기',
-            value: value ?? '',
+            value: localValue ?? '',
             language: popupLanguage,
             onApply: (nextValue: string) => {
+                localValue = nextValue;
+                lastCommittedValue = nextValue;
                 value = nextValue;
                 notifyTextChanged();
             }
@@ -400,30 +518,39 @@
         autocompleteContents = []
     }
 
+    const onVisibilityFlush = () => {
+        if (document.visibilityState === 'hidden') {
+            flushLocalValue(false)
+        }
+    }
+
     onMount(() => {
-        if (inputDom && inputDom.textContent !== (value ?? '')) {
-            inputDom.textContent = value ?? ''
+        if (inputDom && inputDom.textContent !== (localValue ?? '')) {
+            inputDom.textContent = localValue ?? ''
         }
-        if (highlight && !$disableHighlight) {
-            highlighter(highlightDom, highlightId)
+        if (highlight && !$disableHighlight && !useNativeTextarea) {
+            scheduleHighlight()
         }
+        document.addEventListener('visibilitychange', onVisibilityFlush)
     })
 
     onDestroy(() => {
+        document.removeEventListener('visibilitychange', onVisibilityFlush)
+        flushLocalValue(false)
         if (highlightTimer) clearTimeout(highlightTimer)
         if (copyTimer) clearTimeout(copyTimer)
         removeHighlight(highlightId)
     })
 
     function scheduleHighlight() {
-        if (!highlight || $disableHighlight || !highlightDom || isComposing) return
+        if (!highlight || $disableHighlight || useNativeTextarea || !highlightDom || isComposing) return
         if (highlightTimer) {
             clearTimeout(highlightTimer)
         }
         // Debounce CBS syntax highlighting so Android typing & Korean IME never stall on TreeWalker/CSS.highlights rebuilds
         highlightTimer = setTimeout(() => {
             highlightTimer = null
-            if (!isComposing && highlightDom && highlight && !$disableHighlight) {
+            if (!isComposing && !useNativeTextarea && highlightDom && highlight && !$disableHighlight) {
                 highlighter(highlightDom, highlightId)
             }
         }, isMobile ? 240 : 120)
@@ -481,9 +608,25 @@
     }
         
     $effect(() => {
-        void value
+        const external = value ?? ''
+        if (external !== lastCommittedValue) {
+            if (commitTimer) {
+                clearTimeout(commitTimer)
+                commitTimer = null
+            }
+            localValue = external
+            lastCommittedValue = external
+        }
+    });
+
+    $effect(() => {
+        void localValue
         void highlightId
-        scheduleHighlight()
+        if (!useNativeTextarea) {
+            scheduleHighlight()
+        } else if (highlight) {
+            removeHighlight(highlightId)
+        }
     });
 
 </script>

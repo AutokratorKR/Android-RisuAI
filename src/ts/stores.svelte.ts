@@ -206,7 +206,19 @@ $effect.root(() => {
         }
     })
     $effect(() => {
-        $state.snapshot(DBState.db.modules)
+        // Track only the lightweight module fields moduleUpdate() actually consumes,
+        // avoiding multi-megabyte $state.snapshot(DBState.db.modules) deep-clones on every regex/lorebook edit.
+        const mods = DBState?.db?.modules
+        if (Array.isArray(mods)) {
+            void mods.length
+            for (let i = 0; i < mods.length; i++) {
+                const mod = mods[i]
+                if (!mod) continue
+                void mod.id
+                void mod.hideIcon
+                void mod.backgroundEmbedding
+            }
+        }
         DBState?.db?.enabledModules
         DBState?.db?.enabledModules?.length
         DBState?.db?.characters?.[selIdState.selId]?.chats?.[DBState?.db?.characters?.[selIdState.selId]?.chatPage]?.modules?.length
