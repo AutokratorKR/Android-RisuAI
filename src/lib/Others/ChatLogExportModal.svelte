@@ -2,7 +2,6 @@
     import { onDestroy, onMount } from 'svelte';
     import {
         CheckIcon,
-        CodeIcon,
         CopyIcon,
         DownloadIcon,
         EyeIcon,
@@ -31,9 +30,9 @@
         type LogExportOptions,
         type LogImageQuality,
         type LogTextSourceMode,
-        type MinimalLogLayout,
         type MinimalLogThemeId,
         type SplitHtmlPart,
+        type TurnFoldMode,
     } from 'src/ts/gui/chatLogExporter';
     import { chatLogExportStore, closeChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
 
@@ -54,41 +53,33 @@
         Boolean(firstMessage && firstMessage !== '{{none}}' && firstMessage !== '{{blank}}' && targetChar?.type !== 'group')
     );
 
-    // 4 clean minimalist tabs
     let activeTab = $state<'select' | 'style' | 'preview' | 'split'>('select');
-    let previewView = $state<'render' | 'source' | 'text'>('render');
+    let previewView = $state<'render' | 'text'>('render');
 
-    // Message selection helpers
     let rangeStart = $state(1);
     let rangeEnd = $state(Math.max(1, allMessages.length));
     let filterQuery = $state('');
 
-    // Minimalist style & HTML optimization options
-    let customTitle = $state(chatName || targetChar?.name || 'Chat Log');
-    let customSubtitle = $state('');
+    // Minimalist style & optimization options (NO chat name header; per-turn collapsible by default)
     let theme = $state<MinimalLogThemeId>('paper');
-    let layout = $state<MinimalLogLayout>('editorial');
+    let foldMode = $state<TurnFoldMode>('folded');
     let fontSizePx = $state(15);
     let lineHeight = $state(1.85);
-    let includeHeader = $state(true);
     let includeSpeakerNames = $state(true);
+    let includeTurnNumber = $state(true);
     let includeAvatars = $state(false);
     let includeImages = $state(true);
     let imageQuality = $state<LogImageQuality>('balanced');
     let highlightDialogue = $state(true);
     let highlightThoughts = $state(true);
-    let foldInDetails = $state(false);
-    let foldSummaryText = $state('');
     let textSourceMode = $state<LogTextSourceMode>('auto');
     let stripStatusBrackets = $state(true);
-    let applyRegexDisplay = $state(false);
     let splitMode = $state<HtmlSplitMode>('auto_60k');
     let imageWidthPx = $state(680);
     let pixelRatio = $state(1.5);
 
     // Preview state
     let previewFullHtml = $state('');
-    let previewInlineHtml = $state('');
     let previewText = $state('');
     let previewCharCount = $state(0);
     let previewSizeKb = $state(0);
@@ -190,25 +181,20 @@
         return {
             char: targetChar!,
             chatName,
-            title: customTitle,
-            subtitle: customSubtitle,
             messages: selectedExportItems,
             theme,
-            layout,
+            foldMode,
             fontSizePx,
             lineHeight,
-            includeHeader,
             includeSpeakerNames,
+            includeTurnNumber,
             includeAvatars,
             includeImages,
             imageQuality,
             highlightDialogue,
             highlightThoughts,
-            foldInDetails,
-            foldSummaryText,
             textSourceMode,
             stripStatusBrackets,
-            applyRegexDisplay,
             imageWidthPx,
             pixelRatio,
             onProgress,
@@ -218,24 +204,19 @@
     function currentConfigKey(): string {
         return [
             selectedExportItems.map((m) => m.index).join(','),
-            customTitle,
-            customSubtitle,
             theme,
-            layout,
+            foldMode,
             fontSizePx,
             lineHeight,
-            includeHeader ? 1 : 0,
             includeSpeakerNames ? 1 : 0,
+            includeTurnNumber ? 1 : 0,
             includeAvatars ? 1 : 0,
             includeImages ? 1 : 0,
             imageQuality,
             highlightDialogue ? 1 : 0,
             highlightThoughts ? 1 : 0,
-            foldInDetails ? 1 : 0,
-            foldSummaryText,
             textSourceMode,
             stripStatusBrackets ? 1 : 0,
-            applyRegexDisplay ? 1 : 0,
             splitMode,
         ].join('|');
     }
@@ -245,7 +226,6 @@
         const seq = ++previewSeq;
         if (selectedExportItems.length === 0) {
             previewFullHtml = '';
-            previewInlineHtml = '';
             previewText = '';
             previewCharCount = 0;
             previewSizeKb = 0;
@@ -267,7 +247,6 @@
                 const res = await buildHtmlLogPreview(buildOptions());
                 if (seq !== previewSeq) return;
                 previewFullHtml = res.fullHtml;
-                previewInlineHtml = res.inlineHtml;
                 previewCharCount = res.charCount;
                 previewSizeKb = res.sizeKb;
                 previewImageCount = res.imageCount;
@@ -323,17 +302,15 @@
         }
     });
 
-    async function handleCopyPart(part: SplitHtmlPart, mode: 'copy' | 'copy_code') {
+    async function handleCopyPart(part: SplitHtmlPart) {
         if (exportBusy) return;
         exportBusy = true;
         try {
-            await copySplitHtmlPart(part, mode, chatName);
+            await copySplitHtmlPart(part, targetChar?.name || 'RisuAI');
             const next = new Set(copiedPartNumbers);
             next.add(part.partNumber);
             copiedPartNumbers = next;
-            showToast(
-                `파트 ${part.partNumber}/${part.totalParts} ${mode === 'copy' ? 'HTML 서식' : 'HTML 소스'} 복사됨 (${part.charCount.toLocaleString()}자)`
-            );
+            showToast(`파트 ${part.partNumber}/${part.totalParts} HTML 복사됨 (${part.charCount.toLocaleString()}자)`);
         } catch (err) {
             alertError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -345,7 +322,7 @@
         if (exportBusy) return;
         exportBusy = true;
         try {
-            await saveSplitHtmlPart(part, chatName);
+            await saveSplitHtmlPart(part, targetChar?.name || 'risu_log');
             showToast(`파트 ${part.partNumber}/${part.totalParts} 저장 완료`);
         } catch (err) {
             alertError(err instanceof Error ? err.message : String(err));
@@ -355,7 +332,7 @@
     }
 
     async function runExport(
-        kind: 'txt_copy' | 'txt_save' | 'html_copy' | 'html_code' | 'html_save' | 'png_copy' | 'png_save'
+        kind: 'txt_copy' | 'txt_save' | 'html_copy' | 'html_save' | 'png_copy' | 'png_save'
     ) {
         if (!targetChar || exportBusy) return;
         if (selectedExportItems.length === 0) {
@@ -378,18 +355,17 @@
             } else if (kind === 'txt_save') {
                 await exportLogAsText(opts, 'save');
                 showToast('TXT 파일을 저장했습니다.');
-            } else if (kind === 'html_copy' || kind === 'html_code') {
-                const mode = kind === 'html_copy' ? 'copy' : 'copy_code';
-                const res = await exportLogAsHtml(opts, mode, splitMode);
+            } else if (kind === 'html_copy') {
+                const res = await exportLogAsHtml(opts, 'copy', splitMode);
                 const parts = res.parts ?? [];
                 splitParts = parts;
                 splitKey = currentConfigKey();
                 if (parts.length > 1) {
                     copiedPartNumbers = new Set([1]);
                     activeTab = 'split';
-                    showToast(`총 ${parts.length}개 파트로 자동 분할됨 · 파트 1 (${parts[0].charCount.toLocaleString()}자) 복사 완료`);
+                    showToast(`총 ${parts.length}개 파트로 분할됨 · 파트 1 (${parts[0].charCount.toLocaleString()}자) 복사 완료`);
                 } else if (parts.length === 1) {
-                    showToast(`${mode === 'copy' ? 'HTML 서식' : 'HTML 소스'} 복사 완료 (${parts[0].charCount.toLocaleString()}자)`);
+                    showToast(`HTML 복사 완료 (${parts[0].charCount.toLocaleString()}자)`);
                 }
             } else if (kind === 'html_save') {
                 await exportLogAsHtml(opts, 'save', 'none');
@@ -441,7 +417,7 @@
 </script>
 
 <div class="fixed inset-0 z-[10002] bg-neutral-950 text-neutral-100 flex flex-col">
-    <!-- Minimal Top Header -->
+    <!-- Minimal Header -->
     <div class="shrink-0 flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-neutral-800 bg-neutral-950">
         <div class="flex items-center gap-2 min-w-0">
             <span class="font-semibold text-sm tracking-tight text-neutral-100 truncate">로그 제조기</span>
@@ -503,7 +479,6 @@
     <!-- Main Body -->
     <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
         {#if activeTab === 'select'}
-            <!-- Quick Selection Controls -->
             <div class="shrink-0 px-3.5 py-2.5 border-b border-neutral-800/80 space-y-2 bg-neutral-900/40">
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
                     <button type="button" class="px-2.5 py-1 rounded-md border border-neutral-800 bg-neutral-900 hover:border-neutral-600 text-neutral-200" onclick={selectAll}>전체</button>
@@ -535,7 +510,6 @@
                 </div>
             </div>
 
-            <!-- Message Checklist -->
             <div class="flex-1 overflow-y-auto divide-y divide-neutral-900">
                 {#each filteredList as item (item.index)}
                     {@const checked = selectedIndices.has(item.index)}
@@ -562,30 +536,10 @@
             </div>
 
         {:else if activeTab === 'style'}
-            <!-- Minimalist Style & HTML Optimization Options -->
             <div class="flex-1 overflow-y-auto px-4 py-3.5 space-y-5 text-xs">
-                <!-- Title & Subtitle -->
-                <section class="space-y-2">
-                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">문서 정보</h3>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input
-                            type="text"
-                            bind:value={customTitle}
-                            placeholder="로그 제목"
-                            class="px-2.5 py-1.5 rounded-md bg-neutral-900 border border-neutral-800 text-neutral-100 focus:outline-none focus:border-neutral-600"
-                        />
-                        <input
-                            type="text"
-                            bind:value={customSubtitle}
-                            placeholder="부제목 (선택 · 비우면 자동)"
-                            class="px-2.5 py-1.5 rounded-md bg-neutral-900 border border-neutral-800 text-neutral-100 placeholder:text-neutral-600 focus:outline-none focus:border-neutral-600"
-                        />
-                    </div>
-                </section>
-
-                <!-- Theme & Layout -->
+                <!-- Theme & Turn Folding -->
                 <section class="space-y-2.5">
-                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">테마 · 레이아웃</h3>
+                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">테마 · 응답 접기</h3>
                     <div class="grid grid-cols-4 gap-2">
                         {#each themeList as item}
                             <button
@@ -599,22 +553,23 @@
                             </button>
                         {/each}
                     </div>
-                    <div class="grid grid-cols-2 gap-2">
-                        <button
-                            type="button"
-                            class="py-1.5 px-2.5 rounded-md border text-center transition-colors {layout === 'editorial' ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-300 border-neutral-800'}"
-                            onclick={() => { layout = 'editorial'; }}
-                        >
-                            심플 에디토리얼 (추천)
-                        </button>
-                        <button
-                            type="button"
-                            class="py-1.5 px-2.5 rounded-md border text-center transition-colors {layout === 'card' ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-300 border-neutral-800'}"
-                            onclick={() => { layout = 'card'; }}
-                        >
-                            미니멀 유저 카드
-                        </button>
+
+                    <div class="grid grid-cols-3 gap-1.5">
+                        {#each [
+                            { id: 'folded', label: '응답별 접기 (접힘)' },
+                            { id: 'open', label: '응답별 접기 (펼침)' },
+                            { id: 'flat', label: '접기 없이 나누기' },
+                        ] as fm}
+                            <button
+                                type="button"
+                                class="py-1.5 px-2 rounded-md border text-[11px] transition-colors {foldMode === fm.id ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-300 border-neutral-800'}"
+                                onclick={() => { foldMode = fm.id as TurnFoldMode; }}
+                            >
+                                {fm.label}
+                            </button>
+                        {/each}
                     </div>
+
                     <div class="grid grid-cols-2 gap-3 pt-1">
                         <label class="space-y-1">
                             <div class="flex justify-between text-neutral-400"><span>글자 크기</span><span class="text-neutral-200">{fontSizePx}px</span></div>
@@ -627,7 +582,7 @@
                     </div>
                 </section>
 
-                <!-- HTML Size & Character-Limit Optimization -->
+                <!-- HTML Size & Split -->
                 <section class="space-y-2.5">
                     <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">HTML 자수 최적화 · 분할</h3>
                     <div class="grid grid-cols-3 gap-1.5">
@@ -650,12 +605,10 @@
                     </div>
 
                     <div class="space-y-1.5 pt-1">
-                        <div class="flex items-center justify-between">
-                            <label class="flex items-center gap-2 text-neutral-200 cursor-pointer">
-                                <input type="checkbox" bind:checked={includeImages} class="accent-neutral-200" />
-                                <span>에셋 이미지 포함 (JPEG 압축 내장)</span>
-                            </label>
-                        </div>
+                        <label class="flex items-center gap-2 text-neutral-200 cursor-pointer">
+                            <input type="checkbox" bind:checked={includeImages} class="accent-neutral-200" />
+                            <span>에셋 이미지 포함 (자동 추출 · JPEG 압축)</span>
+                        </label>
                         {#if includeImages}
                             <div class="grid grid-cols-3 gap-1.5">
                                 {#each [
@@ -676,13 +629,13 @@
                     </div>
                 </section>
 
-                <!-- Elements & Content Filtering -->
+                <!-- Display & Cleanup Options -->
                 <section class="space-y-2">
-                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">표시 · 정제 옵션</h3>
+                    <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">표시 · 정제</h3>
                     <div class="grid grid-cols-2 gap-2">
                         <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer">
-                            <input type="checkbox" bind:checked={includeHeader} class="accent-neutral-200" />
-                            <span>상단 헤더 표시</span>
+                            <input type="checkbox" bind:checked={includeTurnNumber} class="accent-neutral-200" />
+                            <span>응답 번호 (01, 02)</span>
                         </label>
                         <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer">
                             <input type="checkbox" bind:checked={includeSpeakerNames} class="accent-neutral-200" />
@@ -704,24 +657,7 @@
                             <input type="checkbox" bind:checked={stripStatusBrackets} class="accent-neutral-200" />
                             <span>상태창·태그 정리</span>
                         </label>
-                        <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer">
-                            <input type="checkbox" bind:checked={foldInDetails} class="accent-neutral-200" />
-                            <span>접기(&lt;details&gt;)</span>
-                        </label>
-                        <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer">
-                            <input type="checkbox" bind:checked={applyRegexDisplay} class="accent-neutral-200" />
-                            <span>디스플레이 정규식</span>
-                        </label>
                     </div>
-
-                    {#if foldInDetails}
-                        <input
-                            type="text"
-                            bind:value={foldSummaryText}
-                            placeholder="접기 제목 (비우면 자동 생성)"
-                            class="w-full px-2.5 py-1.5 rounded-md bg-neutral-900 border border-neutral-800 text-neutral-100 placeholder:text-neutral-600"
-                        />
-                    {/if}
 
                     <div class="flex items-center justify-between pt-1">
                         <span class="text-neutral-400">본문 소스 (&lt;GigaTrans&gt;)</span>
@@ -743,14 +679,13 @@
                     </div>
 
                     <p class="text-[11px] text-neutral-500 leading-relaxed pt-1">
-                        • <code class="text-neutral-400">[LBDATA START]~[LBDATA END]</code> 및 <code class="text-neutral-400">&lt;Thoughts&gt;</code> 블록은 자동 제외됩니다.<br />
-                        • 불필요한 CSS·클래스·줄바꿈을 제거해 커뮤니티 글자 수 제한에 맞춘 초경량 HTML을 생성합니다.
+                        • 채팅 이름 헤더 없이 각 응답만 깔끔하게 분리·접기(<code>&lt;details&gt;</code>)로 출력됩니다.<br />
+                        • <code class="text-neutral-400">[LBDATA START]~[LBDATA END]</code> 및 <code class="text-neutral-400">&lt;Thoughts&gt;</code> 블록은 자동 제외됩니다.
                     </p>
                 </section>
             </div>
 
         {:else if activeTab === 'preview'}
-            <!-- Live Preview & Source Inspection -->
             <div class="shrink-0 px-3.5 py-2 border-b border-neutral-800 bg-neutral-900/40 flex items-center justify-between gap-2 text-xs">
                 <div class="flex items-center gap-1">
                     <button
@@ -758,14 +693,7 @@
                         class="px-2.5 py-1 rounded-md border {previewView === 'render' ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-400 border-neutral-800'}"
                         onclick={() => { previewView = 'render'; }}
                     >
-                        화면 보기
-                    </button>
-                    <button
-                        type="button"
-                        class="px-2.5 py-1 rounded-md border {previewView === 'source' ? 'bg-neutral-100 text-neutral-950 border-neutral-100 font-medium' : 'bg-neutral-900 text-neutral-400 border-neutral-800'}"
-                        onclick={() => { previewView = 'source'; }}
-                    >
-                        HTML 소스
+                        HTML 미리보기
                     </button>
                     <button
                         type="button"
@@ -776,8 +704,8 @@
                     </button>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] text-neutral-400">
-                    {#if previewView !== 'text' && previewImageCount > 0}
-                        <span>이미지 {previewImageCount}</span>
+                    {#if previewView === 'render'}
+                        <span>에셋 이미지 {previewImageCount}장</span>
                     {/if}
                     <button
                         type="button"
@@ -807,12 +735,6 @@
                         class="w-full h-full border-0 bg-white"
                         sandbox="allow-same-origin"
                     ></iframe>
-                {:else if previewView === 'source'}
-                    <textarea
-                        readonly
-                        value={previewInlineHtml}
-                        class="w-full h-full p-3.5 bg-neutral-950 text-neutral-300 font-mono text-[11px] leading-relaxed resize-none focus:outline-none"
-                    ></textarea>
                 {:else}
                     <textarea
                         readonly
@@ -823,7 +745,6 @@
             </div>
 
         {:else}
-            <!-- Split Parts Tab -->
             <div class="shrink-0 px-3.5 py-2 border-b border-neutral-800 bg-neutral-900/40 flex items-center justify-between text-xs">
                 <span class="text-neutral-400">
                     총 <strong class="text-neutral-100">{splitParts.length}</strong>개 파트
@@ -863,24 +784,15 @@
                                     type="button"
                                     disabled={exportBusy}
                                     class="flex-1 py-1.5 px-2 rounded-md bg-neutral-100 text-neutral-950 font-medium hover:bg-white disabled:opacity-40 flex items-center justify-center gap-1"
-                                    onclick={() => void handleCopyPart(part, 'copy')}
+                                    onclick={() => void handleCopyPart(part)}
                                 >
                                     <CopyIcon size={12} />
-                                    <span>서식 복사</span>
+                                    <span>HTML 복사</span>
                                 </button>
                                 <button
                                     type="button"
                                     disabled={exportBusy}
-                                    class="flex-1 py-1.5 px-2 rounded-md border border-neutral-700 bg-neutral-950 text-neutral-200 hover:border-neutral-500 disabled:opacity-40 flex items-center justify-center gap-1"
-                                    onclick={() => void handleCopyPart(part, 'copy_code')}
-                                >
-                                    <CodeIcon size={12} />
-                                    <span>소스 복사</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    disabled={exportBusy}
-                                    class="py-1.5 px-2.5 rounded-md border border-neutral-800 bg-neutral-950 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 flex items-center justify-center gap-1"
+                                    class="py-1.5 px-3 rounded-md border border-neutral-800 bg-neutral-950 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 flex items-center justify-center gap-1"
                                     onclick={() => void handleSavePart(part)}
                                 >
                                     <DownloadIcon size={12} />
@@ -913,13 +825,13 @@
         </div>
     {/if}
 
-    <!-- Clean Minimal Bottom Action Bar -->
+    <!-- Unified Clean Bottom Action Bar -->
     <div class="shrink-0 px-3.5 py-2.5 border-t border-neutral-800 bg-neutral-950 space-y-1.5">
-        <div class="grid grid-cols-3 gap-1.5 text-xs">
+        <div class="grid grid-cols-2 gap-1.5 text-xs">
             <button
                 type="button"
                 disabled={exportBusy || selectedExportItems.length === 0}
-                class="py-2 px-2 rounded-md bg-neutral-100 text-neutral-950 font-semibold hover:bg-white disabled:opacity-40 flex items-center justify-center gap-1.5"
+                class="py-2 px-3 rounded-md bg-neutral-100 text-neutral-950 font-semibold hover:bg-white disabled:opacity-40 flex items-center justify-center gap-1.5"
                 onclick={() => void runExport('html_copy')}
             >
                 <CopyIcon size={13} />
@@ -928,16 +840,7 @@
             <button
                 type="button"
                 disabled={exportBusy || selectedExportItems.length === 0}
-                class="py-2 px-2 rounded-md border border-neutral-700 bg-neutral-900 text-neutral-100 font-medium hover:border-neutral-500 disabled:opacity-40 flex items-center justify-center gap-1.5"
-                onclick={() => void runExport('html_code')}
-            >
-                <CodeIcon size={13} />
-                <span>HTML 소스</span>
-            </button>
-            <button
-                type="button"
-                disabled={exportBusy || selectedExportItems.length === 0}
-                class="py-2 px-2 rounded-md border border-neutral-800 bg-neutral-900 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 flex items-center justify-center gap-1.5"
+                class="py-2 px-3 rounded-md border border-neutral-700 bg-neutral-900 text-neutral-100 font-medium hover:border-neutral-500 disabled:opacity-40 flex items-center justify-center gap-1.5"
                 onclick={() => void runExport('html_save')}
             >
                 <DownloadIcon size={13} />

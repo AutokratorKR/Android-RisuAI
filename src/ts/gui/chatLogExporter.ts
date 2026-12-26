@@ -1,10 +1,11 @@
 import { toCanvas } from 'html-to-image';
-import type { character, groupChat } from '../storage/database.svelte';
-import { getDistance, ParseMarkdown, resetAssetsCache, type CbsConditions } from '../parser/parser.svelte';
+import { DBState } from '../stores.svelte';
+import type { character, customscript, groupChat } from '../storage/database.svelte';
+import { getDistance, resetAssetsCache, type CbsConditions } from '../parser/parser.svelte';
 import { risuChatParser } from '../process/scripts';
 import { downloadFile, readImage } from '../globalApi.svelte';
 import { getInlayAsset } from '../process/files/inlays';
-import { getModuleAssets } from '../process/modules';
+import { getModuleAssets, getModuleRegexScripts } from '../process/modules';
 import { getUserIcon, getUserName } from '../util';
 import { getRisuNativePlugin, uint8ToBase64 } from '../capacitorBridge';
 
@@ -17,7 +18,7 @@ export interface LogExportMessageItem {
 }
 
 export type MinimalLogThemeId = 'paper' | 'ink' | 'warm' | 'slate';
-export type MinimalLogLayout = 'editorial' | 'card';
+export type TurnFoldMode = 'folded' | 'open' | 'flat';
 export type LogImageQuality = 'compact' | 'balanced' | 'high';
 export type LogTextSourceMode = 'auto' | 'original' | 'gigatrans';
 export type HtmlSplitMode = 'auto_60k' | 'auto_100k' | '1' | '5' | '10' | 'none';
@@ -26,13 +27,14 @@ export interface MinimalLogThemePalette {
     id: MinimalLogThemeId;
     label: string;
     bg: string;
+    cardBg: string;
+    userBg: string;
     text: string;
     dialogue: string;
     thought: string;
     muted: string;
     rule: string;
     accent: string;
-    userTint: string;
     quoteBorder: string;
 }
 
@@ -41,79 +43,77 @@ export const MINIMAL_LOG_THEMES: Record<MinimalLogThemeId, MinimalLogThemePalett
         id: 'paper',
         label: '페이퍼',
         bg: '#fafaf9',
+        cardBg: '#fff',
+        userBg: '#f4f3f0',
         text: '#262626',
         dialogue: '#111',
         thought: '#737373',
         muted: '#8a8a8a',
-        rule: '#e5e5e5',
+        rule: '#e6e5e2',
         accent: '#404040',
-        userTint: '#f2f1ee',
         quoteBorder: '#d4d4d4',
     },
     ink: {
         id: 'ink',
         label: '잉크 다크',
         bg: '#141416',
+        cardBg: '#19191d',
+        userBg: '#202026',
         text: '#d4d4d8',
         dialogue: '#fafafa',
         thought: '#8e8e96',
         muted: '#71717a',
-        rule: '#27272a',
+        rule: '#2a2a30',
         accent: '#a1a1aa',
-        userTint: '#1d1d21',
         quoteBorder: '#3f3f46',
     },
     warm: {
         id: 'warm',
         label: '아이보리',
         bg: '#f7f4ee',
+        cardBg: '#fbf9f5',
+        userBg: '#f0ebe1',
         text: '#2e2a25',
         dialogue: '#171411',
         thought: '#7a7267',
         muted: '#8c8377',
         rule: '#e6dfd3',
         accent: '#5c5246',
-        userTint: '#efeae0',
         quoteBorder: '#d5cbb9',
     },
     slate: {
         id: 'slate',
         label: '미스트',
-        bg: '#f5f7fa',
+        bg: '#f4f6f9',
+        cardBg: '#fff',
+        userBg: '#ebf0f6',
         text: '#334155',
         dialogue: '#0f172a',
         thought: '#64748b',
         muted: '#94a3b8',
         rule: '#e2e8f0',
         accent: '#475569',
-        userTint: '#ebf0f5',
         quoteBorder: '#cbd5e1',
     },
 };
 
 export interface LogExportOptions {
     char: character | groupChat;
-    chatName: string;
-    title?: string;
-    subtitle?: string;
+    chatName?: string; // used ONLY for download file names, NEVER rendered inside log content
     messages: LogExportMessageItem[];
     theme?: MinimalLogThemeId;
-    layout?: MinimalLogLayout;
+    foldMode?: TurnFoldMode;
     fontSizePx?: number;
     lineHeight?: number;
-    includeHeader?: boolean;
     includeSpeakerNames?: boolean;
+    includeTurnNumber?: boolean;
     includeAvatars?: boolean;
     includeImages?: boolean;
     imageQuality?: LogImageQuality;
     highlightDialogue?: boolean;
     highlightThoughts?: boolean;
-    foldInDetails?: boolean;
-    foldSummaryText?: string;
     textSourceMode?: LogTextSourceMode;
-    applyRegexDisplay?: boolean;
     stripStatusBrackets?: boolean;
-    stripHtmlForText?: boolean;
     imageWidthPx?: number;
     pixelRatio?: number;
     onProgress?: (percent: number, label: string) => void;
@@ -126,7 +126,6 @@ export interface SplitHtmlPart {
     startTurnLabel: string;
     endTurnLabel: string;
     inlineHtml: string;
-    clipboardHtml: string;
     fullHtml: string;
     plainTextFallback: string;
     charCount: number;
@@ -141,7 +140,6 @@ export interface CopyClipboardResult {
 export interface HtmlPreviewResult {
     fullHtml: string;
     inlineHtml: string;
-    clipboardHtml: string;
     charCount: number;
     sizeKb: number;
     rawTextChars: number;
@@ -150,19 +148,16 @@ export interface HtmlPreviewResult {
 
 const FONT_STACK = `-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif`;
 
-const IMAGE_QUALITY_PRESETS: Record<LogImageQuality, { maxWidth: number; quality: number; label: string }> = {
-    compact: { maxWidth: 360, quality: 0.58, label: '초경량 (360px)' },
-    balanced: { maxWidth: 480, quality: 0.72, label: '균형 (480px)' },
-    high: { maxWidth: 720, quality: 0.84, label: '고화질 (720px)' },
+const IMAGE_QUALITY_PRESETS: Record<LogImageQuality, { maxWidth: number; quality: number }> = {
+    compact: { maxWidth: 360, quality: 0.58 },
+    balanced: { maxWidth: 480, quality: 0.74 },
+    high: { maxWidth: 720, quality: 0.85 },
 };
 
 // ---------------------------------------------------------------------------
-// Text & Block Sanitization / Filtering
+// Text Filtering & HTML Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Strips non-narrative metadata blocks ([LBDATA START]...[LBDATA END], CoT thoughts, HTML comments).
- */
 export function stripExcludedLogBlocks(text: string): string {
     if (!text) return '';
     return text
@@ -187,9 +182,7 @@ function selectTextSource(raw: string, mode: LogTextSourceMode): string {
             if (cleaned) blocks.push(cleaned);
             return '';
         });
-        if (blocks.length > 0) {
-            return blocks.join('\n\n');
-        }
+        if (blocks.length > 0) return blocks.join('\n\n');
     }
     return raw.replace(/<\/?GigaTrans>/gi, '');
 }
@@ -241,8 +234,132 @@ function sanitizeFileName(name: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Asset Image Detection, Resolution & Compression
+// Comprehensive Asset Index & Resolution (Direct + Regex + Emotion + Inlay)
 // ---------------------------------------------------------------------------
+
+interface AssetLookupIndex {
+    exact: Map<string, string>;
+    noExt: Map<string, string>;
+    normalized: Map<string, string>;
+    entries: { lower: string; noExt: string; path: string }[];
+    imageRegexes: customscript[];
+}
+
+function normalizeAssetKey(s: string): string {
+    return s.toLowerCase().replace(/\.[a-z0-9]{2,5}$/, '').replace(/[\s\-_]+/g, '');
+}
+
+function isUiChromeAssetName(name: string): boolean {
+    const l = name.toLowerCase();
+    return (
+        l.startsWith('asset_status_') ||
+        l.startsWith('asset_header_') ||
+        l.startsWith('asset_season_') ||
+        l.startsWith('asset_icon_') ||
+        l.startsWith('ui_')
+    );
+}
+
+function buildAssetLookupIndex(char?: character | groupChat): AssetLookupIndex {
+    const exact = new Map<string, string>();
+    const noExt = new Map<string, string>();
+    const normalized = new Map<string, string>();
+    const entries: { lower: string; noExt: string; path: string }[] = [];
+
+    const addEntry = (rawName: string, path: string) => {
+        if (!rawName || !path) return;
+        const lower = rawName.trim().toLowerCase();
+        if (!lower) return;
+        const stripped = lower.replace(/\.[a-z0-9]{2,5}$/, '');
+        const norm = normalizeAssetKey(lower);
+        if (!exact.has(lower)) exact.set(lower, path);
+        if (stripped && !noExt.has(stripped)) noExt.set(stripped, path);
+        if (norm && !normalized.has(norm)) normalized.set(norm, path);
+        entries.push({ lower, noExt: stripped, path });
+    };
+
+    if (char && char.type !== 'group') {
+        for (const a of char.additionalAssets ?? []) {
+            if (a && a[0] && a[1]) addEntry(a[0], a[1]);
+        }
+        for (const a of char.emotionImages ?? []) {
+            if (a && a[0] && a[1]) addEntry(a[0], a[1]);
+        }
+    }
+    for (const a of getModuleAssets()) {
+        if (a && a[0] && a[1]) addEntry(a[0], a[1]);
+    }
+
+    // Collect editdisplay regexes that convert custom tags into image/asset output
+    // while strictly skipping giant UI panels / status bars / preset overlays.
+    const allScripts: customscript[] = [
+        ...(DBState.db?.presetRegex ?? []),
+        ...(char && char.type !== 'group' ? (char.customscript ?? []) : []),
+        ...getModuleRegexScripts(),
+    ];
+    const imageRegexes = allScripts.filter((s) => {
+        if (!s || s.type !== 'editdisplay' || !s.in || !s.out) return false;
+        if (s.out.length > 15000) return false; // skip giant UI panels / preset screens
+        const lowerOut = s.out.toLowerCase();
+        if (
+            lowerOut.includes('status-tablet') ||
+            lowerOut.includes('ps-root') ||
+            lowerOut.includes('panel-page') ||
+            lowerOut.includes('skill-check') ||
+            lowerOut.includes('dice-board')
+        ) {
+            return false;
+        }
+        return /\{\{(?:img|image|asset|raw|emotion|bg)::|<img\b|background-image\s*:/i.test(s.out);
+    });
+
+    return { exact, noExt, normalized, entries, imageRegexes };
+}
+
+function lookupInIndex(rawName: string, index: AssetLookupIndex): string | null {
+    if (!rawName || rawName.length > 240 || rawName.includes('://') || rawName.startsWith('data:')) {
+        return null;
+    }
+    const cleaned = decodeURIComponentSafe(rawName).trim().toLowerCase();
+    if (!cleaned || cleaned === 'none' || cleaned === 'null') return null;
+
+    const exactHit = index.exact.get(cleaned);
+    if (exactHit) return exactHit;
+
+    const stripped = cleaned.replace(/\.[a-z0-9]{2,5}$/, '');
+    const noExtHit = index.noExt.get(stripped);
+    if (noExtHit) return noExtHit;
+
+    const normHit = index.normalized.get(normalizeAssetKey(cleaned));
+    if (normHit) return normHit;
+
+    // Prefix match (e.g. "Renee_Nun_smoking" -> "renee_nun_smoking_1.webp")
+    for (const e of index.entries) {
+        if (e.noExt.startsWith(stripped + '_') || e.noExt.startsWith(stripped + '-')) {
+            return e.path;
+        }
+    }
+
+    // Fuzzy edit distance match
+    if (stripped.length >= 3) {
+        const prefix = stripped.split(/[_\-\s]/)[0] || stripped.slice(0, 3);
+        let bestDist = 1000;
+        let bestPath: string | null = null;
+        for (const e of index.entries) {
+            if (prefix.length >= 3 && !e.noExt.startsWith(prefix)) continue;
+            const d = getDistance(stripped, e.noExt);
+            if (d < bestDist) {
+                bestDist = d;
+                bestPath = e.path;
+            }
+        }
+        if (bestPath && bestDist <= Math.max(2, Math.floor(stripped.length * 0.3))) {
+            return bestPath;
+        }
+    }
+
+    return null;
+}
 
 function detectMimeFromBytesStrict(bytes: Uint8Array): string | null {
     if (bytes.length >= 12) {
@@ -323,81 +440,26 @@ function decodeURIComponentSafe(s: string): string {
     }
 }
 
-function lookupCharacterAssetPath(rawName: string, char?: character | groupChat): string | null {
-    if (!rawName || rawName.length > 240 || rawName.includes('://') || rawName.startsWith('data:')) {
-        return null;
-    }
-    const cleaned = decodeURIComponentSafe(rawName).trim().toLowerCase();
-    if (!cleaned) return null;
-    const cleanedNoExt = cleaned.replace(/\.[a-z0-9]{2,5}$/, '');
-
-    const pool: [string, string][] = [];
-    for (const a of getModuleAssets()) {
-        if (a && a[0] && a[1]) pool.push([a[0], a[1]]);
-    }
-    if (char && char.type !== 'group') {
-        for (const a of char.additionalAssets ?? []) {
-            if (a && a[0] && a[1]) pool.push([a[0], a[1]]);
-        }
-        for (const a of char.emotionImages ?? []) {
-            if (a && a[0] && a[1]) pool.push([a[0], a[1]]);
-        }
-    }
-    if (pool.length === 0) return null;
-
-    // 1. Exact match (with or without extension)
-    for (const [name, path] of pool) {
-        const lower = name.toLowerCase();
-        if (lower === cleaned || lower.replace(/\.[a-z0-9]{2,5}$/, '') === cleanedNoExt) {
-            return path;
-        }
-    }
-    // 2. Fuzzy prefix match
-    if (cleaned.length >= 3) {
-        const dotIdx = cleaned.lastIndexOf('.');
-        const prefix = dotIdx > 0 ? cleaned.substring(0, dotIdx) : '';
-        let bestDist = 1000;
-        let bestPath: string | null = null;
-        for (const [name, path] of pool) {
-            const lower = name.toLowerCase();
-            if (prefix && !lower.startsWith(prefix)) continue;
-            const d = getDistance(cleaned, lower);
-            if (d < bestDist) {
-                bestDist = d;
-                bestPath = path;
-            }
-        }
-        if (bestPath && bestDist <= Math.max(3, Math.floor(cleaned.length * 0.35))) {
-            return bestPath;
-        }
-    }
-    return null;
-}
-
-async function resolveUrlToDataUrl(
+async function resolveAssetCandidateToDataUrl(
     rawUrl: string,
-    char: character | groupChat | undefined,
+    index: AssetLookupIndex,
     cache: Map<string, string>
 ): Promise<string | null> {
     if (!rawUrl) return null;
-    const trimmed = rawUrl.trim();
+    const trimmed = rawUrl.trim().replace(/^["']|["']$/g, '');
     if (!trimmed) return null;
     if (trimmed.startsWith('data:image/')) return trimmed;
-
-    const cacheKey = char ? `${char.chaId ?? ''}::${trimmed}` : trimmed;
-    if (cache.has(cacheKey)) return cache.get(cacheKey)!;
     if (cache.has(trimmed)) return cache.get(trimmed)!;
 
-    // 1. Inlay ID directly (from {{inlay::id}})
+    // 1. Inlay ID
     if (trimmed.startsWith('inlay://')) {
         try {
-            const inlayId = trimmed.slice('inlay://'.length);
-            const inlay = await getInlayAsset(inlayId);
+            const inlay = await getInlayAsset(trimmed.slice('inlay://'.length));
             if (inlay?.data) {
                 const du = inlay.data.startsWith('data:')
                     ? inlay.data
                     : `data:${inlay.type === 'image' ? 'image/png' : 'application/octet-stream'};base64,${inlay.data}`;
-                cache.set(cacheKey, du);
+                cache.set(trimmed, du);
                 return du;
             }
         } catch {}
@@ -449,7 +511,7 @@ async function resolveUrlToDataUrl(
         }
     }
 
-    // 3. Direct asset path (assets/...)
+    // 3. Direct storage path (assets/...)
     if (trimmed.startsWith('assets/') || trimmed.startsWith('assets\\')) {
         try {
             const imgBytes = await readImage(trimmed);
@@ -461,20 +523,21 @@ async function resolveUrlToDataUrl(
         } catch {}
     }
 
-    // 4. Composite pipe syntax (e.g. "Renee_Nun_smoking|Monastery_Office_1|None") or bare asset name
+    // 4. Bare asset name or pipe-delimited composite tag (e.g. "Renee_Nun_smoking|Monastery_Office_1|None")
     if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://') && !trimmed.startsWith('blob:') && !trimmed.startsWith('/')) {
-        const pipeCandidates = trimmed.includes('|')
+        const candidates = trimmed.includes('|')
             ? trimmed.split('|').map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== 'none')
             : [trimmed];
 
-        for (const cand of pipeCandidates) {
-            const matchedPath = lookupCharacterAssetPath(cand, char);
+        for (const cand of candidates) {
+            if (isUiChromeAssetName(cand)) continue;
+            const matchedPath = lookupInIndex(cand, index);
             if (matchedPath) {
                 try {
                     const imgBytes = await readImage(matchedPath);
                     if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
                         const du = bytesToDataUrl(imgBytes, undefined, matchedPath);
-                        cache.set(cacheKey, du);
+                        cache.set(trimmed, du);
                         return du;
                     }
                 } catch {}
@@ -484,13 +547,13 @@ async function resolveUrlToDataUrl(
             const imgBytes = await readImage(trimmed);
             if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
                 const du = bytesToDataUrl(imgBytes, undefined, trimmed);
-                cache.set(cacheKey, du);
+                cache.set(trimmed, du);
                 return du;
             }
         } catch {}
     }
 
-    // 5. External http(s) / blob URL
+    // 5. External http(s) or blob URL
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('blob:')) {
         try {
             const resp = await fetch(trimmed);
@@ -510,9 +573,42 @@ async function resolveUrlToDataUrl(
 }
 
 /**
- * Compresses any image data URL to a compact JPEG (or tiny square JPEG for avatars) via <canvas>.
- * Guarantees universal compatibility (no WebP/AVIF issues in rich editors) and minimal character count.
+ * Extracts image asset names produced by a custom image-display regex match (e.g. [IMG:smile],
+ * <img src="Char|Bg|Fx">, <scene:forest>, etc.) without importing bloated status/panel HTML.
  */
+function extractImageNamesFromRegexReplacement(replacementHtml: string): string[] {
+    const found: string[] = [];
+    const seen = new Set<string>();
+    const pushName = (raw: string) => {
+        const cleaned = raw.trim().replace(/^["']|["']$/g, '');
+        if (!cleaned || cleaned.includes('{{') || isUiChromeAssetName(cleaned)) return;
+        if (!seen.has(cleaned)) {
+            seen.add(cleaned);
+            found.push(cleaned);
+        }
+    };
+
+    // Prioritize foreground <img> assets before CSS background-image
+    replacementHtml.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => {
+        const macro = src.match(/^\{\{(?:raw|img|image|asset|emotion|bg)::([^}]+?)\}\}$/i);
+        pushName(macro ? macro[1] : src);
+        return '';
+    });
+    replacementHtml.replace(/\{\{(?:img|image|asset|emotion|raw)::([^}]+?)\}\}/gi, (_m, name: string) => {
+        pushName(name);
+        return '';
+    });
+    if (found.length === 0) {
+        replacementHtml.replace(/background-image\s*:\s*url\(([^)]+)\)/gi, (_m, urlVal: string) => {
+            const inner = urlVal.trim().replace(/^["']|["']$/g, '');
+            const macro = inner.match(/^\{\{(?:raw|img|image|asset|bg)::([^}]+?)\}\}$/i);
+            pushName(macro ? macro[1] : inner);
+            return '';
+        });
+    }
+    return found;
+}
+
 async function compressImageDataUrl(
     dataUrl: string,
     opts: { maxWidth: number; quality: number; squareSize?: number; bgFill?: string },
@@ -527,14 +623,8 @@ async function compressImageDataUrl(
         const img = await new Promise<HTMLImageElement | null>((resolve) => {
             const el = new Image();
             const timer = setTimeout(() => resolve(null), 4000);
-            el.onload = () => {
-                clearTimeout(timer);
-                resolve(el);
-            };
-            el.onerror = () => {
-                clearTimeout(timer);
-                resolve(null);
-            };
+            el.onload = () => { clearTimeout(timer); resolve(el); };
+            el.onerror = () => { clearTimeout(timer); resolve(null); };
             el.src = dataUrl;
         });
         if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return dataUrl;
@@ -551,7 +641,7 @@ async function compressImageDataUrl(
             ctx.fillRect(0, 0, s, s);
             const side = Math.min(img.naturalWidth, img.naturalHeight);
             const sx = Math.floor((img.naturalWidth - side) / 2);
-            const sy = Math.floor((img.naturalHeight - side) * 0.25); // slightly upper-center for portraits
+            const sy = Math.floor((img.naturalHeight - side) * 0.25);
             ctx.drawImage(img, sx, sy, side, side, 0, 0, s, s);
         } else {
             const scale = img.naturalWidth > opts.maxWidth ? opts.maxWidth / img.naturalWidth : 1;
@@ -576,11 +666,12 @@ async function compressImageDataUrl(
 }
 
 // ---------------------------------------------------------------------------
-// Clean Narrative & Inline Formatting Tokenizer (Zero Quote/Attribute Bugs)
+// Clean Narrative & Inline Formatting Tokenizer
 // ---------------------------------------------------------------------------
 
 interface ExtractedMessage {
     index: number;
+    turnSeq: number;
     role: 'user' | 'char';
     speaker: string;
     avatarDataUrl: string | null;
@@ -595,12 +686,6 @@ type NarrativeBlock =
     | { kind: 'hr' }
     | { kind: 'img'; src: string; alt?: string };
 
-/**
- * Formats a single line of plain text into ultra-minimal inline HTML:
- * - Safely highlights dialogue ("...", “...”, 「...」) and thoughts ('...', ‘...’, *...*)
- * - Never corrupts English contractions/possessives (don't, it's, Teresa's)
- * - Never touches HTML attributes because formatting runs strictly on raw text before tag emission
- */
 export function formatMinimalInlineText(
     rawText: string,
     theme: MinimalLogThemePalette,
@@ -609,8 +694,6 @@ export function formatMinimalInlineText(
     if (!rawText) return '';
 
     const parts: string[] = [];
-    // Order matters: bold (**...**), double quotes (“...”, "...", 「...」), single-quote thoughts (‘...’, '...'), italic (*...*)
-    // Note: ASCII single quote '...' requires non-alphanumeric boundaries so don't / it's / Teresa's never match.
     const tokenRe = /(\*\*[^*\n]+?\*\*|__[^_\n]+?__|“[^”\n]+?”|"[^"\n]+?"|「[^」\n]+?」|『[^』\n]+?』|‘[^’\n]+?’|(?<![A-Za-z0-9])'[^'\n]+?'(?![A-Za-z0-9])|\*[^*\n]+?\*)/g;
 
     let lastIdx = 0;
@@ -621,11 +704,8 @@ export function formatMinimalInlineText(
         }
         const tok = match[0];
         if ((tok.startsWith('**') && tok.endsWith('**')) || (tok.startsWith('__') && tok.endsWith('__'))) {
-            const inner = tok.slice(2, -2);
-            parts.push(`<b>${escapeHtml(inner)}</b>`);
-        } else if (
-            tok.startsWith('“') || tok.startsWith('"') || tok.startsWith('「') || tok.startsWith('『')
-        ) {
+            parts.push(`<b>${escapeHtml(tok.slice(2, -2))}</b>`);
+        } else if (tok.startsWith('“') || tok.startsWith('"') || tok.startsWith('「') || tok.startsWith('『')) {
             if (opts.highlightDialogue) {
                 parts.push(`<b style="color:${theme.dialogue};font-weight:600">${escapeHtml(tok)}</b>`);
             } else {
@@ -656,14 +736,9 @@ export function formatMinimalInlineText(
     return parts.join('');
 }
 
-/**
- * Minifies inline HTML to aggressively save characters for board character limits.
- */
 export function minifyInlineHtml(html: string): string {
     return html
-        // Remove whitespace between tags
         .replace(/>\s+</g, '><')
-        // Shorten style attributes: trim spaces around : and ;, strip trailing ;, shorten 6-digit hex #aabbcc -> #abc
         .replace(/style="([^"]*)"/g, (_m, css: string) => {
             const compact = css
                 .replace(/\s*:\s*/g, ':')
@@ -674,138 +749,137 @@ export function minifyInlineHtml(html: string): string {
                 .trim();
             return compact ? `style="${compact}"` : '';
         })
-        // Remove empty tags
         .replace(/<(?:p|div|span)(?:\s+style="[^"]*")?><\/(?:p|div|span)>/g, '')
         .trim();
 }
 
-/**
- * Extracts clean narrative blocks + embedded images from a single RisuAI chat message.
- */
 async function extractMessageContent(
     msg: LogExportMessageItem,
-    options: Required<Pick<LogExportOptions, 'char' | 'includeImages' | 'imageQuality' | 'textSourceMode' | 'applyRegexDisplay' | 'stripStatusBrackets'>>,
+    options: Required<Pick<LogExportOptions, 'char' | 'includeImages' | 'imageQuality' | 'textSourceMode' | 'stripStatusBrackets'>>,
     theme: MinimalLogThemePalette,
+    assetIndex: AssetLookupIndex,
     urlCache: Map<string, string>,
     compressedCache: Map<string, string>
 ): Promise<{ blocks: NarrativeBlock[]; plainText: string; imageCount: number }> {
     const imgPreset = IMAGE_QUALITY_PRESETS[options.imageQuality];
     let text = selectTextSource(msg.data ?? '', options.textSourceMode);
     text = stripExcludedLogBlocks(text);
+
+    // 1. Evaluate lightweight CBS FIRST so conditionals ({{#if_pure ...}}<img ...>{{/if}}) resolve accurately
+    const cbsConditions: CbsConditions = {
+        firstmsg: msg.index === -1,
+        chatRole: msg.role,
+    };
+    try {
+        text = risuChatParser(text, {
+            chara: options.char,
+            chatID: msg.index,
+            cbsConditions,
+        });
+    } catch {}
+
+    const imageSlots: { candidates: string[]; alt?: string }[] = [];
+    const reserveSlot = (candidates: string[], alt?: string): string => {
+        if (!options.includeImages || candidates.length === 0) return '';
+        const cleaned = candidates.map((c) => c.trim()).filter((c) => c && !isUiChromeAssetName(c));
+        if (cleaned.length === 0) return '';
+        const idx = imageSlots.length;
+        imageSlots.push({ candidates: cleaned, alt });
+        return `\n\n__RISU_IMG_SLOT_${idx}__\n\n`;
+    };
+
+    // 2. Apply ONLY image-producing editdisplay regexes so custom bot image syntax (like [IMG:x],
+    //    <scene:y>, <img src="Char|Bg|Fx">) resolves cleanly to real character/module asset names
+    if (options.includeImages && assetIndex.imageRegexes.length > 0) {
+        for (const script of assetIndex.imageRegexes) {
+            try {
+                let flags = script.ableFlag ? (script.flag || 'g') : 'g';
+                flags = flags.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+                if (!flags.includes('g')) flags += 'g';
+                const re = new RegExp(script.in, flags);
+                if (!re.test(text)) continue;
+                re.lastIndex = 0;
+                const outTemplate = script.out.replaceAll('$n', '\n');
+                text = text.replace(re, (...args) => {
+                    const fullMatch = String(args[0] ?? '');
+                    const replaced = fullMatch.replace(new RegExp(script.in, flags.replace('g', '')), outTemplate);
+                    let evaluated = replaced;
+                    try {
+                        evaluated = risuChatParser(replaced, {
+                            chara: options.char,
+                            chatID: msg.index,
+                            cbsConditions,
+                        });
+                    } catch {}
+                    const imgNames = extractImageNamesFromRegexReplacement(evaluated);
+                    if (imgNames.length > 0) {
+                        return reserveSlot(imgNames);
+                    }
+                    return fullMatch;
+                });
+            } catch {}
+        }
+    }
+
+    // 3. Capture all remaining standard image & asset syntaxes in place
+    text = text.replace(/\{\{(?:img|image|asset|emotion|bg|raw)::([^}]+?)\}\}/gi, (_m, name: string) =>
+        reserveSlot([name])
+    );
+    text = text.replace(/\{\{(?:inlay|inlayed|inlayeddata)::([^}]+?)\}\}/gi, (_m, id: string) =>
+        reserveSlot([`inlay://${id.trim()}`])
+    );
+    text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string, url: string) =>
+        reserveSlot([url], alt || undefined)
+    );
+    text = text.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) =>
+        reserveSlot([src])
+    );
+    text = text.replace(/<(?:img|image|pic)\s*(?:=|::?)\s*["']?([^"'>\n]+?)["']?\s*\/?>/gi, (_m, name: string) =>
+        reserveSlot([name])
+    );
+
     if (options.stripStatusBrackets) {
         text = stripRpgStatusArtifacts(text);
     }
 
-    const imageSlots: { rawSrc: string; alt?: string }[] = [];
-    const reserveSlot = (rawSrc: string, alt?: string): string => {
-        if (!options.includeImages || !rawSrc) return '';
-        const idx = imageSlots.length;
-        imageSlots.push({ rawSrc: rawSrc.trim(), alt });
-        return `\n\n__RISU_IMG_SLOT_${idx}__\n\n`;
-    };
-
-    if (options.applyRegexDisplay) {
-        // Optional full display render path (for bots whose text only appears via editdisplay regex)
-        try {
-            const cbsConditions: CbsConditions = {
-                firstmsg: msg.index === -1,
-                chatRole: msg.role,
-            };
-            const html = await ParseMarkdown(text, options.char, 'normal', msg.index, cbsConditions);
-            if (typeof DOMParser !== 'undefined') {
-                const doc = new DOMParser().parseFromString(html, 'text/html');
-                // Strip non-content UI chrome (styles, scripts, controls, panels, status bars)
-                doc.querySelectorAll('style,script,input,button,form,select,textarea,[risu-btn],[risu-form],[risu-ctrl],dialog:not([open])').forEach((el) => el.remove());
-                doc.querySelectorAll('img').forEach((img) => {
-                    const src = img.getAttribute('src') || '';
-                    const w = parseInt(img.getAttribute('width') || '0', 10);
-                    const cls = (img.getAttribute('class') || '').toLowerCase();
-                    if (!src || (w > 0 && w < 48) || cls.includes('ico') || cls.includes('icon') || cls.includes('status-')) {
-                        img.remove();
-                        return;
-                    }
-                    const slot = reserveSlot(src, img.getAttribute('alt') || undefined);
-                    img.replaceWith(doc.createTextNode(slot));
-                });
-                doc.querySelectorAll('br').forEach((br) => br.replaceWith(doc.createTextNode('\n')));
-                doc.querySelectorAll('p,div,li,blockquote,h1,h2,h3,h4').forEach((el) => {
-                    el.insertAdjacentText('afterend', '\n');
-                });
-                text = doc.body.textContent || '';
-            }
-        } catch {
-            // Fall through to clean direct extraction
-        }
-    } else {
-        // 1. Capture explicit RisuAI asset/inlay macros BEFORE CBS evaluation
-        text = text.replace(/\{\{(?:img|image|asset|raw)::([^}]+?)\}\}/gi, (_m, name: string) => reserveSlot(name));
-        text = text.replace(/\{\{(?:inlay|inlayed|inlayeddata)::([^}]+?)\}\}/gi, (_m, id: string) => reserveSlot(`inlay://${id.trim()}`));
-        // 2. Capture Markdown images ![alt](url)
-        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string, url: string) => reserveSlot(url, alt || undefined));
-        // 3. Capture HTML <img src="..."> tags (including RPG pipe syntax like <img src="Char|Bg|Fx">)
-        text = text.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => reserveSlot(src));
-
-        // 4. Evaluate lightweight CBS ({{user}}, {{char}}, {{#if ...}}, variables)
-        try {
-            const cbsConditions: CbsConditions = {
-                firstmsg: msg.index === -1,
-                chatRole: msg.role,
-            };
-            text = risuChatParser(text, {
-                chara: options.char,
-                chatID: msg.index,
-                cbsConditions,
-            });
-        } catch {}
-
-        // 5. Re-capture any images introduced by CBS conditionals ({{#if ...}}<img ...>{{/if}})
-        text = text.replace(/\{\{(?:img|image|asset|raw)::([^}]+?)\}\}/gi, (_m, name: string) => reserveSlot(name));
-        text = text.replace(/\{\{(?:inlay|inlayed|inlayeddata)::([^}]+?)\}\}/gi, (_m, id: string) => reserveSlot(`inlay://${id.trim()}`));
-        text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string, url: string) => reserveSlot(url, alt || undefined));
-        text = text.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => reserveSlot(src));
-
-        if (options.stripStatusBrackets) {
-            text = stripRpgStatusArtifacts(text);
-        }
-
-        // 6. Strip remaining HTML tags cleanly while preserving line breaks
-        text = text
-            .replace(/<(?:style|script|details|summary|button|input|textarea|select)[^>]*>[\s\S]*?<\/(?:style|script|details|summary|button|input|textarea|select)>/gi, '')
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<\/(?:p|div|li|blockquote|h[1-6]|tr)>/gi, '\n\n')
-            .replace(/<hr\s*\/?>/gi, '\n\n---\n\n')
-            .replace(/<[^>]+>/g, '');
-    }
+    // 4. Clean remaining HTML tags while preserving line breaks
+    text = text
+        .replace(/<(?:style|script|details|summary|button|input|textarea|select)[^>]*>[\s\S]*?<\/(?:style|script|details|summary|button|input|textarea|select)>/gi, '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(?:p|div|li|blockquote|h[1-6]|tr)>/gi, '\n\n')
+        .replace(/<hr\s*\/?>/gi, '\n\n---\n\n')
+        .replace(/<[^>]+>/g, '');
 
     text = decodeHtmlEntities(text).replace(/\r\n?/g, '\n');
 
-    // Resolve and compress all image slots
+    // 5. Resolve and JPEG-compress all captured image slots
     const resolvedSlotSrcs: (string | null)[] = new Array(imageSlots.length).fill(null);
     if (options.includeImages && imageSlots.length > 0) {
         for (let i = 0; i < imageSlots.length; i++) {
-            const raw = await resolveUrlToDataUrl(imageSlots[i].rawSrc, options.char, urlCache);
-            if (raw) {
-                resolvedSlotSrcs[i] = await compressImageDataUrl(
-                    raw,
-                    { maxWidth: imgPreset.maxWidth, quality: imgPreset.quality, bgFill: theme.bg },
-                    compressedCache
-                );
+            for (const cand of imageSlots[i].candidates) {
+                const raw = await resolveAssetCandidateToDataUrl(cand, assetIndex, urlCache);
+                if (raw) {
+                    resolvedSlotSrcs[i] = await compressImageDataUrl(
+                        raw,
+                        { maxWidth: imgPreset.maxWidth, quality: imgPreset.quality, bgFill: theme.cardBg },
+                        compressedCache
+                    );
+                    break;
+                }
             }
         }
     }
 
-    // Parse clean paragraphs, blockquotes, horizontal rules, and image slots
+    // 6. Build clean narrative blocks
     const blocks: NarrativeBlock[] = [];
     const plainLines: string[] = [];
     let imageCount = 0;
 
-    // Split on double newlines into paragraphs; keep single newlines inside a paragraph as soft breaks
     const chunks = text.split(/\n{2,}/);
     for (const rawChunk of chunks) {
         const trimmedChunk = rawChunk.trim();
         if (!trimmedChunk) continue;
 
-        // Check if chunk contains image slots interleaved with text
         const subParts = trimmedChunk.split(/(__RISU_IMG_SLOT_\d+__)/g);
         for (const sub of subParts) {
             const s = sub.trim();
@@ -828,7 +902,6 @@ async function extractMessageContent(
                 continue;
             }
 
-            // Strip markdown heading prefixes cleanly (# Title -> Title)
             const lines = s.split('\n').map((l) => l.trim()).filter(Boolean);
             if (lines.length === 0) continue;
 
@@ -841,8 +914,7 @@ async function extractMessageContent(
                 continue;
             }
 
-            const cleanedLines = lines.map((l) => l.replace(/^#{1,6}\s+/, ''));
-            const paraText = cleanedLines.join('\n');
+            const paraText = lines.map((l) => l.replace(/^#{1,6}\s+/, '')).join('\n');
             blocks.push({ kind: 'p', text: paraText });
             plainLines.push(paraText);
         }
@@ -856,77 +928,56 @@ async function extractMessageContent(
 }
 
 // ---------------------------------------------------------------------------
-// Minimalist HTML Renderer (Zero Redundant Styles, Board-Safe Inline CSS)
+// Minimalist Per-Turn Collapsible HTML Renderer (No Chat Name Banner!)
 // ---------------------------------------------------------------------------
 
 function normalizeOptions(options: LogExportOptions) {
     return {
         char: options.char,
-        chatName: options.chatName || 'Chat',
-        title: (options.title ?? options.chatName ?? (options.char?.name || 'Chat Log')).trim() || 'Chat Log',
-        subtitle: (options.subtitle ?? '').trim(),
+        chatName: options.chatName || options.char?.name || 'risu_log',
         messages: options.messages,
         theme: MINIMAL_LOG_THEMES[options.theme ?? 'paper'] ?? MINIMAL_LOG_THEMES.paper,
-        layout: options.layout ?? 'editorial',
+        foldMode: options.foldMode ?? 'folded',
         fontSizePx: Math.max(12, Math.min(20, Math.round(options.fontSizePx ?? 15))),
         lineHeight: Math.max(1.4, Math.min(2.3, Number(options.lineHeight ?? 1.85))),
-        includeHeader: options.includeHeader ?? true,
         includeSpeakerNames: options.includeSpeakerNames ?? true,
+        includeTurnNumber: options.includeTurnNumber ?? true,
         includeAvatars: options.includeAvatars ?? false,
         includeImages: options.includeImages ?? true,
         imageQuality: options.imageQuality ?? 'balanced',
         highlightDialogue: options.highlightDialogue ?? true,
         highlightThoughts: options.highlightThoughts ?? true,
-        foldInDetails: options.foldInDetails ?? false,
-        foldSummaryText: (options.foldSummaryText ?? '').trim(),
         textSourceMode: options.textSourceMode ?? 'auto',
-        applyRegexDisplay: options.applyRegexDisplay ?? false,
         stripStatusBrackets: options.stripStatusBrackets ?? true,
-        stripHtmlForText: options.stripHtmlForText ?? false,
-        imageWidthPx: Math.max(420, Math.min(1200, options.imageWidthPx ?? 720)),
+        imageWidthPx: Math.max(420, Math.min(1200, options.imageWidthPx ?? 680)),
         pixelRatio: Math.max(1, Math.min(2, options.pixelRatio ?? 1.5)),
         onProgress: options.onProgress,
     };
 }
 
-function renderMessageHtml(
-    msg: ExtractedMessage,
-    norm: ReturnType<typeof normalizeOptions>,
-    isFirstInPart: boolean
-): string {
+function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof normalizeOptions>): string {
     const t = norm.theme;
-    const isUser = msg.role === 'user';
     const inlineOpts = {
         highlightDialogue: norm.highlightDialogue,
         highlightThoughts: norm.highlightThoughts,
     };
-
-    const bodyParts: string[] = [];
-
-    if (norm.includeSpeakerNames) {
-        const avatarTag = norm.includeAvatars && msg.avatarDataUrl
-            ? `<img src="${msg.avatarDataUrl}" width="20" height="20" style="border-radius:50%;vertical-align:middle;margin-right:6px;object-fit:cover">`
-            : '';
-        bodyParts.push(
-            `<div style="font-size:12px;font-weight:600;color:${isUser ? t.accent : t.muted};margin:0 0 6px;letter-spacing:.02em">${avatarTag}${escapeHtml(msg.speaker)}</div>`
-        );
-    }
+    const parts: string[] = [];
 
     for (let i = 0; i < msg.blocks.length; i++) {
         const blk = msg.blocks[i];
         const isLast = i === msg.blocks.length - 1;
         if (blk.kind === 'img') {
-            bodyParts.push(
+            parts.push(
                 `<img src="${blk.src}"${blk.alt ? ` alt="${escapeHtml(blk.alt)}"` : ''} style="max-width:100%;height:auto;border-radius:6px;display:block;margin:${isLast ? '10px auto 0' : '10px auto 12px'}">`
             );
         } else if (blk.kind === 'hr') {
-            bodyParts.push(`<hr style="border:0;border-top:1px solid ${t.rule};margin:14px 0">`);
+            parts.push(`<hr style="border:0;border-top:1px solid ${t.rule};margin:14px 0">`);
         } else if (blk.kind === 'quote') {
             const htmlText = blk.text
                 .split('\n')
                 .map((line) => formatMinimalInlineText(line, t, inlineOpts))
                 .join('<br>');
-            bodyParts.push(
+            parts.push(
                 `<div style="border-left:2px solid ${t.quoteBorder};padding-left:10px;color:${t.thought};margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</div>`
             );
         } else {
@@ -934,71 +985,57 @@ function renderMessageHtml(
                 .split('\n')
                 .map((line) => formatMinimalInlineText(line, t, inlineOpts))
                 .join('<br>');
-            bodyParts.push(
-                `<p style="margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</p>`
-            );
+            parts.push(`<p style="margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</p>`);
         }
     }
 
-    const inner = bodyParts.join('');
-    if (!inner) return '';
-
-    if (isUser) {
-        if (norm.layout === 'card') {
-            return `<div style="background:${t.userTint};padding:12px 14px;border-radius:8px;margin:${isFirstInPart ? '0 0 16px' : '16px 0'}">${inner}</div>`;
-        }
-        return `<div style="border-left:2px solid ${t.quoteBorder};padding-left:12px;margin:${isFirstInPart ? '0 0 16px' : '16px 0'}">${inner}</div>`;
-    }
-
-    const divider = !isFirstInPart
-        ? `<hr style="border:0;border-top:1px solid ${t.rule};margin:18px 0">`
-        : '';
-    return `${divider}<div>${inner}</div>`;
+    return parts.join('');
 }
 
-function renderHeaderHtml(
-    norm: ReturnType<typeof normalizeOptions>,
-    partInfo?: { partNumber: number; totalParts: number; count: number }
-): string {
-    if (!norm.includeHeader) return '';
-    const t = norm.theme;
-    const partSuffix = partInfo && partInfo.totalParts > 1 ? ` (${partInfo.partNumber}/${partInfo.totalParts})` : '';
-    const metaParts: string[] = [];
-    if (norm.subtitle) metaParts.push(norm.subtitle);
-    else if (norm.char?.name && norm.char.name !== norm.title) metaParts.push(norm.char.name);
-    if (partInfo) metaParts.push(`${partInfo.count}턴`);
-    const metaLine = metaParts.length > 0
-        ? `<div style="font-size:12px;color:${t.muted};margin-top:4px">${escapeHtml(metaParts.join(' · '))}</div>`
+function renderTurnLabelHtml(msg: ExtractedMessage, norm: ReturnType<typeof normalizeOptions>): string {
+    const avatarTag = norm.includeAvatars && msg.avatarDataUrl
+        ? `<img src="${msg.avatarDataUrl}" width="18" height="18" style="border-radius:50%;vertical-align:middle;margin-right:6px;object-fit:cover">`
         : '';
-    return `<div style="padding-bottom:14px;margin-bottom:20px;border-bottom:1px solid ${t.rule}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.35">${escapeHtml(norm.title + partSuffix)}</div>${metaLine}</div>`;
+    const numStr = norm.includeTurnNumber ? String(msg.turnSeq).padStart(2, '0') : '';
+    const spkStr = norm.includeSpeakerNames ? escapeHtml(msg.speaker) : '';
+    const labelText = [numStr, spkStr].filter(Boolean).join(' · ') || `#${msg.turnSeq}`;
+    return `${avatarTag}${labelText}`;
+}
+
+function renderMessageHtml(
+    msg: ExtractedMessage,
+    norm: ReturnType<typeof normalizeOptions>,
+    isLastInPart: boolean
+): string {
+    const t = norm.theme;
+    const isUser = msg.role === 'user';
+    const inner = renderTurnInnerHtml(msg, norm);
+    if (!inner) return '';
+
+    const label = renderTurnLabelHtml(msg, norm);
+    const marginBottom = isLastInPart ? '0' : '10px';
+    const boxBg = isUser ? t.userBg : t.cardBg;
+
+    if (norm.foldMode === 'flat') {
+        const header = (norm.includeSpeakerNames || norm.includeTurnNumber)
+            ? `<div style="font-size:12px;font-weight:600;color:${isUser ? t.accent : t.muted};margin:0 0 8px;letter-spacing:.02em">${label}</div>`
+            : '';
+        return `<div style="margin:0 0 ${marginBottom};padding:14px 16px;border:1px solid ${t.rule};border-radius:8px;background:${boxBg}">${header}${inner}</div>`;
+    }
+
+    const openAttr = norm.foldMode === 'open' ? ' open' : '';
+    return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;background:${boxBg}"><summary style="cursor:pointer;padding:10px 14px;font-size:13px;font-weight:600;color:${isUser ? t.accent : t.muted};letter-spacing:.01em">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule}">${inner}</div></details>`;
 }
 
 function wrapMinimalContainer(
-    innerHtml: string,
-    norm: ReturnType<typeof normalizeOptions>,
-    partInfo?: { partNumber: number; totalParts: number; startTurnLabel: string; endTurnLabel: string }
-): { inlineHtml: string; clipboardHtml: string; fullHtml: string } {
+    bodyHtml: string,
+    norm: ReturnType<typeof normalizeOptions>
+): { inlineHtml: string; fullHtml: string } {
     const t = norm.theme;
-    const rootStyle = `max-width:680px;margin:0 auto;padding:22px 18px;background:${t.bg};color:${t.text};font:${norm.fontSizePx}px/${norm.lineHeight} ${FONT_STACK};word-break:keep-all;box-sizing:border-box`;
-    const core = minifyInlineHtml(`<div style="${rootStyle}">${innerHtml}</div>`);
-
-    let inlineHtml = core;
-    if (norm.foldInDetails) {
-        const defaultLabel = partInfo && partInfo.totalParts > 1
-            ? `${norm.title} (${partInfo.partNumber}/${partInfo.totalParts} · ${partInfo.startTurnLabel}~${partInfo.endTurnLabel})`
-            : `${norm.title} 보기`;
-        const summaryLabel = norm.foldSummaryText || defaultLabel;
-        inlineHtml = minifyInlineHtml(
-            `<details style="max-width:680px;margin:0 auto;border:1px solid ${t.rule};border-radius:8px;background:${t.bg};color:${t.text}"><summary style="cursor:pointer;padding:12px 16px;font:600 13px/1.4 ${FONT_STACK};color:${t.dialogue}">${escapeHtml(summaryLabel)}</summary>${core}</details>`
-        );
-    }
-
-    // For rich clipboard paste, flatten <details> so editors that strip <details> still paste the full content cleanly
-    const clipboardHtml = core;
-
-    const fullHtml = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(norm.title)}</title></head><body style="margin:0;padding:16px 10px;background:${t.bg}">${inlineHtml}</body></html>`;
-
-    return { inlineHtml, clipboardHtml, fullHtml };
+    const rootStyle = `max-width:680px;margin:0 auto;padding:16px 14px;background:${t.bg};color:${t.text};font:${norm.fontSizePx}px/${norm.lineHeight} ${FONT_STACK};word-break:keep-all;box-sizing:border-box`;
+    const inlineHtml = minifyInlineHtml(`<div style="${rootStyle}">${bodyHtml}</div>`);
+    const fullHtml = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:14px 10px;background:${t.bg}">${inlineHtml}</body></html>`;
+    return { inlineHtml, fullHtml };
 }
 
 async function prepareExtractedMessages(options: LogExportOptions): Promise<{
@@ -1012,6 +1049,7 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
         resetAssetsCache(norm.char.additionalAssets ?? [], norm.char.emotionImages, getModuleAssets());
     }
 
+    const assetIndex = buildAssetLookupIndex(norm.char);
     const urlCache = new Map<string, string>();
     const compressedCache = new Map<string, string>();
     const userName = getUserName() || 'User';
@@ -1022,16 +1060,16 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
 
     if (norm.includeAvatars) {
         if (norm.char?.image) {
-            const raw = await resolveUrlToDataUrl(norm.char.image, norm.char, urlCache);
+            const raw = await resolveAssetCandidateToDataUrl(norm.char.image, assetIndex, urlCache);
             if (raw) {
-                charAvatarDataUrl = await compressImageDataUrl(raw, { maxWidth: 56, quality: 0.68, squareSize: 56, bgFill: norm.theme.bg }, compressedCache);
+                charAvatarDataUrl = await compressImageDataUrl(raw, { maxWidth: 48, quality: 0.68, squareSize: 48, bgFill: norm.theme.cardBg }, compressedCache);
             }
         }
         const userIcon = getUserIcon();
         if (userIcon) {
-            const raw = await resolveUrlToDataUrl(userIcon, norm.char, urlCache);
+            const raw = await resolveAssetCandidateToDataUrl(userIcon, assetIndex, urlCache);
             if (raw) {
-                userAvatarDataUrl = await compressImageDataUrl(raw, { maxWidth: 56, quality: 0.68, squareSize: 56, bgFill: norm.theme.bg }, compressedCache);
+                userAvatarDataUrl = await compressImageDataUrl(raw, { maxWidth: 48, quality: 0.68, squareSize: 48, bgFill: norm.theme.userBg }, compressedCache);
             }
         }
     }
@@ -1045,7 +1083,7 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
         const msg = norm.messages[i];
         norm.onProgress?.(
             Math.round(((i + 1) / total) * 75),
-            `메시지 정리 중 (${i + 1}/${norm.messages.length})...`
+            `응답 정리 중 (${i + 1}/${norm.messages.length})...`
         );
 
         const content = await extractMessageContent(
@@ -1055,10 +1093,10 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
                 includeImages: norm.includeImages,
                 imageQuality: norm.imageQuality,
                 textSourceMode: norm.textSourceMode,
-                applyRegexDisplay: norm.applyRegexDisplay,
                 stripStatusBrackets: norm.stripStatusBrackets,
             },
             norm.theme,
+            assetIndex,
             urlCache,
             compressedCache
         );
@@ -1071,6 +1109,7 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
 
         extracted.push({
             index: msg.index,
+            turnSeq: extracted.length + 1,
             role: msg.role,
             speaker,
             avatarDataUrl: msg.role === 'user' ? userAvatarDataUrl : charAvatarDataUrl,
@@ -1092,7 +1131,7 @@ function utf8SizeKb(s: string): number {
 }
 
 // ---------------------------------------------------------------------------
-// Public API — Plain Text, HTML Preview, Split Parts, Copy, Save, PNG
+// Public API — Plain Text, HTML Preview, Split Parts, Unified HTML Copy, PNG
 // ---------------------------------------------------------------------------
 
 export async function buildPlainTextLog(options: LogExportOptions): Promise<string> {
@@ -1103,37 +1142,28 @@ export async function buildPlainTextLog(options: LogExportOptions): Promise<stri
     });
 
     const lines: string[] = [];
-    if (norm.includeHeader) {
-        lines.push(norm.title);
-        if (norm.subtitle) lines.push(norm.subtitle);
-        lines.push('─'.repeat(24));
-        lines.push('');
-    }
-
     for (let i = 0; i < extracted.length; i++) {
         const m = extracted[i];
-        if (norm.includeSpeakerNames) {
-            lines.push(`[${m.speaker}]`);
+        if (norm.includeSpeakerNames || norm.includeTurnNumber) {
+            const num = norm.includeTurnNumber ? String(m.turnSeq).padStart(2, '0') : '';
+            const spk = norm.includeSpeakerNames ? m.speaker : '';
+            const header = [num, spk].filter(Boolean).join(' · ');
+            if (header) lines.push(`[${header}]`);
         }
         lines.push(m.plainText);
-        if (i < extracted.length - 1) {
-            lines.push('');
-        }
+        if (i < extracted.length - 1) lines.push('');
     }
-
     return lines.join('\n').trim();
 }
 
 export async function buildHtmlLogPreview(options: LogExportOptions): Promise<HtmlPreviewResult> {
     const { norm, extracted, totalImages, rawTextChars } = await prepareExtractedMessages(options);
-    const header = renderHeaderHtml(norm, { partNumber: 1, totalParts: 1, count: extracted.length });
-    const body = extracted.map((m, idx) => renderMessageHtml(m, norm, idx === 0)).join('');
-    const wrapped = wrapMinimalContainer(header + body, norm);
+    const body = extracted.map((m, idx) => renderMessageHtml(m, norm, idx === extracted.length - 1)).join('');
+    const wrapped = wrapMinimalContainer(body, norm);
 
     return {
         fullHtml: wrapped.fullHtml,
         inlineHtml: wrapped.inlineHtml,
-        clipboardHtml: wrapped.clipboardHtml,
         charCount: wrapped.inlineHtml.length,
         sizeKb: utf8SizeKb(wrapped.inlineHtml),
         rawTextChars,
@@ -1148,13 +1178,11 @@ export async function buildSplitHtmlParts(
     const { norm, extracted } = await prepareExtractedMessages(options);
     if (extracted.length === 0) return [];
 
-    // Pre-render each message once so we know its exact character count
-    const renderedMsgs = extracted.map((m, idx) => ({
+    const renderedMsgs = extracted.map((m) => ({
         msg: m,
-        htmlFirst: renderMessageHtml(m, norm, true),
-        htmlNext: renderMessageHtml(m, norm, false),
-        plain: norm.includeSpeakerNames ? `[${m.speaker}]\n${m.plainText}` : m.plainText,
-        origIdx: idx,
+        htmlMid: renderMessageHtml(m, norm, false),
+        htmlLast: renderMessageHtml(m, norm, true),
+        plain: `[${String(m.turnSeq).padStart(2, '0')} · ${m.speaker}]\n${m.plainText}`,
     }));
 
     const groups: (typeof renderedMsgs)[] = [];
@@ -1167,18 +1195,17 @@ export async function buildSplitHtmlParts(
             groups.push(renderedMsgs.slice(i, i + perPart));
         }
     } else {
-        // Character-limit-aware auto split (58,000 chars for 60K boards, 95,000 chars for 100K boards)
         const charLimit = splitMode === 'auto_100k' ? 95000 : 58000;
-        const shellReserve = 600;
+        const shellReserve = 300;
         let current: typeof renderedMsgs = [];
         let currentChars = shellReserve;
 
         for (const item of renderedMsgs) {
-            const addedChars = current.length === 0 ? item.htmlFirst.length : item.htmlNext.length;
+            const addedChars = item.htmlMid.length;
             if (current.length > 0 && currentChars + addedChars > charLimit) {
                 groups.push(current);
                 current = [item];
-                currentChars = shellReserve + item.htmlFirst.length;
+                currentChars = shellReserve + addedChars;
             } else {
                 current.push(item);
                 currentChars += addedChars;
@@ -1193,26 +1220,16 @@ export async function buildSplitHtmlParts(
     for (let gIdx = 0; gIdx < totalParts; gIdx++) {
         const grp = groups[gIdx];
         const partNumber = gIdx + 1;
-        const startTurnLabel = getTurnLabel(grp[0].msg);
-        const endTurnLabel = getTurnLabel(grp[grp.length - 1].msg);
-
-        const header = renderHeaderHtml(norm, { partNumber, totalParts, count: grp.length });
-        const body = grp.map((item, i) => (i === 0 ? item.htmlFirst : item.htmlNext)).join('');
-        const wrapped = wrapMinimalContainer(header + body, norm, {
-            partNumber,
-            totalParts,
-            startTurnLabel,
-            endTurnLabel,
-        });
+        const body = grp.map((item, i) => (i === grp.length - 1 ? item.htmlLast : item.htmlMid)).join('');
+        const wrapped = wrapMinimalContainer(body, norm);
 
         parts.push({
             partNumber,
             totalParts,
             messageCount: grp.length,
-            startTurnLabel,
-            endTurnLabel,
+            startTurnLabel: getTurnLabel(grp[0].msg),
+            endTurnLabel: getTurnLabel(grp[grp.length - 1].msg),
             inlineHtml: wrapped.inlineHtml,
-            clipboardHtml: wrapped.clipboardHtml,
             fullHtml: wrapped.fullHtml,
             plainTextFallback: grp.map((it) => it.plain).join('\n\n'),
             charCount: wrapped.inlineHtml.length,
@@ -1264,15 +1281,19 @@ export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): P
     }
 }
 
+/**
+ * Unified HTML copy: puts rich HTML in `text/html` AND the clean inline HTML source in `text/plain`
+ * so pasting into a rich editor pastes the formatted visual HTML (with <details> & images),
+ * while pasting into a code/HTML-source editor pastes the exact minified HTML source cleanly.
+ */
 export async function copyHtmlToClipboard(
     html: string,
-    plainText: string,
     label = 'RisuAI HTML Log'
 ): Promise<CopyClipboardResult> {
     const plugin = getRisuNativePlugin();
     if (plugin) {
         try {
-            const res = await plugin.copyHtmlToClipboard({ html, plainText, label });
+            const res = await plugin.copyHtmlToClipboard({ html, plainText: html, label });
             return { ok: !!res?.ok, reason: res?.reason };
         } catch (err) {
             console.error('[chatLogExporter] native copyHtmlToClipboard failed:', err);
@@ -1285,7 +1306,7 @@ export async function copyHtmlToClipboard(
             await navigator.clipboard.write([
                 new ClipboardItem({
                     'text/html': new Blob([html], { type: 'text/html' }),
-                    'text/plain': new Blob([plainText || html], { type: 'text/plain' }),
+                    'text/plain': new Blob([html], { type: 'text/plain' }),
                 }),
             ]);
             return { ok: true };
@@ -1296,7 +1317,7 @@ export async function copyHtmlToClipboard(
         const handler = (e: ClipboardEvent) => {
             if (!e.clipboardData) return;
             e.clipboardData.setData('text/html', html);
-            e.clipboardData.setData('text/plain', plainText || html);
+            e.clipboardData.setData('text/plain', html);
             e.preventDefault();
         };
         const ta = document.createElement('textarea');
@@ -1320,15 +1341,9 @@ export async function copyHtmlToClipboard(
     }
 }
 
-export async function copySplitHtmlPart(
-    part: SplitHtmlPart,
-    mode: 'copy' | 'copy_code',
-    chatName: string
-): Promise<void> {
-    const label = `${chatName || 'RisuAI'} Log${part.totalParts > 1 ? ` (${part.partNumber}/${part.totalParts})` : ''}`;
-    const res = mode === 'copy'
-        ? await copyHtmlToClipboard(part.clipboardHtml, part.plainTextFallback, label)
-        : await copyTextToClipboard(part.inlineHtml, label);
+export async function copySplitHtmlPart(part: SplitHtmlPart, filePrefix = 'RisuAI'): Promise<void> {
+    const label = `${filePrefix} Log${part.totalParts > 1 ? ` (${part.partNumber}/${part.totalParts})` : ''}`;
+    const res = await copyHtmlToClipboard(part.inlineHtml, label);
 
     if (!res.ok) {
         if (res.reason === 'too_large' || res.reason === 'truncated') {
@@ -1340,49 +1355,47 @@ export async function copySplitHtmlPart(
     }
 }
 
-export async function saveSplitHtmlPart(part: SplitHtmlPart, chatName: string): Promise<void> {
-    const base = sanitizeFileName(chatName);
+export async function saveSplitHtmlPart(part: SplitHtmlPart, filePrefix = 'risu_log'): Promise<void> {
+    const base = sanitizeFileName(filePrefix);
     const suffix = part.totalParts > 1 ? `_part${part.partNumber}` : '';
     await downloadFile(`${base}_log${suffix}.html`, new TextEncoder().encode(part.fullHtml));
 }
 
 export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 'save'): Promise<void> {
     const text = await buildPlainTextLog(options);
-    if (!text) {
-        throw new Error('추출할 메시지 내용이 없습니다.');
-    }
+    if (!text) throw new Error('추출할 메시지 내용이 없습니다.');
+    const base = sanitizeFileName(options.char?.name || options.chatName || 'risu_log');
     if (mode === 'copy') {
-        const res = await copyTextToClipboard(text, `${options.chatName || 'RisuAI'} Text Log`);
+        const res = await copyTextToClipboard(text, `${base} Text Log`);
         if (!res.ok) throw new Error('텍스트 클립보드 복사에 실패했습니다.');
     } else {
-        await downloadFile(`${sanitizeFileName(options.chatName)}_log.txt`, new TextEncoder().encode(text));
+        await downloadFile(`${base}_log.txt`, new TextEncoder().encode(text));
     }
 }
 
 export async function exportLogAsHtml(
     options: LogExportOptions,
-    mode: 'copy' | 'copy_code' | 'save',
+    mode: 'copy' | 'save',
     splitMode: HtmlSplitMode = 'auto_60k'
 ): Promise<{ parts: SplitHtmlPart[] }> {
+    const base = sanitizeFileName(options.char?.name || options.chatName || 'risu_log');
     if (mode === 'save') {
         const preview = await buildHtmlLogPreview(options);
         if (!preview.inlineHtml) throw new Error('추출할 메시지 내용이 없습니다.');
         options.onProgress?.(98, 'HTML 파일 저장 중...');
-        await downloadFile(`${sanitizeFileName(options.chatName)}_log.html`, new TextEncoder().encode(preview.fullHtml));
+        await downloadFile(`${base}_log.html`, new TextEncoder().encode(preview.fullHtml));
         return { parts: [] };
     }
 
     const parts = await buildSplitHtmlParts(options, splitMode);
-    if (parts.length === 0) {
-        throw new Error('추출할 메시지 내용이 없습니다.');
-    }
-    options.onProgress?.(98, parts.length > 1 ? `파트 1/${parts.length} 복사 중...` : '클립보드에 복사 중...');
-    await copySplitHtmlPart(parts[0], mode, options.chatName);
+    if (parts.length === 0) throw new Error('추출할 메시지 내용이 없습니다.');
+    options.onProgress?.(98, parts.length > 1 ? `파트 1/${parts.length} 복사 중...` : 'HTML 복사 중...');
+    await copySplitHtmlPart(parts[0], base);
     return { parts };
 }
 
 // ---------------------------------------------------------------------------
-// PNG Image Rendering (Uses Exact Same Minimalist HTML)
+// PNG Rendering (Automatically Renders Turns Expanded so Content is Visible)
 // ---------------------------------------------------------------------------
 
 async function waitForImagesLoaded(container: HTMLElement): Promise<void> {
@@ -1400,10 +1413,7 @@ async function waitForImagesLoaded(container: HTMLElement): Promise<void> {
                         return;
                     }
                     const timer = setTimeout(() => resolve(), 4000);
-                    const done = () => {
-                        clearTimeout(timer);
-                        resolve();
-                    };
+                    const done = () => { clearTimeout(timer); resolve(); };
                     img.addEventListener('load', done, { once: true });
                     img.addEventListener('error', done, { once: true });
                 })
@@ -1427,10 +1437,12 @@ export async function exportLogAsPng(
     options: LogExportOptions,
     mode: 'copy' | 'save'
 ): Promise<{ partCount: number }> {
-    const { norm, extracted } = await prepareExtractedMessages(options);
-    if (extracted.length === 0) {
-        throw new Error('추출할 메시지 내용이 없습니다.');
-    }
+    // Render turns open in PNG so static image actually displays every response cleanly
+    const { norm, extracted } = await prepareExtractedMessages({
+        ...options,
+        foldMode: options.foldMode === 'flat' ? 'flat' : 'open',
+    });
+    if (extracted.length === 0) throw new Error('추출할 메시지 내용이 없습니다.');
 
     const widthPx = norm.imageWidthPx;
     const pixelRatio = norm.pixelRatio;
@@ -1447,7 +1459,7 @@ export async function exportLogAsPng(
 
     const wrap = document.createElement('div');
     wrap.style.width = `${widthPx}px`;
-    wrap.style.padding = '24px 22px 28px';
+    wrap.style.padding = '18px 16px 22px';
     wrap.style.background = t.bg;
     wrap.style.color = t.text;
     wrap.style.font = `${norm.fontSizePx}px/${norm.lineHeight} ${FONT_STACK}`;
@@ -1460,26 +1472,23 @@ export async function exportLogAsPng(
     const maxCssHeightPerSlice = Math.floor(MAX_CANVAS_HEIGHT_PX / pixelRatio);
 
     try {
-        const headerHtml = renderHeaderHtml(norm, { partNumber: 1, totalParts: 1, count: extracted.length });
         const slicesHtml: string[] = [];
-        let currentItems: string[] = headerHtml ? [headerHtml] : [];
-        wrap.innerHTML = headerHtml;
-        await waitForImagesLoaded(wrap);
-        let currentHeight = wrap.scrollHeight;
+        let currentItems: string[] = [];
+        let currentHeight = 40;
 
         for (let i = 0; i < extracted.length; i++) {
-            const nodeHtml = renderMessageHtml(extracted[i], norm, currentItems.length === (headerHtml ? 1 : 0));
+            const nodeHtml = renderMessageHtml(extracted[i], norm, i === extracted.length - 1);
             const probe = document.createElement('div');
             probe.innerHTML = nodeHtml;
             wrap.appendChild(probe);
             await waitForImagesLoaded(probe);
-            const h = probe.offsetHeight + 16;
+            const h = probe.offsetHeight + 12;
             wrap.removeChild(probe);
 
             if (currentItems.length > 0 && currentHeight + h > maxCssHeightPerSlice && mode === 'save') {
                 slicesHtml.push(currentItems.join(''));
-                currentItems = [renderMessageHtml(extracted[i], norm, true)];
-                currentHeight = h + 52;
+                currentItems = [nodeHtml];
+                currentHeight = h + 40;
             } else {
                 currentItems.push(nodeHtml);
                 currentHeight += h;
@@ -1492,7 +1501,7 @@ export async function exportLogAsPng(
             effectiveRatio = Math.max(0.75, Math.min(effectiveRatio, 10000 / Math.max(1, currentHeight)));
         }
 
-        const baseName = sanitizeFileName(norm.chatName);
+        const baseName = sanitizeFileName(norm.char?.name || norm.chatName || 'risu_log');
         const totalSlices = slicesHtml.length;
 
         for (let sIdx = 0; sIdx < totalSlices; sIdx++) {
