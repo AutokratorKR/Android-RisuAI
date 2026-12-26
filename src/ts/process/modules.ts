@@ -7,7 +7,7 @@ import { v4 } from "uuid"
 import { convertExternalLorebook } from "./lorebook.svelte"
 import { compressImage } from '../media'
 import { decodeRPack, encodeRPack } from "../rpack/rpack_js"
-import { DBState, HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer } from "../stores.svelte"
+import { DBState, HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer, selIdState } from "../stores.svelte"
 import {get} from "svelte/store"
 import { convertCharacterToModule, convertModuleToCharacter } from "../interchangeability"
 import { exportCharacterCard, importCharacterProcess } from "../characterCards"
@@ -634,6 +634,7 @@ export async function applyModule() {
 }
 
 let lastModuleIds:string = ''
+let lastModuleCharId:number = -999
 
 export function moduleUpdate(){
 
@@ -641,6 +642,9 @@ export function moduleUpdate(){
     const m = getModules()
 
     const ids = m.map((m) => m.id).join('-')
+    const currentCharId = selIdState.selId
+    const charChanged = lastModuleCharId !== currentCharId
+    lastModuleCharId = currentCharId
     
     let moduleHideIcon = false
     let backgroundEmbedding = ''
@@ -663,8 +667,13 @@ export function moduleUpdate(){
     HideIconStore.set(getCurrentCharacter()?.hideChatIcon || moduleHideIcon)
 
     if(lastModuleIds !== ids){
-        ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
         lastModuleIds = ids
+        // Only trigger global GUI reload + script cache wipe when modules change on the SAME character
+        // (e.g., user toggled a module). Switching characters already mounts fresh Chat/BackgroundDom
+        // views, and processScriptCache keys already include active script hashes!
+        if(!charChanged){
+            ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
+        }
     }
 }
 

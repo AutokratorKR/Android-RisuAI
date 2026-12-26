@@ -84,8 +84,8 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 let bestMatchCache = new Map<string, string>()
 let processScriptCache = new Map<string, string>()
 let processScriptCacheChars = 0
-const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = 200
-const PROCESS_SCRIPT_CACHE_MAX_CHARS = 10 * 1024 * 1024
+const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = 300
+const PROCESS_SCRIPT_CACHE_MAX_CHARS = 16 * 1024 * 1024
 
 const COMPILED_REGEX_CACHE_MAX = 512
 const compiledRegexCache = new Map<string, RegExp>()

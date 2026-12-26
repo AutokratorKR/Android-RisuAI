@@ -27,7 +27,7 @@ import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from
 import { loadRisuAccountData } from "./drive/accounter";
 import { decodeRisuSave, RisuSaveEncoder, type toSaveType } from "./storage/risuSave";
 import { saveKV } from "./storage/saveKV";
-import { registerSaveChangeTracking } from "./storage/saveChangeTracking.svelte";
+import { registerSaveChangeTracking, trackDeep } from "./storage/saveChangeTracking.svelte";
 import { AutoStorage } from "./storage/autoStorage";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -608,22 +608,22 @@ export async function saveDb() {
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.modules)
+            trackDeep(DBState.db.modules)
             changeTracker.modules = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.loadouts)
+            trackDeep(DBState.db.loadouts)
             changeTracker.loadouts = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.plugins)
+            trackDeep(DBState.db.plugins)
             changeTracker.plugins = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.pluginCustomStorage)
+            trackDeep(DBState.db.pluginCustomStorage)
             changeTracker.pluginCustomStorage = true
             saveTimeoutExecute()
         })

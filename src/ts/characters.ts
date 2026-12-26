@@ -600,9 +600,17 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
         cha.backgroundHTML ??= ''
         cha.backgroundCSS ??= ''
         cha.creation_date ??= Date.now()
-        cha.globalLore = updateLorebooks(cha.globalLore)
+        const updatedLore = updateLorebooks(cha.globalLore)
+        if (updatedLore !== cha.globalLore) {
+            cha.globalLore = updatedLore
+        }
+        let replacedCharRef = false
         if(!cha.newGenData){
-            cha = updateInlayScreen(cha)
+            const nextCha = updateInlayScreen(cha)
+            if (nextCha !== cha) {
+                cha = nextCha
+                replacedCharRef = true
+            }
         }
         // Migrate legacy 'none' value to '' for UI dropdown compatibility
         // Using '' because it's falsy, so `if (ttsMode)` correctly detects enabled TTS
@@ -610,6 +618,9 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
             cha.ttsMode = ''
         }
         cha.ttsMode ??= ''
+        if (replacedCharRef && typeof(indexOrCharacter) === 'number') {
+            setCharacterByIndex(indexOrCharacter, cha)
+        }
     }
     else{
         if((!cha.characterTalks) || cha.characterTalks.length !== cha.characters.length){
@@ -628,9 +639,8 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     if(checkNullish(cha.customscript)){
         cha.customscript = []
     }
-    cha.lastInteraction = Date.now()
-    if(typeof(indexOrCharacter) === 'number'){
-        setCharacterByIndex(indexOrCharacter, cha)
+    if (arg.updateInteraction !== false) {
+        cha.lastInteraction = Date.now()
     }
     for(let i = 0; i < cha.chats.length; i++){
         const chat = cha.chats[i]
@@ -646,6 +656,18 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
 }
 
 export function updateLorebooks(book:loreBook[]){
+    if (!Array.isArray(book) || book.length === 0) return book
+    let needsUpdate = false
+    for (let i = 0; i < book.length; i++) {
+        const v = book[i]
+        if (!v || v.bookVersion === undefined || v.bookVersion < 2) {
+            needsUpdate = true
+            break
+        }
+    }
+    if (!needsUpdate) {
+        return book
+    }
     return book.map((v) => {
         v.bookVersion ??= 1
         if(v.bookVersion >= 2){

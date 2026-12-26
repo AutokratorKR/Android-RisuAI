@@ -48,6 +48,16 @@
     }
     let mountInstances: Map<number, ChatInstance> = new Map();
     let elementByHash: Map<number, HTMLElement> = new Map();
+    let hydrationSeq = 0;
+    let hydrationRaf = 0;
+
+    function cancelPendingHydration() {
+        hydrationSeq++;
+        if (hydrationRaf) {
+            cancelAnimationFrame(hydrationRaf);
+            hydrationRaf = 0;
+        }
+    }
 
     //Non-cryptographic hash function to generate a unique hash for each message
     function hashCode(str:string):number {
@@ -63,10 +73,15 @@
         return hash;
     }
 
+    const INITIAL_SYNC_MOUNT_COUNT = 5;
+    const CHUNK_MOUNT_COUNT = 4;
+
     const updateChatBody = () => {
         if(!chatBody){
             return
         }
+
+        cancelPendingHydration();
 
         let prevElement: HTMLElement | null = null;
         let currentHashes: Set<number> = new Set();
@@ -91,67 +106,44 @@
 
         const reloadPointerMap = get(ReloadChatPointer);
 
-        for(let i=loadStart ; i >= loadEnd; i--){
-            if(i < 0) break; // Prevent out of bounds
+        interface PlannedRow {
+            i: number;
+            message: Message;
+            messageLargePortrait: boolean;
+            isStreaming: boolean;
+            activeStreamingMessage: boolean;
+            currentHash: number;
+            alreadyMounted: boolean;
+        }
+
+        const planned: PlannedRow[] = [];
+        let newMountCount = 0;
+
+        for(let i = loadStart; i >= loadEnd; i--){
+            if(i < 0) break;
             const message = messages[i];
             const messageLargePortrait = message.role === 'user' ? (userIconPortrait ?? false) : ((currentCharacter as character).largePortrait ?? false);
             const reloadPointer = reloadPointerMap[i] ?? 0;
             const isStreaming = currentChat?.isStreaming === true && i === messages.length - 1 && message.role === 'char';
             const activeStreamingMessage = i === activeStreamingIndex && message.role === 'char';
             const hashMessageData = activeStreamingMessage ? '' : message.data;
-            let hashd = hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + isStreaming.toString();
+            const hashd = hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + isStreaming.toString();
             const currentHash = hashCode(hashd);
             currentHashes.add(currentHash);
-            if(!hashes.has(currentHash)){
-                const b = document.createElement('div');
-                b.setAttribute('x-hashed', currentHash.toString());
-                b.classList.add('chat-message-container');
-                const inst = mount(Chat, {
-                    target: b,
-                    props: {
-                        message: message.data,
-                        isLastMemory: false,
-                        idx: i,
-                        totalLength: messages.length,
-                        img: message.role === 'user' ? userImage : charImage,
-                        onReroll: onReroll,
-                        unReroll: unReroll,
-                        rerollIcon: 'dynamic',
-                        character: simpleChar,
-                        largePortrait: messageLargePortrait,
-                        messageGenerationInfo: message.generationInfo,
-                        role: message.role,
-                        isStreaming,
-                        name: message.role === 'user' ? currentUsername : currentCharacter.name,
-                        isComment: message.isComment ?? false,
-                        disabled: message.disabled ?? false,
-                        isOptimizedStreamingMessage: activeStreamingMessage,
-                        streamingOptimizationMode: performanceMode,
-                        rawStreamingText: message.data,
-                    },
-
-                })
-                mountInstances.set(currentHash, inst);
-                elementByHash.set(currentHash, b);
-                if(prevElement){
-                    chatBody.insertBefore(b, prevElement.nextSibling);
-                }
-                else{
-                    chatBody.prepend(b);
-                }
-                prevElement = b;
-            }
-            else{
-                mountInstances.get(currentHash)?.updateStreamingDisplay?.({
-                    isOptimizedStreamingMessage: activeStreamingMessage,
-                    streamingOptimizationMode: performanceMode,
-                    rawStreamingText: message.data,
-                })
-                prevElement = elementByHash.get(currentHash) ?? chatBody.querySelector(`[x-hashed="${currentHash}"]`);
-            }
-            
+            const alreadyMounted = hashes.has(currentHash);
+            if (!alreadyMounted) newMountCount++;
+            planned.push({
+                i,
+                message,
+                messageLargePortrait,
+                isStreaming,
+                activeStreamingMessage,
+                currentHash,
+                alreadyMounted,
+            });
         }
 
+        // Unmount stale messages from previous character/chat first so old heavy DOM is freed immediately
         //@ts-expect-error Set<T> requires type arg, and Set.difference needs 'esnext' lib (polyfilled by Core-js)
         const toRemove:Set = hashes.difference(currentHashes);
         toRemove.forEach((hash) => {
@@ -165,14 +157,103 @@
             if(element){
                 chatBody.removeChild(element);
             }
+            hashes.delete(hash);
         });
 
-        hashes = currentHashes;
-        
+        const mountOrReuseRow = (row: PlannedRow): HTMLElement | null => {
+            if (!hashes.has(row.currentHash)) {
+                const b = document.createElement('div');
+                b.setAttribute('x-hashed', row.currentHash.toString());
+                b.classList.add('chat-message-container');
+                const inst = mount(Chat, {
+                    target: b,
+                    props: {
+                        message: row.message.data,
+                        isLastMemory: false,
+                        idx: row.i,
+                        totalLength: messages.length,
+                        img: row.message.role === 'user' ? userImage : charImage,
+                        onReroll: onReroll,
+                        unReroll: unReroll,
+                        rerollIcon: 'dynamic',
+                        character: simpleChar,
+                        largePortrait: row.messageLargePortrait,
+                        messageGenerationInfo: row.message.generationInfo,
+                        role: row.message.role,
+                        isStreaming: row.isStreaming,
+                        name: row.message.role === 'user' ? currentUsername : currentCharacter.name,
+                        isComment: row.message.isComment ?? false,
+                        disabled: row.message.disabled ?? false,
+                        isOptimizedStreamingMessage: row.activeStreamingMessage,
+                        streamingOptimizationMode: performanceMode,
+                        rawStreamingText: row.message.data,
+                    },
+                });
+                mountInstances.set(row.currentHash, inst);
+                elementByHash.set(row.currentHash, b);
+                hashes.add(row.currentHash);
+                if (prevElement && prevElement.parentElement === chatBody) {
+                    chatBody.insertBefore(b, prevElement.nextSibling);
+                } else {
+                    chatBody.prepend(b);
+                }
+                return b;
+            } else {
+                mountInstances.get(row.currentHash)?.updateStreamingDisplay?.({
+                    isOptimizedStreamingMessage: row.activeStreamingMessage,
+                    streamingOptimizationMode: performanceMode,
+                    rawStreamingText: row.message.data,
+                });
+                return elementByHash.get(row.currentHash) ?? chatBody.querySelector(`[x-hashed="${row.currentHash}"]`);
+            }
+        };
+
+        // Fast synchronous path when adding only a few messages (live chatting / streaming)
+        if (newMountCount <= INITIAL_SYNC_MOUNT_COUNT + 1) {
+            for (const row of planned) {
+                prevElement = mountOrReuseRow(row);
+            }
+            hashes = currentHashes;
+            return;
+        }
+
+        // Progressive visible-first mounting on character open / chat switch:
+        // Immediately mount the newest 5 messages filling the screen so heavy Lua/regex bots open
+        // without blocking, then hydrate off-screen older messages in smooth 4-item animation frames.
+        let mountedNewSoFar = 0;
+        let nextIdx = 0;
+        while (nextIdx < planned.length) {
+            const row = planned[nextIdx];
+            if (!row.alreadyMounted && mountedNewSoFar >= INITIAL_SYNC_MOUNT_COUNT) {
+                break;
+            }
+            if (!row.alreadyMounted) mountedNewSoFar++;
+            prevElement = mountOrReuseRow(row);
+            nextIdx++;
+        }
+
+        if (nextIdx < planned.length) {
+            const seq = hydrationSeq;
+            const pump = () => {
+                hydrationRaf = 0;
+                if (seq !== hydrationSeq || !chatBody) return;
+                let batch = 0;
+                while (nextIdx < planned.length && batch < CHUNK_MOUNT_COUNT) {
+                    const row = planned[nextIdx++];
+                    prevElement = mountOrReuseRow(row);
+                    batch++;
+                }
+                if (nextIdx < planned.length) {
+                    hydrationRaf = requestAnimationFrame(pump);
+                }
+            };
+            hydrationRaf = requestAnimationFrame(pump);
+        }
     };
 
     onDestroy(() => {
         console.log('Unmounting Chats');
+        cancelPendingHydration();
         hashes.clear();
         mountInstances.forEach((inst) => {
             unmount(inst);

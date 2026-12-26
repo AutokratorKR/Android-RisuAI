@@ -500,6 +500,42 @@ export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], 
     emoAssetsCache = charEmoPaths
 }
 
+let lastAssetCacheSignature = ''
+
+function computeAssetListSignature(
+    charId: number,
+    charAssets: string[][],
+    emoAssets: string[][],
+    moduleAssets: string[][]
+): string {
+    let h1 = (charId ^ 0xdeadbeef) | 0
+    let h2 = (charAssets.length * 31 + emoAssets.length * 131 + moduleAssets.length * 997) | 0
+    const mixList = (list: string[][], tag: number) => {
+        h1 = Math.imul(h1 ^ tag, 2654435761)
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i]
+            if (!item) continue
+            const name = item[0] ?? ''
+            const src = item[1] ?? ''
+            const ext = item[2] ?? ''
+            h1 = Math.imul(h1 ^ name.length ^ (src.length << 8), 2654435761)
+            for (let j = 0; j < name.length; j++) {
+                h1 = Math.imul(h1 ^ name.charCodeAt(j), 2654435761)
+            }
+            for (let j = 0; j < src.length; j++) {
+                h2 = Math.imul(h2 ^ src.charCodeAt(j), 1597334677)
+            }
+            for (let j = 0; j < ext.length; j++) {
+                h2 = Math.imul(h2 ^ ext.charCodeAt(j), 1597334677)
+            }
+        }
+    }
+    mixList(charAssets, 1)
+    mixList(emoAssets, 2)
+    mixList(moduleAssets, 3)
+    return `${charId}:${charAssets.length}:${emoAssets.length}:${moduleAssets.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
+}
+
 $effect.root(() => {
     $effect(() => {
         const charId = selIdState.selId
@@ -511,7 +547,13 @@ $effect.root(() => {
         const charAssets = char.additionalAssets ?? []
         const emoAssets = char.emotionImages ?? []
         const moduleAssets = getModuleAssets()
+        const sig = computeAssetListSignature(charId, charAssets, emoAssets, moduleAssets)
 
+        if (assetsCache && emoAssetsCache && lastAssetCacheSignature === sig) {
+            return
+        }
+
+        lastAssetCacheSignature = sig
         resetAssetsCache(charAssets, emoAssets, moduleAssets)
     })
 })
@@ -520,6 +562,9 @@ const imageCBS = ['img', 'image', 'emotion', 'asset', 'bg', 'raw', 'path', 'sour
 const videoExtensions = ['mp4', 'webm', 'avi', 'm4p', 'm4v']
 
 async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|character, mode:'normal'|'back', arg:{ch:number}){
+    if (!data || !data.includes('{{')) {
+        return data
+    }
     const assetWidthString = (DBState.db.assetWidth && DBState.db.assetWidth !== -1 || DBState.db.assetWidth === 0) ? `max-width:${DBState.db.assetWidth}rem;` : ''
 
     if (char.type === 'character' && (!assetsCache || !emoAssetsCache)) {
@@ -715,6 +760,9 @@ function trimmer(str:string){
 const blobUrlCache = new Map<string, string>()
 
 async function parseInlayAssets(data:string){
+    if (!data || !data.includes('{{inlay')) {
+        return data
+    }
     const inlayMatch = data.match(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g)
     if(inlayMatch){
         for(const inlay of inlayMatch){
@@ -770,8 +818,59 @@ function parseThoughtsAndTools(data:string){
     })
 }
 
-const BACK_PIPELINE_CACHE_MAX = 16
+function fastHash128(str: string): string {
+    let h1 = 0xdeadbeef | 0
+    let h2 = 0x41c6ce57 | 0
+    let h3 = 0x9e3779b9 | 0
+    let h4 = 0x85ebca6b | 0
+    const len = str.length
+    for (let i = 0; i < len; i++) {
+        const ch = str.charCodeAt(i)
+        h1 = Math.imul(h1 ^ ch, 2654435761)
+        h2 = Math.imul(h2 ^ ch, 1597334677)
+        h3 = Math.imul(h3 ^ (ch + i), 2246822519)
+        h4 = Math.imul(h4 ^ (ch ^ (i << 1)), 3266489917)
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+    h3 = Math.imul(h3 ^ (h3 >>> 16), 2246822507) ^ Math.imul(h4 ^ (h4 >>> 13), 3266489909)
+    h4 = Math.imul(h4 ^ (h4 >>> 16), 2246822507) ^ Math.imul(h3 ^ (h3 >>> 13), 3266489909)
+    return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}:${(h3 >>> 0).toString(36)}:${(h4 >>> 0).toString(36)}`
+}
+
+const BACK_PIPELINE_CACHE_MAX = 24
 const backPipelineCache = new Map<string, string>()
+
+const MARKDOWN_STAGE_CACHE_MAX_ENTRIES = 120
+const MARKDOWN_STAGE_CACHE_MAX_CHARS = 12 * 1024 * 1024
+const markdownStageCache = new Map<string, string>()
+let markdownStageCacheChars = 0
+
+function setBoundedCache(
+    cache: Map<string, string>,
+    key: string,
+    val: string,
+    maxEntries: number,
+    maxChars: number,
+    getChars: () => number,
+    setChars: (n: number) => void,
+) {
+    if (val.length > maxChars / 2) return
+    const prev = cache.get(key)
+    if (prev !== undefined) {
+        setChars(getChars() - prev.length)
+        cache.delete(key)
+    }
+    cache.set(key, val)
+    setChars(getChars() + val.length)
+    while (cache.size > maxEntries || getChars() > maxChars) {
+        const oldestKey = cache.keys().next().value
+        if (oldestKey === undefined) break
+        const oldestVal = cache.get(oldestKey) ?? ''
+        cache.delete(oldestKey)
+        setChars(getChars() - oldestVal.length)
+    }
+}
 
 export async function ParseMarkdown(
     data:string,
@@ -806,7 +905,7 @@ export async function ParseMarkdown(
     data = parseThoughtsAndTools(data)
 
     if (mode === 'back' && data && !data.includes('{{')) {
-        const backCacheKey = `${DBState.db?.hideAllImages ? 1 : 0}|${DBState.db?.returnCSSError ? 1 : 0}|${DBState.db?.colorSchemeName ?? ''}|${data}`
+        const backCacheKey = `${DBState.db?.hideAllImages ? 1 : 0}|${DBState.db?.returnCSSError ? 1 : 0}|${DBState.db?.colorSchemeName ?? ''}|${fastHash128(data)}`
         const cachedBack = backPipelineCache.get(backCacheKey)
         if (cachedBack !== undefined) {
             backPipelineCache.delete(backCacheKey)
@@ -823,13 +922,33 @@ export async function ParseMarkdown(
         return result
     }
 
-    data = encodeStyle(data)
-    if(mode === 'normal' || mode === 'notrim'){
-        data = await renderHighlightableMarkdown(data)
+    if (mode === 'normal' || mode === 'notrim') {
+        const mdKey = `${DBState.db?.customQuotes ? 1 : 0}|${DBState.db?.customQuotes ? (DBState.db?.customQuotesData?.join('\0') ?? '') : ''}|${DBState.db?.unformatQuotes ? 1 : 0}|${DBState.db?.blockquoteStyling ? 1 : 0}|${fastHash128(data)}`
+        const cachedMd = markdownStageCache.get(mdKey)
+        if (cachedMd !== undefined) {
+            markdownStageCache.delete(mdKey)
+            markdownStageCache.set(mdKey, cachedMd)
+            data = cachedMd
+        } else {
+            const encoded = encodeStyle(data)
+            const rendered = await renderHighlightableMarkdown(encoded)
+            setBoundedCache(
+                markdownStageCache,
+                mdKey,
+                rendered,
+                MARKDOWN_STAGE_CACHE_MAX_ENTRIES,
+                MARKDOWN_STAGE_CACHE_MAX_CHARS,
+                () => markdownStageCacheChars,
+                (n) => { markdownStageCacheChars = n },
+            )
+            data = rendered
+        }
 
-        if(mode === 'notrim'){
+        if (mode === 'notrim') {
             return data
         }
+    } else {
+        data = encodeStyle(data)
     }
     // pretranslate output is the LLM translation input and its cache key, so it
     // keeps the short placeholder path. The display pass themes it afterwards.
@@ -868,8 +987,8 @@ export async function parseOnboardingHTML(data:string, char:character){
     return trimMarkdown(data, onboardingPurifyConfig)
 }
 
-const TRIM_CACHE_MAX_ENTRIES = 64
-const TRIM_CACHE_MAX_CHARS = 6 * 1024 * 1024
+const TRIM_CACHE_MAX_ENTRIES = 120
+const TRIM_CACHE_MAX_CHARS = 12 * 1024 * 1024
 const trimMarkdownCache = new Map<string, string>()
 let trimMarkdownCacheChars = 0
 
@@ -881,7 +1000,8 @@ function getTrimCacheKey(
 ): string {
     const cfgTag = purifyConfig === trimPurifyConfig ? '0' : (purifyConfig === onboardingPurifyConfig ? '1' : '2')
     const schemeTag = themeImages ? String(DBState.db?.colorSchemeName ?? '') : ''
-    return `${cfgTag}|${hideAllImages ? 1 : 0}|${themeImages ? 1 : 0}|${schemeTag}|${data}`
+    const cssErrTag = DBState.db?.returnCSSError ? '1' : '0'
+    return `${cfgTag}|${hideAllImages ? 1 : 0}|${themeImages ? 1 : 0}|${cssErrTag}|${schemeTag}|${fastHash128(data)}`
 }
 
 export function trimMarkdown(
@@ -903,7 +1023,9 @@ export function trimMarkdown(
     // output and user scripts can author one directly. Only its position in the
     // parsed tree is relied on.
     const hasRisuStyle = data.includes('<risu-style')
-    const canCacheTrim = !hasRisuStyle && (purifyConfig === trimPurifyConfig || purifyConfig === onboardingPurifyConfig)
+    // Cache BOTH plain and <risu-style> sanitized outputs (pure function of data + config + flags)
+    // so heavy CSS-panel bots like Saintess Punch! skip DOMPurify + decodeStyle on return switches!
+    const canCacheTrim = purifyConfig === trimPurifyConfig || purifyConfig === onboardingPurifyConfig
     let trimCacheKey = ''
     if (canCacheTrim) {
         trimCacheKey = getTrimCacheKey(data, purifyConfig, themeImages, hideAllImages)
