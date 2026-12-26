@@ -6,7 +6,7 @@ import { risuChatParser } from '../process/scripts';
 import { runLuaEditTrigger } from '../process/scriptings';
 import { runTrigger } from '../process/triggers';
 import { getCurrentChat } from '../storage/database.svelte';
-import { downloadFile, readImage } from '../globalApi.svelte';
+import { downloadFile, getFileSrc, readImage } from '../globalApi.svelte';
 import { getInlayAsset } from '../process/files/inlays';
 import { getModuleAssets, getModuleRegexScripts, getModuleTriggers } from '../process/modules';
 import { getUserIcon, getUserName } from '../util';
@@ -44,58 +44,58 @@ export const MINIMAL_LOG_THEMES: Record<MinimalLogThemeId, MinimalLogThemePalett
     paper: {
         id: 'paper',
         label: '페이퍼',
-        bg: '#fafaf9',
-        cardBg: '#fff',
-        userBg: '#f4f3f0',
-        text: '#262626',
-        dialogue: '#111',
-        thought: '#737373',
-        muted: '#8a8a8a',
-        rule: '#e6e5e2',
-        accent: '#404040',
-        quoteBorder: '#d4d4d4',
+        bg: '#f7f7f5',
+        cardBg: '#fcfcfb',
+        userBg: '#efeee9',
+        text: '#2d3138',
+        dialogue: '#16243a',
+        thought: '#647082',
+        muted: '#697485',
+        rule: '#e1dfd9',
+        accent: '#354b6e',
+        quoteBorder: '#c9c6bd',
     },
     ink: {
         id: 'ink',
         label: '잉크 다크',
-        bg: '#141416',
-        cardBg: '#19191d',
-        userBg: '#202026',
-        text: '#d4d4d8',
-        dialogue: '#fafafa',
-        thought: '#8e8e96',
-        muted: '#71717a',
-        rule: '#2a2a30',
-        accent: '#a1a1aa',
-        quoteBorder: '#3f3f46',
+        bg: '#16181d',
+        cardBg: '#1d2027',
+        userBg: '#242833',
+        text: '#d7dce5',
+        dialogue: '#f2f5fa',
+        thought: '#98a3b6',
+        muted: '#8b96aa',
+        rule: '#2f3440',
+        accent: '#9ec5fe',
+        quoteBorder: '#475063',
     },
     warm: {
         id: 'warm',
         label: '아이보리',
-        bg: '#f7f4ee',
-        cardBg: '#fbf9f5',
-        userBg: '#f0ebe1',
-        text: '#2e2a25',
-        dialogue: '#171411',
-        thought: '#7a7267',
-        muted: '#8c8377',
-        rule: '#e6dfd3',
-        accent: '#5c5246',
-        quoteBorder: '#d5cbb9',
+        bg: '#f5f1e8',
+        cardBg: '#faf7f0',
+        userBg: '#ede6d8',
+        text: '#3b332b',
+        dialogue: '#231b14',
+        thought: '#7b6f62',
+        muted: '#7f7365',
+        rule: '#e2dacb',
+        accent: '#634d39',
+        quoteBorder: '#cfc4b0',
     },
     slate: {
         id: 'slate',
         label: '미스트',
-        bg: '#f4f6f9',
-        cardBg: '#fff',
-        userBg: '#ebf0f6',
-        text: '#334155',
-        dialogue: '#0f172a',
-        thought: '#64748b',
-        muted: '#94a3b8',
-        rule: '#e2e8f0',
-        accent: '#475569',
-        quoteBorder: '#cbd5e1',
+        bg: '#eef2f7',
+        cardBg: '#f9fbfd',
+        userBg: '#e4ebf3',
+        text: '#2c3b4f',
+        dialogue: '#142338',
+        thought: '#5e7087',
+        muted: '#66788e',
+        rule: '#d8e1ec',
+        accent: '#33527a',
+        quoteBorder: '#bdc9d9',
     },
 };
 
@@ -130,6 +130,7 @@ export interface CopyClipboardResult {
 export interface HtmlPreviewResult {
     fullHtml: string;
     inlineHtml: string;
+    plainText: string;
     charCount: number;
     sizeKb: number;
     rawTextChars: number;
@@ -504,6 +505,49 @@ function decodeURIComponentSafe(s: string): string {
     }
 }
 
+function toUint8Array(raw: unknown): Uint8Array | null {
+    if (!raw) return null;
+    if (raw instanceof Uint8Array) return raw;
+    if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+    if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    return null;
+}
+
+async function readImageBytesSafe(path: string): Promise<Uint8Array | null> {
+    try {
+        const raw = await readImage(path);
+        const bytes = toUint8Array(raw);
+        if (bytes && bytes.byteLength > 0 && isLikelyImagePayload(bytes)) {
+            return bytes;
+        }
+    } catch {}
+    // Fallback via getFileSrc (handles Capacitor asset URL / Hub / SW paths)
+    try {
+        if (typeof getFileSrc === 'function') {
+            const url = await getFileSrc(path);
+            if (url) {
+                if (url.startsWith('data:image/')) {
+                    const base64Idx = url.indexOf('base64,');
+                    if (base64Idx >= 0 && typeof atob === 'function') {
+                        const bin = atob(url.slice(base64Idx + 7));
+                        const arr = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                        if (arr.byteLength > 0 && isLikelyImagePayload(arr)) return arr;
+                    }
+                } else {
+                    const resp = await fetch(url);
+                    if (resp.ok) {
+                        const ct = resp.headers.get('content-type')?.split(';')[0]?.trim();
+                        const buf = new Uint8Array(await resp.arrayBuffer());
+                        if (isLikelyImagePayload(buf, ct)) return buf;
+                    }
+                }
+            }
+        }
+    } catch {}
+    return null;
+}
+
 async function resolveAssetCandidateToDataUrl(
     rawUrl: string,
     index: AssetLookupIndex,
@@ -563,28 +607,24 @@ async function resolveAssetCandidateToDataUrl(
                 ? [decodedPath]
                 : [decodedPath, `assets/${decodedPath}`];
             for (const c of candidates) {
-                try {
-                    const imgBytes = await readImage(c);
-                    if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
-                        const du = bytesToDataUrl(imgBytes, undefined, c);
-                        cache.set(trimmed, du);
-                        return du;
-                    }
-                } catch {}
+                const imgBytes = await readImageBytesSafe(c);
+                if (imgBytes) {
+                    const du = bytesToDataUrl(imgBytes, undefined, c);
+                    cache.set(trimmed, du);
+                    return du;
+                }
             }
         }
     }
 
     // 3. Direct storage path (assets/...)
     if (trimmed.startsWith('assets/') || trimmed.startsWith('assets\\')) {
-        try {
-            const imgBytes = await readImage(trimmed);
-            if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
-                const du = bytesToDataUrl(imgBytes, undefined, trimmed);
-                cache.set(trimmed, du);
-                return du;
-            }
-        } catch {}
+        const imgBytes = await readImageBytesSafe(trimmed);
+        if (imgBytes) {
+            const du = bytesToDataUrl(imgBytes, undefined, trimmed);
+            cache.set(trimmed, du);
+            return du;
+        }
     }
 
     // 4. Bare asset name or pipe-delimited composite tag (e.g. "Renee_Nun_smoking|Monastery_Office_1|None")
@@ -597,24 +637,28 @@ async function resolveAssetCandidateToDataUrl(
             if (isUiChromeAssetName(cand)) continue;
             const matchedPath = lookupInIndex(cand, index);
             if (matchedPath) {
-                try {
-                    const imgBytes = await readImage(matchedPath);
-                    if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
-                        const du = bytesToDataUrl(imgBytes, undefined, matchedPath);
-                        cache.set(trimmed, du);
-                        return du;
-                    }
-                } catch {}
+                const imgBytes = await readImageBytesSafe(matchedPath);
+                if (imgBytes) {
+                    const du = bytesToDataUrl(imgBytes, undefined, matchedPath);
+                    cache.set(trimmed, du);
+                    return du;
+                }
             }
         }
-        try {
-            const imgBytes = await readImage(trimmed);
-            if (imgBytes && imgBytes.byteLength > 0 && isLikelyImagePayload(imgBytes)) {
-                const du = bytesToDataUrl(imgBytes, undefined, trimmed);
+        const directBytes = await readImageBytesSafe(trimmed);
+        if (directBytes) {
+            const du = bytesToDataUrl(directBytes, undefined, trimmed);
+            cache.set(trimmed, du);
+            return du;
+        }
+        if (!trimmed.startsWith('assets/')) {
+            const prefixedBytes = await readImageBytesSafe(`assets/${trimmed}`);
+            if (prefixedBytes) {
+                const du = bytesToDataUrl(prefixedBytes, undefined, `assets/${trimmed}`);
                 cache.set(trimmed, du);
                 return du;
             }
-        } catch {}
+        }
     }
 
     // 5. External http(s) or blob URL
@@ -1390,25 +1434,25 @@ export function formatMinimalInlineText(
         }
         const tok = match[0];
         if ((tok.startsWith('**') && tok.endsWith('**')) || (tok.startsWith('__') && tok.endsWith('__'))) {
-            parts.push(`<b>${escapeHtml(tok.slice(2, -2))}</b>`);
+            parts.push(`<strong style="color:${theme.dialogue};font-weight:700">${escapeHtml(tok.slice(2, -2))}</strong>`);
         } else if (tok.startsWith('“') || tok.startsWith('"') || tok.startsWith('「') || tok.startsWith('『')) {
             if (opts.highlightDialogue) {
-                parts.push(`<b style="color:${theme.dialogue};font-weight:600">${escapeHtml(tok)}</b>`);
+                parts.push(`<strong style="color:${theme.dialogue};font-weight:600">${escapeHtml(tok)}</strong>`);
             } else {
                 parts.push(escapeHtml(tok));
             }
         } else if (tok.startsWith('‘') || tok.startsWith("'")) {
             if (opts.highlightThoughts) {
-                parts.push(`<i style="color:${theme.thought}">${escapeHtml(tok)}</i>`);
+                parts.push(`<em style="color:${theme.thought};font-style:italic">${escapeHtml(tok)}</em>`);
             } else {
                 parts.push(escapeHtml(tok));
             }
         } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
             const inner = tok.slice(1, -1);
             if (opts.highlightThoughts) {
-                parts.push(`<i style="color:${theme.thought}">${escapeHtml(inner)}</i>`);
+                parts.push(`<em style="color:${theme.thought};font-style:italic">${escapeHtml(inner)}</em>`);
             } else {
-                parts.push(`<i>${escapeHtml(inner)}</i>`);
+                parts.push(`<em style="color:${theme.text};font-style:italic">${escapeHtml(inner)}</em>`);
             }
         } else {
             parts.push(escapeHtml(tok));
@@ -1859,10 +1903,10 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
         const blk = msg.blocks[i];
         const isLast = i === msg.blocks.length - 1;
         if (blk.kind === 'img') {
-            const baseImgCss = `max-width:100%;height:auto;border-radius:6px;display:block;margin:${isLast ? '10px auto 0' : '10px auto 12px'}`;
+            const baseImgCss = `max-width:100%;height:auto;border-radius:6px;display:block;margin:0 auto`;
             const imgCss = blk.extraCss ? `${baseImgCss};${blk.extraCss}` : baseImgCss;
             parts.push(
-                `<img src="${blk.src}"${blk.alt ? ` alt="${escapeHtml(blk.alt)}"` : ''} style="${imgCss}">`
+                `<div style="text-align:center;margin:${isLast ? '10px 0 0' : '10px 0 12px'}"><img src="${blk.src}"${blk.alt ? ` alt="${escapeHtml(blk.alt)}"` : ''} class="fr-fic fr-dib" style="${imgCss}"></div>`
             );
         } else if (blk.kind === 'hr') {
             parts.push(`<hr style="border:0;border-top:1px solid ${t.rule};margin:14px 0">`);
@@ -1872,14 +1916,15 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
                 .map((line) => formatMinimalInlineText(line, t, inlineOpts))
                 .join('<br>');
             parts.push(
-                `<div style="border-left:2px solid ${t.quoteBorder};padding-left:10px;color:${t.thought};margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</div>`
+                `<div style="border-left:2px solid ${t.quoteBorder};padding-left:10px;color:${t.thought};line-height:${norm.lineHeight};margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</div>`
             );
         } else {
             const htmlText = blk.text
                 .split('\n')
                 .map((line) => formatMinimalInlineText(line, t, inlineOpts))
                 .join('<br>');
-            parts.push(`<p style="margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</p>`);
+            // Explicit color on every <p> prevents Arca Live dark mode from overriding inherited text color
+            parts.push(`<p style="margin:${isLast ? '0' : '0 0 11px'};color:${t.text};line-height:${norm.lineHeight}">${htmlText}</p>`);
         }
     }
 
@@ -1888,7 +1933,7 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
 
 function renderTurnLabelHtml(msg: ExtractedMessage, norm: ReturnType<typeof normalizeOptions>): string {
     const avatarTag = norm.includeAvatars && msg.avatarDataUrl
-        ? `<img src="${msg.avatarDataUrl}" width="18" height="18" style="border-radius:50%;vertical-align:middle;margin-right:6px;object-fit:cover">`
+        ? `<img src="${msg.avatarDataUrl}" width="18" height="18" class="fr-fic fr-dii" style="border-radius:50%;vertical-align:middle;margin-right:6px">`
         : '';
     const numStr = norm.includeTurnNumber ? String(msg.turnSeq).padStart(2, '0') : '';
     const spkStr = norm.includeSpeakerNames ? escapeHtml(msg.speaker) : '';
@@ -1909,16 +1954,18 @@ function renderMessageHtml(
     const label = renderTurnLabelHtml(msg, norm);
     const marginBottom = isLastInPart ? '0' : '10px';
     const boxBg = isUser ? t.userBg : t.cardBg;
+    // Lock card background against Arca Live dark-mode auto-inversion using linear-gradient
+    const bgLock = `background-color:${boxBg};background-image:linear-gradient(${boxBg},${boxBg})`;
 
     if (norm.foldMode === 'flat') {
         const header = (norm.includeSpeakerNames || norm.includeTurnNumber)
             ? `<div style="font-size:12px;font-weight:600;color:${isUser ? t.accent : t.muted};margin:0 0 8px;letter-spacing:.02em">${label}</div>`
             : '';
-        return `<div style="margin:0 0 ${marginBottom};padding:14px 16px;border:1px solid ${t.rule};border-radius:8px;background:${boxBg}">${header}${inner}</div>`;
+        return `<div style="margin:0 0 ${marginBottom};padding:14px 16px;border:1px solid ${t.rule};border-radius:8px;${bgLock};color:${t.text}">${header}${inner}</div>`;
     }
 
     const openAttr = norm.foldMode === 'open' ? ' open' : '';
-    return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;background:${boxBg}"><summary style="cursor:pointer;padding:10px 14px;font-size:13px;font-weight:600;color:${isUser ? t.accent : t.muted};letter-spacing:.01em">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule}">${inner}</div></details>`;
+    return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;${bgLock};color:${t.text}"><summary style="padding:10px 14px;font-size:13px;font-weight:600;color:${isUser ? t.accent : t.muted};letter-spacing:.01em;${bgLock}">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule};color:${t.text}">${inner}</div></details>`;
 }
 
 function renderBotHeaderHtml(
@@ -1931,10 +1978,10 @@ function renderBotHeaderHtml(
     const t = norm.theme;
 
     const imgCell = botMainImageDataUrl
-        ? `<div style="display:table-cell;width:72px;vertical-align:middle"><img src="${botMainImageDataUrl}" width="72" height="72" alt="${escapeHtml(botName)}" style="display:block;width:72px;height:72px;border-radius:12px;object-fit:cover;border:1px solid ${t.rule}"></div>`
+        ? `<div style="display:table-cell;width:72px;vertical-align:middle"><img src="${botMainImageDataUrl}" width="72" height="72" alt="${escapeHtml(botName)}" class="fr-fic fr-dii" style="display:block;width:72px;height:72px;border-radius:12px;border:1px solid ${t.rule}"></div>`
         : '';
     const namePad = botMainImageDataUrl ? 'padding-left:14px' : '';
-    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}</div></div></div>`;
+    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule};color:${t.dialogue}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}</div></div></div>`;
 }
 
 function wrapMinimalContainer(
@@ -1942,9 +1989,10 @@ function wrapMinimalContainer(
     norm: ReturnType<typeof normalizeOptions>
 ): { inlineHtml: string; fullHtml: string } {
     const t = norm.theme;
-    const rootStyle = `max-width:680px;margin:0 auto;padding:16px 14px;background:${t.bg};color:${t.text};font:${norm.fontSizePx}px/${norm.lineHeight} ${FONT_STACK};word-break:keep-all;box-sizing:border-box`;
+    // Use only Arca Live sanitizer-allowed properties (explicit font-size/line-height/font-family + dark-mode bg lock)
+    const rootStyle = `max-width:680px;margin:0 auto;padding:16px 14px;background-color:${t.bg};background-image:linear-gradient(${t.bg},${t.bg});color:${t.text};font-size:${norm.fontSizePx}px;line-height:${norm.lineHeight};font-family:${FONT_STACK}`;
     const inlineHtml = minifyInlineHtml(`<div style="${rootStyle}">${bodyHtml}</div>`);
-    const fullHtml = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:14px 10px;background:${t.bg}">${inlineHtml}</body></html>`;
+    const fullHtml = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:14px 10px;background-color:${t.bg};color:${t.text}">${inlineHtml}</body></html>`;
     return { inlineHtml, fullHtml };
 }
 
@@ -2080,10 +2128,15 @@ export async function buildHtmlLogPreview(options: LogExportOptions): Promise<Ht
     const botHeader = renderBotHeaderHtml(norm, botMainImageDataUrl);
     const body = botHeader + extracted.map((m, idx) => renderMessageHtml(m, norm, idx === extracted.length - 1)).join('');
     const wrapped = wrapMinimalContainer(body, norm);
+    const plainText = extracted
+        .map((m) => `[${String(m.turnSeq).padStart(2, '0')} · ${m.speaker}]\n${m.plainText}`)
+        .join('\n\n')
+        .trim();
 
     return {
         fullHtml: wrapped.fullHtml,
         inlineHtml: wrapped.inlineHtml,
+        plainText,
         charCount: wrapped.inlineHtml.length,
         sizeKb: utf8SizeKb(wrapped.inlineHtml),
         rawTextChars,
@@ -2132,18 +2185,76 @@ export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): P
 }
 
 /**
- * Unified HTML copy: puts rich HTML in `text/html` AND the clean inline HTML source in `text/plain`
- * so pasting into a rich editor pastes the formatted visual HTML (with <details> & images),
- * while pasting into a code/HTML-source editor pastes the exact minified HTML source cleanly.
+ * Adaptively re-compresses embedded data:image URIs inside a single unsplit HTML document
+ * so Android Binder's ClipData.newHtmlText always succeeds without splitting or dropping images.
+ */
+async function compressHtmlDataUrisToBudget(
+    html: string,
+    maxChars: number,
+    bgFill: string
+): Promise<string> {
+    if (!html || html.length <= maxChars || typeof document === 'undefined') return html;
+
+    const steps: { maxWidth: number; quality: number }[] = [
+        { maxWidth: 360, quality: 0.56 },
+        { maxWidth: 300, quality: 0.45 },
+        { maxWidth: 240, quality: 0.36 },
+        { maxWidth: 180, quality: 0.28 },
+    ];
+
+    let current = html;
+    for (const step of steps) {
+        if (current.length <= maxChars) break;
+        const uris = Array.from(new Set(current.match(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g) || []))
+            .filter((u) => u.length > 6000);
+        if (uris.length === 0) break;
+
+        const stepCache = new Map<string, string>();
+        let next = current;
+        for (const uri of uris) {
+            const smaller = await compressImageDataUrl(
+                uri,
+                { maxWidth: step.maxWidth, quality: step.quality, bgFill },
+                stepCache
+            );
+            if (smaller && smaller.length < uri.length) {
+                next = next.split(uri).join(smaller);
+            }
+        }
+        current = next;
+    }
+    return current;
+}
+
+/**
+ * Ensures <details> elements containing images are expanded (`<details open`) during clipboard paste
+ * so Arca Live's Froala Editor detects and auto-uploads every embedded data:image to ac.namu.la.
+ */
+export function prepareHtmlForRichEditorPaste(html: string): string {
+    if (!html) return '';
+    return html.replace(/<details(?![^>]*\bopen\b)([^>]*)>([\s\S]*?)<\/details>/gi, (full, attrs: string, inner: string) => {
+        if (/<img\b/i.test(inner)) {
+            return `<details open${attrs}>${inner}</details>`;
+        }
+        return full;
+    });
+}
+
+/**
+ * Copies rich HTML (`text/html`) paired with compact plain text (`text/plain`).
+ * Using real plain text (NEVER duplicating the entire HTML into text/plain) preserves
+ * Android Binder's full capacity for `text/html` so Arca Live Froala auto-uploads all images.
  */
 export async function copyHtmlToClipboard(
     html: string,
+    plainText = '',
     label = 'RisuAI HTML Log'
 ): Promise<CopyClipboardResult> {
+    const compactPlain = (plainText || 'RisuAI Log').slice(0, 2000);
     const plugin = getRisuNativePlugin();
     if (plugin) {
         try {
-            const res = await plugin.copyHtmlToClipboard({ html, plainText: html, label });
+            const res = await plugin.copyHtmlToClipboard({ html, plainText: compactPlain, label });
             return { ok: !!res?.ok, reason: res?.reason };
         } catch (err) {
             console.error('[chatLogExporter] native copyHtmlToClipboard failed:', err);
@@ -2156,7 +2267,7 @@ export async function copyHtmlToClipboard(
             await navigator.clipboard.write([
                 new ClipboardItem({
                     'text/html': new Blob([html], { type: 'text/html' }),
-                    'text/plain': new Blob([html], { type: 'text/plain' }),
+                    'text/plain': new Blob([compactPlain], { type: 'text/plain' }),
                 }),
             ]);
             return { ok: true };
@@ -2167,23 +2278,30 @@ export async function copyHtmlToClipboard(
         const handler = (e: ClipboardEvent) => {
             if (!e.clipboardData) return;
             e.clipboardData.setData('text/html', html);
-            e.clipboardData.setData('text/plain', html);
+            e.clipboardData.setData('text/plain', compactPlain);
             e.preventDefault();
         };
-        const ta = document.createElement('textarea');
-        ta.value = ' ';
-        ta.style.position = 'fixed';
-        ta.style.left = '-99999px';
-        ta.style.top = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.addEventListener('copy', handler);
+        const div = document.createElement('div');
+        div.textContent = 'RisuAI Log';
+        div.setAttribute('contenteditable', 'true');
+        div.style.position = 'fixed';
+        div.style.left = '-99999px';
+        div.style.top = '0';
+        document.body.appendChild(div);
+        div.focus();
+        const range = document.createRange();
+        range.selectNodeContents(div);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        document.addEventListener('copy', handler, true);
         let ok = false;
         try {
             ok = document.execCommand('copy');
         } finally {
-            document.removeEventListener('copy', handler);
-            document.body.removeChild(ta);
+            document.removeEventListener('copy', handler, true);
+            sel?.removeAllRanges();
+            document.body.removeChild(div);
         }
         return { ok };
     } catch {
@@ -2217,17 +2335,41 @@ export async function exportLogAsHtml(
         return { charCount: preview.charCount, sizeKb: preview.sizeKb, imageCount: preview.imageCount };
     }
 
+    const theme = MINIMAL_LOG_THEMES[options.theme ?? 'paper'] ?? MINIMAL_LOG_THEMES.paper;
+    let htmlForClipboard = prepareHtmlForRichEditorPaste(preview.inlineHtml);
+
+    // Keep single unsplit HTML safely within Android Binder's ClipData.newHtmlText ceiling
+    if (getRisuNativePlugin() && htmlForClipboard.length > 340_000) {
+        options.onProgress?.(90, '클립보드 용량에 맞춰 이미지 최적화 중...');
+        htmlForClipboard = await compressHtmlDataUrisToBudget(htmlForClipboard, 330_000, theme.cardBg);
+    }
+
     options.onProgress?.(98, 'HTML 복사 중...');
-    const res = await copyHtmlToClipboard(preview.inlineHtml, `${base} Log`);
+    let res = await copyHtmlToClipboard(htmlForClipboard, preview.plainText, `${base} Log`);
+
+    // If a strict OEM Binder limit still rejects it, step down image compression automatically (never splitting)
+    for (const fallbackBudget of [210_000, 140_000]) {
+        if (res.ok || (res.reason !== 'too_large' && res.reason !== 'truncated') || htmlForClipboard.length <= fallbackBudget) {
+            break;
+        }
+        options.onProgress?.(95, '이미지 추가 압축 후 재복사 중...');
+        htmlForClipboard = await compressHtmlDataUrisToBudget(htmlForClipboard, fallbackBudget, theme.cardBg);
+        res = await copyHtmlToClipboard(htmlForClipboard, preview.plainText, `${base} Log`);
+    }
+
     if (!res.ok) {
         if (res.reason === 'too_large' || res.reason === 'truncated') {
             throw new Error(
-                `로그 용량(${preview.charCount.toLocaleString()}자 / ${preview.sizeKb}KB)이 안드로이드 클립보드 한도를 초과했습니다. 이미지 화질을 [초경량]으로 낮추거나 [HTML 저장]을 이용해 주세요.`
+                `로그 용량(${htmlForClipboard.length.toLocaleString()}자 / ${utf8SizeKb(htmlForClipboard)}KB)이 안드로이드 클립보드 한도를 초과했습니다. 이미지 화질을 [초경량]으로 낮추거나 [HTML 저장]을 이용해 주세요.`
             );
         }
         throw new Error('HTML 클립보드 복사에 실패했습니다.');
     }
-    return { charCount: preview.charCount, sizeKb: preview.sizeKb, imageCount: preview.imageCount };
+    return {
+        charCount: htmlForClipboard.length,
+        sizeKb: utf8SizeKb(htmlForClipboard),
+        imageCount: preview.imageCount,
+    };
 }
 
 // ---------------------------------------------------------------------------

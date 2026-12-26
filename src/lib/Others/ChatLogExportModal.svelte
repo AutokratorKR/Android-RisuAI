@@ -296,7 +296,7 @@
                 previewCharCount = res.charCount;
                 previewSizeKb = res.sizeKb;
                 previewImageCount = res.imageCount;
-                showToast(`HTML 복사 완료 (${res.charCount.toLocaleString()}자 · ${res.sizeKb}KB)`);
+                showToast(`HTML 복사 완료 (${res.charCount.toLocaleString()}자) · 일반 글쓰기 본문에 붙여넣기하세요`);
             } else if (kind === 'html_save') {
                 const res = await exportLogAsHtml(opts, 'save');
                 previewCharCount = res.charCount;
@@ -583,10 +583,9 @@
                     </div>
 
                     <p class="text-[11px] text-neutral-500 leading-relaxed pt-1">
-                        • 상단에 봇 이름과 봇카드 메인 이미지가 표시되며 채팅 이름은 제외됩니다.<br />
-                        • 선택한 응답 전체가 분할 없이 하나의 최적화된 HTML로 출력됩니다.<br />
-                        • 정규식·루아(<code>editDisplay</code>) 스크립트의 에셋 표시 변경(교체·합성·필터·반전·숨김)이 자동 반영됩니다.<br />
-                        • <code class="text-neutral-400">[LBDATA START]~[LBDATA END]</code> 및 <code class="text-neutral-400">&lt;Thoughts&gt;</code> 블록은 자동 제외됩니다.
+                        • 아카라이브에 올릴 때는 코드 보기(<code>&lt;&gt;</code>)가 아닌 <strong>일반 글쓰기 본문에 바로 붙여넣기</strong>해야 에셋·봇카드 이미지가 자동 업로드됩니다.<br />
+                        • 모든 문단·대사·속마음에 명시적 글자색과 배경 잠금이 적용되어 아카라이브 다크모드에서도 선명하게 보입니다.<br />
+                        • 정규식·루아(<code>editDisplay</code>) 스크립트의 에셋 표시 변경(교체·합성·필터·반전·숨김)이 자동 반영되며, <code>[LBDATA]</code>·<code>&lt;Thoughts&gt;</code>는 제외됩니다.
                     </p>
                 </section>
             </div>

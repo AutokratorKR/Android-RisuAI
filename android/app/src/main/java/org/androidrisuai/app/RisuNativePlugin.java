@@ -821,7 +821,7 @@ public class RisuNativePlugin extends Plugin {
     @PluginMethod
     public void copyHtmlToClipboard(PluginCall call) {
         String html = call.getString("html");
-        String plainText = call.getString("plainText", "");
+        String plainText = call.getString("plainText", "RisuAI Log");
         String label = call.getString("label", "RisuAI HTML Log");
         if (html == null || html.isEmpty()) {
             JSObject ret = new JSObject();
@@ -830,7 +830,12 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        final String finalPlain = plainText != null ? plainText : html;
+        // Keep plainText short so maximum Android Binder IPC budget goes strictly to text/html
+        String trimmedPlain = (plainText != null && !plainText.isEmpty()) ? plainText : "RisuAI Log";
+        if (trimmedPlain.length() > 2000) {
+            trimmedPlain = trimmedPlain.substring(0, 2000);
+        }
+        final String finalPlain = trimmedPlain;
         final int expectedHtmlLen = html.length();
         Context ctx = getContext();
         if (ctx == null || getActivity() == null) {
@@ -853,59 +858,38 @@ public class RisuNativePlugin extends Plugin {
                     return;
                 }
 
-                // Prefer dual MIME (text/html + text/plain) when within Binder budget;
-                // for larger single unsplit HTML logs, fall back to single-copy text/plain
-                // which doubles available Android Binder clipboard capacity (~480K chars).
-                boolean copiedOk = false;
-                if (expectedHtmlLen + finalPlain.length() <= 440_000) {
-                    try {
-                        ClipData clip = ClipData.newHtmlText(safeLabel, finalPlain, html);
-                        cm.setPrimaryClip(clip);
-                        int verifiedLen = expectedHtmlLen;
-                        try {
-                            ClipData check = cm.getPrimaryClip();
-                            if (check != null && check.getItemCount() > 0) {
-                                String gotHtml = check.getItemAt(0).getHtmlText();
-                                verifiedLen = gotHtml != null ? gotHtml.length() : 0;
-                            } else {
-                                verifiedLen = 0;
-                            }
-                        } catch (Throwable verifyIgnored) {
-                        }
-                        if (verifiedLen >= expectedHtmlLen) {
-                            ret.put("verifiedLength", verifiedLen);
-                            ret.put("ok", true);
-                            copiedOk = true;
-                        }
-                    } catch (Throwable dualErr) {
-                        Log.w(TAG, "Dual HTML+text clipboard hit Binder limit, falling back to single-copy plain HTML", dualErr);
-                    }
+                // Always store genuine text/html via ClipData.newHtmlText (NEVER silently downgrade to
+                // plainText, which strips rich HTML & breaks Froala/Arca Live automatic image uploads).
+                ClipData clip = ClipData.newHtmlText(safeLabel, finalPlain, html);
+                try {
+                    cm.setPrimaryClip(clip);
+                } catch (Throwable firstErr) {
+                    // Retry once with minimal 10-char plainText to free extra Binder headroom
+                    ClipData tinyPlainClip = ClipData.newHtmlText(safeLabel, "RisuAI Log", html);
+                    cm.setPrimaryClip(tinyPlainClip);
                 }
 
-                if (!copiedOk) {
-                    ClipData plainClip = ClipData.newPlainText(safeLabel, html);
-                    cm.setPrimaryClip(plainClip);
-                    int verifiedLen = expectedHtmlLen;
-                    try {
-                        ClipData check = cm.getPrimaryClip();
-                        if (check != null && check.getItemCount() > 0) {
-                            CharSequence cs = check.getItemAt(0).getText();
-                            verifiedLen = cs != null ? cs.length() : 0;
-                        } else {
-                            verifiedLen = 0;
-                        }
-                    } catch (Throwable verifyIgnored) {
-                    }
-                    ret.put("verifiedLength", verifiedLen);
-                    if (verifiedLen == 0) {
-                        ret.put("ok", false);
-                        ret.put("reason", "too_large");
-                    } else if (verifiedLen < expectedHtmlLen) {
-                        ret.put("ok", false);
-                        ret.put("reason", "truncated");
+                int verifiedLen = expectedHtmlLen;
+                try {
+                    ClipData check = cm.getPrimaryClip();
+                    if (check != null && check.getItemCount() > 0) {
+                        String gotHtml = check.getItemAt(0).getHtmlText();
+                        verifiedLen = gotHtml != null ? gotHtml.length() : 0;
                     } else {
-                        ret.put("ok", true);
+                        verifiedLen = 0;
                     }
+                } catch (Throwable verifyIgnored) {
+                }
+
+                ret.put("verifiedLength", verifiedLen);
+                if (verifiedLen == 0) {
+                    ret.put("ok", false);
+                    ret.put("reason", "too_large");
+                } else if (verifiedLen < expectedHtmlLen) {
+                    ret.put("ok", false);
+                    ret.put("reason", "truncated");
+                } else {
+                    ret.put("ok", true);
                 }
                 call.resolve(ret);
             } catch (Throwable t) {
@@ -913,7 +897,7 @@ public class RisuNativePlugin extends Plugin {
                 ret.put("ok", false);
                 String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
                 boolean isBinderLimit = msg.contains("TransactionTooLarge")
-                    || expectedHtmlLen > 200_000;
+                    || expectedHtmlLen > 180_000;
                 ret.put("reason", isBinderLimit ? "too_large" : "failed");
                 ret.put("error", msg);
                 call.resolve(ret);

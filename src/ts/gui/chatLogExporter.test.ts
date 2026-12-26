@@ -46,6 +46,7 @@ vi.mock('../process/triggers', () => ({
 
 vi.mock('../globalApi.svelte', () => ({
     downloadFile: async () => {},
+    getFileSrc: async () => '',
     readImage: async (path: string) => IMAGE_FIXTURES[path] ?? (path.startsWith('assets/') ? makeFakePng(99) : null),
 }));
 
@@ -75,6 +76,7 @@ import {
     formatMinimalInlineText,
     MINIMAL_LOG_THEMES,
     minifyInlineHtml,
+    prepareHtmlForRichEditorPaste,
     stripExcludedLogBlocks,
 } from './chatLogExporter';
 
@@ -150,8 +152,8 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
         );
 
         expect(out).toContain("It's raining, Teresa's coat is wet.");
-        expect(out).toContain(`<b style="color:${theme.dialogue};font-weight:600">&quot;Don't worry,&quot;</b>`);
-        expect(out).toContain(`<i style="color:${theme.thought}">'정말 괜찮을까?'</i>`);
+        expect(out).toContain(`<strong style="color:${theme.dialogue};font-weight:600">&quot;Don't worry,&quot;</strong>`);
+        expect(out).toContain(`<em style="color:${theme.thought};font-style:italic">'정말 괜찮을까?'</em>`);
     });
 
     it('minifies inline styles, hex colors, whitespace, and empty tags', () => {
@@ -198,7 +200,18 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
         // 4. All 4 turn asset images resolved (+1 bot header image = 5 <img> tags total)
         expect(res.imageCount).toBe(4);
         expect((res.inlineHtml.match(/<img src="data:image\//g) || []).length).toBe(5);
-        // 5. Status brackets stripped cleanly
+        expect(res.inlineHtml).toContain('class="fr-fic fr-dii"');
+        expect(res.inlineHtml).toContain('class="fr-fic fr-dib"');
+        // 5. Explicit dark-mode-safe text color on every <p> and background-image lock (no bare <p>, no stripped <b>/<i>/font:)
+        expect(res.inlineHtml).toContain(`color:${MINIMAL_LOG_THEMES.paper.text}`);
+        expect(res.inlineHtml).toContain('background-image:linear-gradient(');
+        expect(res.inlineHtml).not.toMatch(/<p style="margin:[^";]+">/);
+        expect(res.inlineHtml).not.toContain('<b ');
+        expect(res.inlineHtml).not.toContain('<i ');
+        // 6. Rich paste preparation opens <details> containing <img> so Froala auto-uploads images
+        const pasteReady = prepareHtmlForRichEditorPaste(res.inlineHtml);
+        expect((pasteReady.match(/<details open\b/g) || []).length).toBe(3);
+        // 7. Status brackets stripped cleanly
         expect(res.inlineHtml).not.toContain('[Status|');
         expect(res.inlineHtml).not.toContain('★■');
 
