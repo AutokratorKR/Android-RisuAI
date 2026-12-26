@@ -151,9 +151,9 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
             { highlightDialogue: true, highlightThoughts: true }
         );
 
-        expect(out).toContain("It's raining, Teresa's coat is wet.");
-        expect(out).toContain(`<strong style="color:${theme.dialogue};font-weight:600">&quot;Don't worry,&quot;</strong>`);
-        expect(out).toContain(`<em style="color:${theme.thought};font-style:italic">'정말 괜찮을까?'</em>`);
+        expect(out).toContain(`<span style="color:transparent;text-shadow:0 0 0 ${theme.text}">It's raining, Teresa's coat is wet. </span>`);
+        expect(out).toContain(`<strong style="color:transparent;text-shadow:0 0 0 ${theme.dialogue};font-weight:600">&quot;Don't worry,&quot;</strong>`);
+        expect(out).toContain(`<em style="color:transparent;text-shadow:0 0 0 ${theme.thought};font-style:italic">'정말 괜찮을까?'</em>`);
     });
 
     it('minifies inline styles, hex colors, whitespace, and empty tags', () => {
@@ -202,8 +202,9 @@ describe('Minimalist Per-Turn Collapsible Chat Log Exporter', () => {
         expect((res.inlineHtml.match(/<img src="data:image\//g) || []).length).toBe(5);
         expect(res.inlineHtml).toContain('class="fr-fic fr-dii"');
         expect(res.inlineHtml).toContain('class="fr-fic fr-dib"');
-        // 5. Explicit dark-mode-safe text color on every <p> and background-image lock (no bare <p>, no stripped <b>/<i>/font:)
-        expect(res.inlineHtml).toContain(`color:${MINIMAL_LOG_THEMES.paper.text}`);
+        // 5. Arca Live dark-mode color lock (color:transparent;text-shadow:0 0 0 #hex) + background-image lock
+        expect(res.inlineHtml).toContain(`color:transparent;text-shadow:0 0 0 ${MINIMAL_LOG_THEMES.paper.text}`);
+        expect(res.inlineHtml).toContain(`color:transparent;text-shadow:0 0 0 ${MINIMAL_LOG_THEMES.paper.dialogue}`);
         expect(res.inlineHtml).toContain('background-image:linear-gradient(');
         expect(res.inlineHtml).not.toMatch(/<p style="margin:[^";]+">/);
         expect(res.inlineHtml).not.toContain('<b ');

@@ -140,10 +140,19 @@ export interface HtmlPreviewResult {
 const FONT_STACK = `-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif`;
 
 const IMAGE_QUALITY_PRESETS: Record<LogImageQuality, { maxWidth: number; quality: number }> = {
-    compact: { maxWidth: 360, quality: 0.58 },
-    balanced: { maxWidth: 480, quality: 0.74 },
-    high: { maxWidth: 720, quality: 0.85 },
+    compact: { maxWidth: 640, quality: 0.78 },
+    balanced: { maxWidth: 900, quality: 0.86 },
+    high: { maxWidth: 1280, quality: 0.92 },
 };
+
+/**
+ * Locks text color against Arca Live / mobile WebView dark-mode forced white-text inversion.
+ * `color:transparent` bypasses dark-mode text inverters while 0-blur `text-shadow:0 0 0 <hex>`
+ * paints the exact crisp glyph color on both light and dark modes.
+ */
+function lockedTextColorCss(hex: string): string {
+    return `color:transparent;text-shadow:0 0 0 ${hex}`;
+}
 
 // ---------------------------------------------------------------------------
 // Text Filtering & HTML Helpers
@@ -1272,6 +1281,8 @@ async function renderAssetSlotToDataUrl(
             return { src: fallback, extraCss: buildImgExtraCss(mergedPrimaryStyle, false) };
         }
 
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.fillStyle = opts.bgFill || '#1a1a1a';
         ctx.fillRect(0, 0, w, h);
 
@@ -1362,6 +1373,8 @@ async function compressImageDataUrl(
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
         if (!ctx) return dataUrl;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
 
         if (opts.squareSize) {
             const s = opts.squareSize;
@@ -1419,10 +1432,13 @@ type NarrativeBlock =
 export function formatMinimalInlineText(
     rawText: string,
     theme: MinimalLogThemePalette,
-    opts: { highlightDialogue: boolean; highlightThoughts: boolean }
+    opts: { highlightDialogue: boolean; highlightThoughts: boolean },
+    baseColorHex?: string
 ): string {
     if (!rawText) return '';
 
+    const baseColor = baseColorHex || theme.text;
+    const wrapBase = (s: string) => `<span style="${lockedTextColorCss(baseColor)}">${escapeHtml(s)}</span>`;
     const parts: string[] = [];
     const tokenRe = /(\*\*[^*\n]+?\*\*|__[^_\n]+?__|“[^”\n]+?”|"[^"\n]+?"|「[^」\n]+?」|『[^』\n]+?』|‘[^’\n]+?’|(?<![A-Za-z0-9])'[^'\n]+?'(?![A-Za-z0-9])|\*[^*\n]+?\*)/g;
 
@@ -1430,38 +1446,38 @@ export function formatMinimalInlineText(
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(rawText)) !== null) {
         if (match.index > lastIdx) {
-            parts.push(escapeHtml(rawText.slice(lastIdx, match.index)));
+            parts.push(wrapBase(rawText.slice(lastIdx, match.index)));
         }
         const tok = match[0];
         if ((tok.startsWith('**') && tok.endsWith('**')) || (tok.startsWith('__') && tok.endsWith('__'))) {
-            parts.push(`<strong style="color:${theme.dialogue};font-weight:700">${escapeHtml(tok.slice(2, -2))}</strong>`);
+            parts.push(`<strong style="${lockedTextColorCss(theme.dialogue)};font-weight:700">${escapeHtml(tok.slice(2, -2))}</strong>`);
         } else if (tok.startsWith('“') || tok.startsWith('"') || tok.startsWith('「') || tok.startsWith('『')) {
             if (opts.highlightDialogue) {
-                parts.push(`<strong style="color:${theme.dialogue};font-weight:600">${escapeHtml(tok)}</strong>`);
+                parts.push(`<strong style="${lockedTextColorCss(theme.dialogue)};font-weight:600">${escapeHtml(tok)}</strong>`);
             } else {
-                parts.push(escapeHtml(tok));
+                parts.push(wrapBase(tok));
             }
         } else if (tok.startsWith('‘') || tok.startsWith("'")) {
             if (opts.highlightThoughts) {
-                parts.push(`<em style="color:${theme.thought};font-style:italic">${escapeHtml(tok)}</em>`);
+                parts.push(`<em style="${lockedTextColorCss(theme.thought)};font-style:italic">${escapeHtml(tok)}</em>`);
             } else {
-                parts.push(escapeHtml(tok));
+                parts.push(wrapBase(tok));
             }
         } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
             const inner = tok.slice(1, -1);
             if (opts.highlightThoughts) {
-                parts.push(`<em style="color:${theme.thought};font-style:italic">${escapeHtml(inner)}</em>`);
+                parts.push(`<em style="${lockedTextColorCss(theme.thought)};font-style:italic">${escapeHtml(inner)}</em>`);
             } else {
-                parts.push(`<em style="color:${theme.text};font-style:italic">${escapeHtml(inner)}</em>`);
+                parts.push(`<em style="${lockedTextColorCss(baseColor)};font-style:italic">${escapeHtml(inner)}</em>`);
             }
         } else {
-            parts.push(escapeHtml(tok));
+            parts.push(wrapBase(tok));
         }
         lastIdx = tokenRe.lastIndex;
     }
 
     if (lastIdx < rawText.length) {
-        parts.push(escapeHtml(rawText.slice(lastIdx)));
+        parts.push(wrapBase(rawText.slice(lastIdx)));
     }
     return parts.join('');
 }
@@ -1913,18 +1929,19 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
         } else if (blk.kind === 'quote') {
             const htmlText = blk.text
                 .split('\n')
-                .map((line) => formatMinimalInlineText(line, t, inlineOpts))
+                .map((line) => formatMinimalInlineText(line, t, inlineOpts, t.thought))
                 .join('<br>');
             parts.push(
-                `<div style="border-left:2px solid ${t.quoteBorder};padding-left:10px;color:${t.thought};line-height:${norm.lineHeight};margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</div>`
+                `<div style="border-left:2px solid ${t.quoteBorder};padding-left:10px;${lockedTextColorCss(t.thought)};line-height:${norm.lineHeight};margin:${isLast ? '0' : '0 0 11px'}">${htmlText}</div>`
             );
         } else {
             const htmlText = blk.text
                 .split('\n')
-                .map((line) => formatMinimalInlineText(line, t, inlineOpts))
+                .map((line) => formatMinimalInlineText(line, t, inlineOpts, t.text))
                 .join('<br>');
-            // Explicit color on every <p> prevents Arca Live dark mode from overriding inherited text color
-            parts.push(`<p style="margin:${isLast ? '0' : '0 0 11px'};color:${t.text};line-height:${norm.lineHeight}">${htmlText}</p>`);
+            // Lock text color via transparent + 0-blur text-shadow on both <p> and inner spans
+            // so Arca Live dark mode never turns light-theme text white
+            parts.push(`<p style="margin:${isLast ? '0' : '0 0 11px'};${lockedTextColorCss(t.text)};line-height:${norm.lineHeight}">${htmlText}</p>`);
         }
     }
 
@@ -1932,13 +1949,15 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
 }
 
 function renderTurnLabelHtml(msg: ExtractedMessage, norm: ReturnType<typeof normalizeOptions>): string {
+    const t = norm.theme;
+    const labelColor = msg.role === 'user' ? t.accent : t.muted;
     const avatarTag = norm.includeAvatars && msg.avatarDataUrl
         ? `<img src="${msg.avatarDataUrl}" width="18" height="18" class="fr-fic fr-dii" style="border-radius:50%;vertical-align:middle;margin-right:6px">`
         : '';
     const numStr = norm.includeTurnNumber ? String(msg.turnSeq).padStart(2, '0') : '';
     const spkStr = norm.includeSpeakerNames ? escapeHtml(msg.speaker) : '';
     const labelText = [numStr, spkStr].filter(Boolean).join(' · ') || `#${msg.turnSeq}`;
-    return `${avatarTag}${labelText}`;
+    return `${avatarTag}<span style="${lockedTextColorCss(labelColor)}">${labelText}</span>`;
 }
 
 function renderMessageHtml(
@@ -1952,6 +1971,7 @@ function renderMessageHtml(
     if (!inner) return '';
 
     const label = renderTurnLabelHtml(msg, norm);
+    const labelColor = isUser ? t.accent : t.muted;
     const marginBottom = isLastInPart ? '0' : '10px';
     const boxBg = isUser ? t.userBg : t.cardBg;
     // Lock card background against Arca Live dark-mode auto-inversion using linear-gradient
@@ -1959,13 +1979,13 @@ function renderMessageHtml(
 
     if (norm.foldMode === 'flat') {
         const header = (norm.includeSpeakerNames || norm.includeTurnNumber)
-            ? `<div style="font-size:12px;font-weight:600;color:${isUser ? t.accent : t.muted};margin:0 0 8px;letter-spacing:.02em">${label}</div>`
+            ? `<div style="font-size:12px;font-weight:600;${lockedTextColorCss(labelColor)};margin:0 0 8px;letter-spacing:.02em">${label}</div>`
             : '';
-        return `<div style="margin:0 0 ${marginBottom};padding:14px 16px;border:1px solid ${t.rule};border-radius:8px;${bgLock};color:${t.text}">${header}${inner}</div>`;
+        return `<div style="margin:0 0 ${marginBottom};padding:14px 16px;border:1px solid ${t.rule};border-radius:8px;${bgLock};${lockedTextColorCss(t.text)}">${header}${inner}</div>`;
     }
 
     const openAttr = norm.foldMode === 'open' ? ' open' : '';
-    return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;${bgLock};color:${t.text}"><summary style="padding:10px 14px;font-size:13px;font-weight:600;color:${isUser ? t.accent : t.muted};letter-spacing:.01em;${bgLock}">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule};color:${t.text}">${inner}</div></details>`;
+    return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;${bgLock};${lockedTextColorCss(t.text)}"><summary style="padding:10px 14px;font-size:13px;font-weight:600;${lockedTextColorCss(labelColor)};letter-spacing:.01em;${bgLock}">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule};${lockedTextColorCss(t.text)}">${inner}</div></details>`;
 }
 
 function renderBotHeaderHtml(
@@ -1981,7 +2001,7 @@ function renderBotHeaderHtml(
         ? `<div style="display:table-cell;width:72px;vertical-align:middle"><img src="${botMainImageDataUrl}" width="72" height="72" alt="${escapeHtml(botName)}" class="fr-fic fr-dii" style="display:block;width:72px;height:72px;border-radius:12px;border:1px solid ${t.rule}"></div>`
         : '';
     const namePad = botMainImageDataUrl ? 'padding-left:14px' : '';
-    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule};color:${t.dialogue}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}</div></div></div>`;
+    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;letter-spacing:-.02em;line-height:1.3"><span style="${lockedTextColorCss(t.dialogue)}">${escapeHtml(botName)}</span></div></div></div>`;
 }
 
 function wrapMinimalContainer(
@@ -1989,8 +2009,8 @@ function wrapMinimalContainer(
     norm: ReturnType<typeof normalizeOptions>
 ): { inlineHtml: string; fullHtml: string } {
     const t = norm.theme;
-    // Use only Arca Live sanitizer-allowed properties (explicit font-size/line-height/font-family + dark-mode bg lock)
-    const rootStyle = `max-width:680px;margin:0 auto;padding:16px 14px;background-color:${t.bg};background-image:linear-gradient(${t.bg},${t.bg});color:${t.text};font-size:${norm.fontSizePx}px;line-height:${norm.lineHeight};font-family:${FONT_STACK}`;
+    // Use only Arca Live sanitizer-allowed properties + dark-mode bg & text-color lock
+    const rootStyle = `max-width:680px;margin:0 auto;padding:16px 14px;background-color:${t.bg};background-image:linear-gradient(${t.bg},${t.bg});${lockedTextColorCss(t.text)};font-size:${norm.fontSizePx}px;line-height:${norm.lineHeight};font-family:${FONT_STACK}`;
     const inlineHtml = minifyInlineHtml(`<div style="${rootStyle}">${bodyHtml}</div>`);
     const fullHtml = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:14px 10px;background-color:${t.bg};color:${t.text}">${inlineHtml}</body></html>`;
     return { inlineHtml, fullHtml };
@@ -2023,7 +2043,7 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
         if (raw) {
             botMainImageDataUrl = await compressImageDataUrl(
                 raw,
-                { maxWidth: 160, quality: 0.8, squareSize: 160, bgFill: norm.theme.bg },
+                { maxWidth: 256, quality: 0.9, squareSize: 256, bgFill: norm.theme.bg },
                 compressedCache
             );
         }
@@ -2185,45 +2205,33 @@ export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): P
 }
 
 /**
- * Adaptively re-compresses embedded data:image URIs inside a single unsplit HTML document
- * so Android Binder's ClipData.newHtmlText always succeeds without splitting or dropping images.
+ * Gently re-encodes ONLY large (> 24KB) embedded data:image URIs directly from the original
+ * high-resolution URIs (avoiding multi-generation JPEG degradation and protecting the bot header thumbnail)
+ * ONLY when Android Binder physically rejects the full-quality copy.
  */
-async function compressHtmlDataUrisToBudget(
-    html: string,
-    maxChars: number,
+async function recompressHtmlImagesFromOriginal(
+    originalHtml: string,
+    step: { maxWidth: number; quality: number },
     bgFill: string
 ): Promise<string> {
-    if (!html || html.length <= maxChars || typeof document === 'undefined') return html;
+    if (!originalHtml || typeof document === 'undefined') return originalHtml;
+    const uris = Array.from(new Set(originalHtml.match(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g) || []))
+        .filter((u) => u.length > 24000);
+    if (uris.length === 0) return originalHtml;
 
-    const steps: { maxWidth: number; quality: number }[] = [
-        { maxWidth: 360, quality: 0.56 },
-        { maxWidth: 300, quality: 0.45 },
-        { maxWidth: 240, quality: 0.36 },
-        { maxWidth: 180, quality: 0.28 },
-    ];
-
-    let current = html;
-    for (const step of steps) {
-        if (current.length <= maxChars) break;
-        const uris = Array.from(new Set(current.match(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g) || []))
-            .filter((u) => u.length > 6000);
-        if (uris.length === 0) break;
-
-        const stepCache = new Map<string, string>();
-        let next = current;
-        for (const uri of uris) {
-            const smaller = await compressImageDataUrl(
-                uri,
-                { maxWidth: step.maxWidth, quality: step.quality, bgFill },
-                stepCache
-            );
-            if (smaller && smaller.length < uri.length) {
-                next = next.split(uri).join(smaller);
-            }
+    const stepCache = new Map<string, string>();
+    let next = originalHtml;
+    for (const uri of uris) {
+        const smaller = await compressImageDataUrl(
+            uri,
+            { maxWidth: step.maxWidth, quality: step.quality, bgFill },
+            stepCache
+        );
+        if (smaller && smaller.length < uri.length) {
+            next = next.split(uri).join(smaller);
         }
-        current = next;
     }
-    return current;
+    return next;
 }
 
 /**
@@ -2336,31 +2344,41 @@ export async function exportLogAsHtml(
     }
 
     const theme = MINIMAL_LOG_THEMES[options.theme ?? 'paper'] ?? MINIMAL_LOG_THEMES.paper;
-    let htmlForClipboard = prepareHtmlForRichEditorPaste(preview.inlineHtml);
+    const originalPasteHtml = prepareHtmlForRichEditorPaste(preview.inlineHtml);
+    let htmlForClipboard = originalPasteHtml;
 
-    // Keep single unsplit HTML safely within Android Binder's ClipData.newHtmlText ceiling
-    if (getRisuNativePlugin() && htmlForClipboard.length > 340_000) {
-        options.onProgress?.(90, '클립보드 용량에 맞춰 이미지 최적화 중...');
-        htmlForClipboard = await compressHtmlDataUrisToBudget(htmlForClipboard, 330_000, theme.cardBg);
-    }
-
-    options.onProgress?.(98, 'HTML 복사 중...');
+    // 1. Always attempt 100% FULL user-selected image quality FIRST (zero premature downscaling!)
+    options.onProgress?.(94, '고화질 HTML 복사 중...');
     let res = await copyHtmlToClipboard(htmlForClipboard, preview.plainText, `${base} Log`);
 
-    // If a strict OEM Binder limit still rejects it, step down image compression automatically (never splitting)
-    for (const fallbackBudget of [210_000, 140_000]) {
-        if (res.ok || (res.reason !== 'too_large' && res.reason !== 'truncated') || htmlForClipboard.length <= fallbackBudget) {
-            break;
+    // 2. ONLY if Android OS Binder physically rejects the full-res payload, gently step down
+    //    directly from the original high-res images (never multi-generation JPEG, never blurry 180px)
+    if (!res.ok && (res.reason === 'too_large' || res.reason === 'truncated')) {
+        const gentleSteps = [
+            { maxWidth: 800, quality: 0.78 },
+            { maxWidth: 720, quality: 0.74 },
+            { maxWidth: 640, quality: 0.70 },
+            { maxWidth: 560, quality: 0.65 },
+            { maxWidth: 480, quality: 0.60 },
+            { maxWidth: 420, quality: 0.56 },
+        ];
+        for (let i = 0; i < gentleSteps.length; i++) {
+            const step = gentleSteps[i];
+            options.onProgress?.(95 + Math.min(3, i), `안드로이드 클립보드 한도 내 화질 자동 조정 (${step.maxWidth}px)...`);
+            const candidate = await recompressHtmlImagesFromOriginal(originalPasteHtml, step, theme.cardBg);
+            if (candidate.length >= htmlForClipboard.length) continue;
+            htmlForClipboard = candidate;
+            res = await copyHtmlToClipboard(htmlForClipboard, preview.plainText, `${base} Log`);
+            if (res.ok || (res.reason !== 'too_large' && res.reason !== 'truncated')) {
+                break;
+            }
         }
-        options.onProgress?.(95, '이미지 추가 압축 후 재복사 중...');
-        htmlForClipboard = await compressHtmlDataUrisToBudget(htmlForClipboard, fallbackBudget, theme.cardBg);
-        res = await copyHtmlToClipboard(htmlForClipboard, preview.plainText, `${base} Log`);
     }
 
     if (!res.ok) {
         if (res.reason === 'too_large' || res.reason === 'truncated') {
             throw new Error(
-                `로그 용량(${htmlForClipboard.length.toLocaleString()}자 / ${utf8SizeKb(htmlForClipboard)}KB)이 안드로이드 클립보드 한도를 초과했습니다. 이미지 화질을 [초경량]으로 낮추거나 [HTML 저장]을 이용해 주세요.`
+                `로그 용량(${htmlForClipboard.length.toLocaleString()}자 / ${utf8SizeKb(htmlForClipboard)}KB)이 안드로이드 클립보드 1MB 물리 한도를 초과했습니다. 메시지 수를 줄이거나 원본 고화질 [HTML 저장]을 이용해 주세요.`
             );
         }
         throw new Error('HTML 클립보드 복사에 실패했습니다.');

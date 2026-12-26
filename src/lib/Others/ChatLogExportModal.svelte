@@ -512,9 +512,9 @@
                         {#if includeImages}
                             <div class="grid grid-cols-3 gap-1.5">
                                 {#each [
-                                    { id: 'compact', label: '초경량 · 360px' },
-                                    { id: 'balanced', label: '균형 · 480px' },
-                                    { id: 'high', label: '고화질 · 720px' },
+                                    { id: 'compact', label: '경량 · 640px' },
+                                    { id: 'balanced', label: '선명 · 900px' },
+                                    { id: 'high', label: '원본급 · 1280px' },
                                 ] as q}
                                     <button
                                         type="button"
@@ -584,7 +584,7 @@
 
                     <p class="text-[11px] text-neutral-500 leading-relaxed pt-1">
                         • 아카라이브에 올릴 때는 코드 보기(<code>&lt;&gt;</code>)가 아닌 <strong>일반 글쓰기 본문에 바로 붙여넣기</strong>해야 에셋·봇카드 이미지가 자동 업로드됩니다.<br />
-                        • 모든 문단·대사·속마음에 명시적 글자색과 배경 잠금이 적용되어 아카라이브 다크모드에서도 선명하게 보입니다.<br />
+                        • 모든 텍스트에 <code>color:transparent;text-shadow</code> 색상 잠금이 적용되어 페이퍼·아이보리 등 밝은 테마도 아카라이브 다크모드에서 글자가 하얗게 반전되지 않습니다.<br />
                         • 정규식·루아(<code>editDisplay</code>) 스크립트의 에셋 표시 변경(교체·합성·필터·반전·숨김)이 자동 반영되며, <code>[LBDATA]</code>·<code>&lt;Thoughts&gt;</code>는 제외됩니다.
                     </p>
                 </section>
