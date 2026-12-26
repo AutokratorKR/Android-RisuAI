@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { PlusIcon, TrashIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ArrowUpDownIcon } from "@lucide/svelte";
+    import { PlusIcon, TrashIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ArrowUpDownIcon, GripVerticalIcon, ArrowUp, ArrowDown } from "@lucide/svelte";
     import { language } from "src/lang";
     import { alertConfirm, alertMd, alertSelect } from "src/ts/alert";
     import { TriangleAlert } from '@lucide/svelte';
@@ -14,36 +14,79 @@
     import TextAreaInput from "src/lib/UI/GUI/TextAreaInput.svelte";
     import { hotReloadPluginFiles } from "src/ts/plugins/apiV3/developMode";
     import PluginOrderModal from "src/lib/Others/PluginOrderModal.svelte";
+    import { longPressSortable, reorderList, wasJustDragged } from "src/ts/gui/longPressReorder";
 
     // Keyed by plugin name so the open panels stay with their plugins when the order changes.
     let showParams: string[] = $state([])
     let showOrder = $state(false)
+    let isDragging = $state(false)
+
+    let canReorder = $derived((DBState.db.plugins?.length ?? 0) > 1)
+
+    function reorderPlugins(fromIndex: number, toIndex: number) {
+        const next = reorderList(DBState.db.plugins ?? [], fromIndex, toIndex)
+        if (!next) return
+        DBState.db.plugins = next
+        loadPlugins()
+    }
 </script>
 
 <h2 class="mb-2 text-2xl font-bold mt-2">{language.plugin}</h2>
 
-<span class="text-draculared text-xs mb-4">{language.pluginWarn}</span>
+<span class="text-draculared text-xs mb-2">{language.pluginWarn}</span>
 
-<div class="border-solid border-darkborderc p-2 flex flex-col border-1 risu-panel risu-list risu-plugin-list">
+{#if canReorder}
+    <p class="text-xs text-textcolor2 mb-3">
+        플러그인 항목을 꾹 눌러 위아래로 드래그하면 로드 우선순위가 변경됩니다. (위쪽일수록 먼저 로드)
+    </p>
+{/if}
+
+<div
+    class="border-solid border-darkborderc p-2 flex flex-col border-1 risu-panel risu-list risu-plugin-list"
+    class:select-none={isDragging}
+    use:longPressSortable={{
+        enabled: canReorder,
+        onReorder: reorderPlugins,
+        onDragStateChange: (v) => { isDragging = v },
+    }}
+>
     {#if !DBState.db.plugins || DBState.db.plugins?.length === 0}
         <span class="text-textcolor2">{language.noPlugins}</span>
     {/if}
-    {#each DBState.db.plugins as plugin, i}
-        {#if i!==0}
+    {#each DBState.db.plugins as plugin, i (plugin)}
         <div
-            class="border-darkborderc mt-2 mb-2 w-full border-solid border-b-1 seperator"
-        ></div>
-        {/if}
+            data-sortable-item
+            class="border-darkborderc border-solid border-t-1 first:border-t-0 pt-2 pb-2 first:pt-0 last:pb-0 transition-colors"
+            style:touch-action="pan-y"
+        >
         <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div class="flex gap-2 risu-list-row" aria-labelledby="show-params" role='button' tabindex="0" onclick={() => {
-            if(showParams.includes(plugin.name)){
-                showParams.splice(showParams.indexOf(plugin.name),1)
-            }
-            else{
-                showParams.push(plugin.name)
-            }
-        }}>
-            <div class="font-bold grow">
+        <div
+            class="flex items-center gap-2 risu-list-row select-none"
+            aria-labelledby="show-params"
+            role='button'
+            tabindex="0"
+            oncontextmenu={(e) => {
+                if (canReorder) e.preventDefault()
+            }}
+            onclick={() => {
+                if (wasJustDragged()) return
+                if(showParams.includes(plugin.name)){
+                    showParams.splice(showParams.indexOf(plugin.name),1)
+                }
+                else{
+                    showParams.push(plugin.name)
+                }
+            }}
+        >
+            {#if canReorder}
+                <span class="shrink-0 text-textcolor2/70 cursor-grab flex items-center" aria-hidden="true">
+                    <GripVerticalIcon size={16} />
+                </span>
+            {/if}
+            <span class="shrink-0 min-w-5 text-center text-xs font-mono text-textcolor2 bg-textcolor/10 rounded px-1 py-0.5">
+                {i + 1}
+            </span>
+            <div class="font-bold grow min-w-0 truncate">
                 <span>
                     {plugin.displayName ?? plugin.name}
                 </span>
@@ -53,8 +96,33 @@
                     </span>
                 {/if}
             </div>
+            {#if canReorder}
+                <button
+                    class="no-sort p-1 text-textcolor2 hover:text-textcolor cursor-pointer disabled:opacity-25 disabled:cursor-default shrink-0"
+                    disabled={i === 0}
+                    aria-label="위로 이동"
+                    onclick={(e) => {
+                        e.stopPropagation()
+                        reorderPlugins(i, i - 1)
+                    }}
+                >
+                    <ArrowUp size={15} />
+                </button>
+                <button
+                    class="no-sort p-1 text-textcolor2 hover:text-textcolor cursor-pointer disabled:opacity-25 disabled:cursor-default shrink-0"
+                    disabled={i === DBState.db.plugins.length - 1}
+                    aria-label="아래로 이동"
+                    onclick={(e) => {
+                        e.stopPropagation()
+                        reorderPlugins(i, i + 1)
+                    }}
+                >
+                    <ArrowDown size={15} />
+                </button>
+            {/if}
             {#if plugin.version === 2 || plugin.version === "2.1"}
-                <button class="text-yellow-400 hover:gray-200 cursor-pointer" onclick={() => {
+                <button class="no-sort text-yellow-400 hover:gray-200 cursor-pointer shrink-0" onclick={(e) => {
+                    e.stopPropagation()
                     alertMd(language.pluginV2Warning);
                 }} >
                     <TriangleAlert />
@@ -68,8 +136,9 @@
                             href={link.link}
                             target="_blank"
                             rel="nofollow noopener noreferrer"
-                            class="text-textcolor2 hover:text-textcolor cursor-pointer"
+                            class="no-sort text-textcolor2 hover:text-textcolor cursor-pointer shrink-0"
                             title={link.hoverText}
+                            onclick={(e) => e.stopPropagation()}
                         >
                             <LinkIcon></LinkIcon>
                         </a>
@@ -81,8 +150,9 @@
                 {#await checkPluginUpdate(plugin) then updateInfo}
                     {#if updateInfo}
                         <button
-                            class="text-green-400 hover:gray-200 cursor-pointer"
-                            onclick={async () => {
+                            class="no-sort text-green-400 hover:gray-200 cursor-pointer shrink-0"
+                            onclick={async (e) => {
+                                e.stopPropagation()
                                 const v = await alertConfirm(
                                     language.pluginUpdateFoundInstallIt
                                 );
@@ -98,8 +168,9 @@
             {/if}
 
             <button
-                class="textcolor2 hover:gray-200 cursor-pointer"
+                class="no-sort textcolor2 hover:gray-200 cursor-pointer shrink-0"
                 onclick={async (e) => {
+                    e.stopPropagation()
                     plugin.enabled = !plugin.enabled
                     DBState.db.plugins[i] = plugin
                     loadPlugins()
@@ -115,8 +186,9 @@
 
             <!--Also, remove button.-->
             <button
-                class="textcolor2 hover:gray-200 cursor-pointer"
-                onclick={async () => {
+                class="no-sort textcolor2 hover:gray-200 cursor-pointer shrink-0"
+                onclick={async (e) => {
+                    e.stopPropagation()
                     const v = await alertConfirm(
                         language.removeConfirm +
                             (plugin.displayName ?? plugin.name),
@@ -143,7 +215,7 @@
             </span>
             <!--List up args-->
         {:else if Object.keys(plugin.arguments).filter((i) => !i.startsWith("hidden_")).length > 0 && showParams.includes(plugin.name)}
-            <div class="flex flex-col mt-2 bg-dark-900/50 p-3 risu-list-editor">
+            <div class="no-sort flex flex-col mt-2 bg-dark-900/50 p-3 risu-list-editor">
                 {#each Object.keys(plugin.arguments) as arg}
                     {#if !arg.startsWith("hidden_")}
                         {#if typeof(plugin?.argMeta?.[arg]?.divider) === 'string'}
@@ -242,6 +314,7 @@
                 {/each}
             </div>
         {/if}
+        </div>
     {/each}
 </div>
 <div class="text-textcolor2 mt-2 flex gap-2 risu-icon-row">
@@ -294,3 +367,24 @@
 {#if showOrder}
     <PluginOrderModal onclose={() => { showOrder = false }} />
 {/if}
+
+<style>
+    :global(.risu-reorder-chosen) {
+        background-color: var(--risu-theme-selected) !important;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    }
+
+    :global(.risu-reorder-ghost) {
+        opacity: 0.35;
+        background-color: var(--risu-theme-selected);
+    }
+
+    :global(.risu-reorder-fallback) {
+        opacity: 0.92 !important;
+        background-color: var(--risu-theme-darkbg) !important;
+        border: 1px solid var(--risu-theme-borderc) !important;
+        border-radius: 0.5rem;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+        z-index: 9999 !important;
+    }
+</style>
