@@ -60,11 +60,12 @@
     let rangeEnd = $state(Math.max(1, allMessages.length));
     let filterQuery = $state('');
 
-    // Minimalist style & optimization options (NO chat name header; per-turn collapsible by default)
+    // Minimalist style & optimization options (bot name + card main image header, NO chat name; per-turn collapsible by default)
     let theme = $state<MinimalLogThemeId>('paper');
     let foldMode = $state<TurnFoldMode>('folded');
     let fontSizePx = $state(15);
     let lineHeight = $state(1.85);
+    let includeBotHeader = $state(true);
     let includeSpeakerNames = $state(true);
     let includeTurnNumber = $state(true);
     let includeAvatars = $state(false);
@@ -186,6 +187,7 @@
             foldMode,
             fontSizePx,
             lineHeight,
+            includeBotHeader,
             includeSpeakerNames,
             includeTurnNumber,
             includeAvatars,
@@ -208,6 +210,7 @@
             foldMode,
             fontSizePx,
             lineHeight,
+            includeBotHeader ? 1 : 0,
             includeSpeakerNames ? 1 : 0,
             includeTurnNumber ? 1 : 0,
             includeAvatars ? 1 : 0,
@@ -633,6 +636,10 @@
                 <section class="space-y-2">
                     <h3 class="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">표시 · 정제</h3>
                     <div class="grid grid-cols-2 gap-2">
+                        <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer col-span-2">
+                            <input type="checkbox" bind:checked={includeBotHeader} class="accent-neutral-200" />
+                            <span>상단 봇 이름 · 봇카드 메인 이미지</span>
+                        </label>
                         <label class="flex items-center gap-2 p-2 rounded-md border border-neutral-800/80 bg-neutral-900/50 cursor-pointer">
                             <input type="checkbox" bind:checked={includeTurnNumber} class="accent-neutral-200" />
                             <span>응답 번호 (01, 02)</span>
@@ -679,7 +686,8 @@
                     </div>
 
                     <p class="text-[11px] text-neutral-500 leading-relaxed pt-1">
-                        • 채팅 이름 헤더 없이 각 응답만 깔끔하게 분리·접기(<code>&lt;details&gt;</code>)로 출력됩니다.<br />
+                        • 상단에 봇 이름과 봇카드 메인 이미지가 표시되며 채팅 이름은 제외됩니다.<br />
+                        • 정규식·루아(<code>editDisplay</code>) 스크립트의 에셋 표시 변경(교체·합성·필터·반전·숨김)이 자동 반영됩니다.<br />
                         • <code class="text-neutral-400">[LBDATA START]~[LBDATA END]</code> 및 <code class="text-neutral-400">&lt;Thoughts&gt;</code> 블록은 자동 제외됩니다.
                     </p>
                 </section>

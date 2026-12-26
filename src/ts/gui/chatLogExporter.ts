@@ -3,9 +3,12 @@ import { DBState } from '../stores.svelte';
 import type { character, customscript, groupChat } from '../storage/database.svelte';
 import { getDistance, resetAssetsCache, type CbsConditions } from '../parser/parser.svelte';
 import { risuChatParser } from '../process/scripts';
+import { runLuaEditTrigger } from '../process/scriptings';
+import { runTrigger } from '../process/triggers';
+import { getCurrentChat } from '../storage/database.svelte';
 import { downloadFile, readImage } from '../globalApi.svelte';
 import { getInlayAsset } from '../process/files/inlays';
-import { getModuleAssets, getModuleRegexScripts } from '../process/modules';
+import { getModuleAssets, getModuleRegexScripts, getModuleTriggers } from '../process/modules';
 import { getUserIcon, getUserName } from '../util';
 import { getRisuNativePlugin, uint8ToBase64 } from '../capacitorBridge';
 
@@ -105,6 +108,7 @@ export interface LogExportOptions {
     foldMode?: TurnFoldMode;
     fontSizePx?: number;
     lineHeight?: number;
+    includeBotHeader?: boolean;
     includeSpeakerNames?: boolean;
     includeTurnNumber?: boolean;
     includeAvatars?: boolean;
@@ -177,12 +181,26 @@ function selectTextSource(raw: string, mode: LogTextSourceMode): string {
     }
     if (hasGiga && (mode === 'auto' || mode === 'gigatrans')) {
         const blocks: string[] = [];
-        raw.replace(/<GigaTrans>([\s\S]*?)<\/GigaTrans>/gi, (_m, inner: string) => {
+        const outsideText = raw.replace(/<GigaTrans>([\s\S]*?)<\/GigaTrans>/gi, (_m, inner: string) => {
             const cleaned = inner.trim();
             if (cleaned) blocks.push(cleaned);
-            return '';
+            return '\n';
         });
-        if (blocks.length > 0) return blocks.join('\n\n');
+        if (blocks.length > 0) {
+            const innerCombined = blocks.join('\n\n');
+            // Preserve standalone asset/image tags placed outside <GigaTrans> if not already inside it
+            const outerAssets: string[] = [];
+            const assetTagRe = /<img\b[^>]*>|\{\{(?:img|image|asset|emotion|bg|raw|path|source|inlay|inlayed|inlayeddata)::[^}]+\}\}|!\[[^\]]*\]\([^)]+\)|<(?:img|image|pic)\s*(?:=|::?)\s*["']?[^"'>\n]+["']?\s*\/?>/gi;
+            let m: RegExpExecArray | null;
+            while ((m = assetTagRe.exec(outsideText)) !== null) {
+                if (!innerCombined.includes(m[0])) {
+                    outerAssets.push(m[0]);
+                }
+            }
+            return outerAssets.length > 0
+                ? `${outerAssets.join('\n')}\n\n${innerCombined}`
+                : innerCombined;
+        }
     }
     return raw.replace(/<\/?GigaTrans>/gi, '');
 }
@@ -237,12 +255,19 @@ function sanitizeFileName(name: string): string {
 // Comprehensive Asset Index & Resolution (Direct + Regex + Emotion + Inlay)
 // ---------------------------------------------------------------------------
 
+interface ParsedDisplayRegex {
+    script: customscript;
+    order: number;
+    actions: string[];
+    cleanFlags: string;
+}
+
 interface AssetLookupIndex {
     exact: Map<string, string>;
     noExt: Map<string, string>;
     normalized: Map<string, string>;
     entries: { lower: string; noExt: string; path: string }[];
-    imageRegexes: customscript[];
+    displayRegexes: ParsedDisplayRegex[];
 }
 
 function normalizeAssetKey(s: string): string {
@@ -290,30 +315,82 @@ function buildAssetLookupIndex(char?: character | groupChat): AssetLookupIndex {
         if (a && a[0] && a[1]) addEntry(a[0], a[1]);
     }
 
-    // Collect editdisplay regexes that convert custom tags into image/asset output
-    // while strictly skipping giant UI panels / status bars / preset overlays.
+    // Collect editdisplay regexes in exact RisuAI <order N> descending order so
+    // display-only asset swaps, chained rules, styling, compositing, move_top/bottom,
+    // and hiding all work identically to RisuAI — while skipping massive RPG HUD/panel overlays.
     const allScripts: customscript[] = [
         ...(DBState.db?.presetRegex ?? []),
         ...(char && char.type !== 'group' ? (char.customscript ?? []) : []),
         ...getModuleRegexScripts(),
     ];
-    const imageRegexes = allScripts.filter((s) => {
-        if (!s || s.type !== 'editdisplay' || !s.in || !s.out) return false;
-        if (s.out.length > 15000) return false; // skip giant UI panels / preset screens
-        const lowerOut = s.out.toLowerCase();
-        if (
+    const displayRegexes: ParsedDisplayRegex[] = [];
+    let orderChanged = false;
+
+    for (const rawScript of allScripts) {
+        if (!rawScript || rawScript.type !== 'editdisplay' || !rawScript.in) continue;
+        const out = rawScript.out ?? '';
+        if (out.length > 25000) continue; // skip giant 100KB+ UI panels / preset menus
+        const lowerOut = out.toLowerCase();
+        const isChromeUi =
             lowerOut.includes('status-tablet') ||
+            lowerOut.includes('status-window') ||
+            lowerOut.includes('status-hud') ||
             lowerOut.includes('ps-root') ||
             lowerOut.includes('panel-page') ||
             lowerOut.includes('skill-check') ||
-            lowerOut.includes('dice-board')
-        ) {
-            return false;
-        }
-        return /\{\{(?:img|image|asset|raw|emotion|bg)::|<img\b|background-image\s*:/i.test(s.out);
-    });
+            lowerOut.includes('dice-board') ||
+            lowerOut.includes('quest-details') ||
+            lowerOut.includes('custom-choice-button') ||
+            lowerOut.includes('status-bar') ||
+            lowerOut.includes('stat-panel');
+        if (isChromeUi) continue;
 
-    return { exact, noExt, normalized, entries, imageRegexes };
+        let order = 0;
+        const actions: string[] = [];
+        let rawFlag = rawScript.ableFlag ? (rawScript.flag || 'g') : 'g';
+        if (rawScript.ableFlag && rawFlag.includes('<')) {
+            rawFlag = rawFlag.replace(/<(.+?)>/g, (_m, inner: string) => {
+                for (const item of inner.split(',').map((v) => v.trim()).filter(Boolean)) {
+                    if (item.startsWith('order ')) {
+                        order = parseInt(item.substring(6), 10) || 0;
+                        orderChanged = true;
+                    } else {
+                        actions.push(item);
+                    }
+                }
+                return '';
+            });
+        }
+        const outNorm = out.replaceAll('$n', '\n');
+        if (
+            outNorm.startsWith('@@move_top') ||
+            outNorm.startsWith('@@move_bottom') ||
+            actions.includes('move_top') ||
+            actions.includes('move_bottom')
+        ) {
+            rawFlag = rawFlag.replace('g', '');
+        }
+        let cleanFlags = rawFlag
+            .trim()
+            .replace(/[^dgimsuvy]/g, '')
+            .split('')
+            .filter((v, i, a) => a.indexOf(v) === i)
+            .join('');
+        if (!cleanFlags) cleanFlags = 'u';
+
+        displayRegexes.push({
+            script: rawScript,
+            order,
+            actions,
+            cleanFlags,
+        });
+    }
+
+    if (orderChanged) {
+        displayRegexes.sort((a, b) => b.order - a.order);
+    }
+
+    return { exact, noExt, normalized, entries, displayRegexes };
 }
 
 function lookupInIndex(rawName: string, index: AssetLookupIndex): string | null {
@@ -327,6 +404,7 @@ function lookupInIndex(rawName: string, index: AssetLookupIndex): string | null 
     if (exactHit) return exactHit;
 
     const stripped = cleaned.replace(/\.[a-z0-9]{2,5}$/, '');
+    if (!stripped || stripped === 'none' || stripped === 'null' || stripped === 'empty') return null;
     const noExtHit = index.noExt.get(stripped);
     if (noExtHit) return noExtHit;
 
@@ -572,41 +650,663 @@ async function resolveAssetCandidateToDataUrl(
     return null;
 }
 
-/**
- * Extracts image asset names produced by a custom image-display regex match (e.g. [IMG:smile],
- * <img src="Char|Bg|Fx">, <scene:forest>, etc.) without importing bloated status/panel HTML.
- */
-function extractImageNamesFromRegexReplacement(replacementHtml: string): string[] {
-    const found: string[] = [];
-    const seen = new Set<string>();
-    const pushName = (raw: string) => {
-        const cleaned = raw.trim().replace(/^["']|["']$/g, '');
-        if (!cleaned || cleaned.includes('{{') || isUiChromeAssetName(cleaned)) return;
-        if (!seen.has(cleaned)) {
-            seen.add(cleaned);
-            found.push(cleaned);
+type SceneFxKind = 'night' | 'dark' | 'firelight' | 'rain' | 'snow' | 'fog';
+
+interface AssetDisplayStyle {
+    hidden: boolean;
+    bgRef: string | null;
+    bgPosition?: string;
+    filter?: string;
+    flipX?: boolean;
+    flipY?: boolean;
+    rotateDeg?: number;
+    opacity?: number;
+    objectFit?: 'cover' | 'contain' | 'fill';
+    objectPosition?: string;
+    aspectRatio?: number;
+    borderRadius?: string;
+    maxWidthCss?: string;
+    isAbsoluteOverlay?: boolean;
+    sceneFx?: SceneFxKind | null;
+}
+
+interface ImageLayerSpec {
+    candidates: string[];
+    style: AssetDisplayStyle;
+}
+
+interface ImageSlotSpec {
+    fgLayers: ImageLayerSpec[];
+    bgCandidates: string[];
+    containerStyle: AssetDisplayStyle;
+    alt?: string;
+}
+
+const TRACKED_ASSET_CSS_PROPS = new Set([
+    'display',
+    'visibility',
+    'opacity',
+    'filter',
+    'transform',
+    'background',
+    'background-image',
+    'background-position',
+    'background-size',
+    'object-fit',
+    'object-position',
+    'aspect-ratio',
+    'border-radius',
+    'width',
+    'max-width',
+    'height',
+    'max-height',
+    'position',
+]);
+
+function unwrapAssetMacro(raw: string): string {
+    const trimmed = (raw || '').trim().replace(/^["']|["']$/g, '');
+    const macro = trimmed.match(/^\{\{(?:raw|path|source|img|image|asset|emotion|bg)::([^}]+?)\}\}$/i);
+    return (macro ? macro[1] : trimmed).trim();
+}
+
+function extractUrlFromCssValue(cssVal: string): string | null {
+    if (!cssVal) return null;
+    const match = cssVal.match(/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)/i);
+    if (!match) return null;
+    const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (!raw || raw.startsWith('data:image/svg+xml')) return null;
+    const unwrapped = unwrapAssetMacro(raw);
+    if (!unwrapped || unwrapped.includes('{{') || isUiChromeAssetName(unwrapped)) return null;
+    return unwrapped;
+}
+
+function parseCssDeclarations(cssText: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!cssText) return out;
+    // Split on ';' outside parentheses/quotes
+    let depth = 0;
+    let quote: string | null = null;
+    let start = 0;
+    const parts: string[] = [];
+    for (let i = 0; i < cssText.length; i++) {
+        const ch = cssText[i];
+        if (quote) {
+            if (ch === quote && cssText[i - 1] !== '\\') quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === '(') {
+            depth++;
+        } else if (ch === ')' && depth > 0) {
+            depth--;
+        } else if (ch === ';' && depth === 0) {
+            parts.push(cssText.slice(start, i));
+            start = i + 1;
+        }
+    }
+    if (start < cssText.length) parts.push(cssText.slice(start));
+
+    for (const decl of parts) {
+        const colon = decl.indexOf(':');
+        if (colon <= 0) continue;
+        const prop = decl.slice(0, colon).trim().toLowerCase();
+        if (!TRACKED_ASSET_CSS_PROPS.has(prop)) continue;
+        const val = decl.slice(colon + 1).replace(/!important/gi, '').trim();
+        if (val) out[prop] = val;
+    }
+    return out;
+}
+
+function collectCssClassRules(html: string, backgroundHTML?: string): Map<string, Record<string, string>> {
+    const map = new Map<string, Record<string, string>>();
+    const ingestCss = (cssRaw: string) => {
+        if (!cssRaw) return;
+        // Strip comments & @keyframes blocks so static class rules stay clean
+        const cleaned = cssRaw
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/@(?:-webkit-)?keyframes\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, '');
+
+        const ruleRe = /([^{}@;]+)\{([^{}]+)\}/g;
+        let m: RegExpExecArray | null;
+        while ((m = ruleRe.exec(cleaned)) !== null) {
+            const selectorList = m[1];
+            const decls = parseCssDeclarations(m[2]);
+            if (Object.keys(decls).length === 0) continue;
+            for (const sel of selectorList.split(',')) {
+                const s = sel.trim();
+                // Match simple single-class selectors (optionally prefixed with tag like img.foo or div.foo)
+                const clsMatch = s.match(/^(?:[a-z0-9_-]+)?\.([A-Za-z0-9_-]+)$/);
+                if (!clsMatch) continue;
+                const clsName = clsMatch[1];
+                const prev = map.get(clsName) ?? {};
+                map.set(clsName, { ...prev, ...decls });
+            }
         }
     };
 
-    // Prioritize foreground <img> assets before CSS background-image
-    replacementHtml.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => {
-        const macro = src.match(/^\{\{(?:raw|img|image|asset|emotion|bg)::([^}]+?)\}\}$/i);
-        pushName(macro ? macro[1] : src);
-        return '';
-    });
-    replacementHtml.replace(/\{\{(?:img|image|asset|emotion|raw)::([^}]+?)\}\}/gi, (_m, name: string) => {
-        pushName(name);
-        return '';
-    });
-    if (found.length === 0) {
-        replacementHtml.replace(/background-image\s*:\s*url\(([^)]+)\)/gi, (_m, urlVal: string) => {
-            const inner = urlVal.trim().replace(/^["']|["']$/g, '');
-            const macro = inner.match(/^\{\{(?:raw|img|image|asset|bg)::([^}]+?)\}\}$/i);
-            pushName(macro ? macro[1] : inner);
+    if (backgroundHTML && backgroundHTML.length < 150000) {
+        backgroundHTML.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, css: string) => {
+            ingestCss(css);
             return '';
         });
     }
-    return found;
+    html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, css: string) => {
+        ingestCss(css);
+        return '';
+    });
+    return map;
+}
+
+function detectSceneFxFromText(raw: string): SceneFxKind | null {
+    if (!raw) return null;
+    if (/\b(?:fx-Candlelight|nsfw-Firelight|fx-Firelight)\b/i.test(raw)) return 'firelight';
+    if (/\b(?:fx-Night|nsfw-Night)\b/i.test(raw)) return 'night';
+    if (/\b(?:fx-Dark)\b/i.test(raw)) return 'dark';
+    if (/\b(?:weather-Rain|weather-HeavyRain|weather-Drizzle)\b/i.test(raw)) return 'rain';
+    if (/\b(?:weather-Snow|weather-Blizzard)\b/i.test(raw)) return 'snow';
+    if (/\b(?:weather-Fog)\b/i.test(raw)) return 'fog';
+    return null;
+}
+
+function sanitizeCanvasFilter(rawFilter: string): string | undefined {
+    if (!rawFilter || rawFilter === 'none') return undefined;
+    const allowedRe = /(?:grayscale|sepia|brightness|contrast|saturate|hue-rotate|invert|blur)\([^)]*\)/gi;
+    const parts = rawFilter.match(allowedRe);
+    if (!parts || parts.length === 0) return undefined;
+    return parts.join(' ');
+}
+
+function parseNumericPx(val?: string): number | null {
+    if (!val) return null;
+    const m = val.trim().match(/^(\d+(?:\.\d+)?)px$/i);
+    if (!m) return null;
+    const n = parseFloat(m[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseAspectRatioVal(val?: string): number | null {
+    if (!val) return null;
+    const frac = val.trim().match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+    if (frac) {
+        const w = parseFloat(frac[1]);
+        const h = parseFloat(frac[2]);
+        if (w > 0 && h > 0) return w / h;
+    }
+    const single = val.trim().match(/^(\d+(?:\.\d+)?)$/);
+    if (single) {
+        const n = parseFloat(single[1]);
+        if (n > 0.2 && n < 5) return n;
+    }
+    return null;
+}
+
+function parsePositionPair(pos?: string): [number, number] {
+    if (!pos) return [0.5, 0.5];
+    const tokens = pos.trim().toLowerCase().split(/\s+/);
+    const toCoord = (tok: string | undefined, fallback: number): number => {
+        if (!tok) return fallback;
+        if (tok === 'left' || tok === 'top') return 0;
+        if (tok === 'right' || tok === 'bottom') return 1;
+        if (tok === 'center') return 0.5;
+        if (tok.endsWith('%')) {
+            const p = parseFloat(tok);
+            if (Number.isFinite(p)) return Math.max(0, Math.min(1, p / 100));
+        }
+        return fallback;
+    };
+    const x = toCoord(tokens[0], 0.5);
+    const y = toCoord(tokens[1], tokens[0] === 'top' ? 0 : tokens[0] === 'bottom' ? 1 : 0.5);
+    return [x, y];
+}
+
+function parseDisplayStyleFromAttrs(
+    attrs: string,
+    classRules: Map<string, Record<string, string>>
+): AssetDisplayStyle {
+    const merged: Record<string, string> = {};
+    const classMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const classStr = classMatch ? (classMatch[1] ?? classMatch[2] ?? '') : '';
+    if (classStr) {
+        for (const cls of classStr.split(/\s+/).filter(Boolean)) {
+            const rule = classRules.get(cls);
+            if (rule) Object.assign(merged, rule);
+        }
+    }
+
+    const styleMatch = attrs.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const inlineCss = styleMatch ? (styleMatch[1] ?? styleMatch[2] ?? '') : '';
+    if (inlineCss) {
+        Object.assign(merged, parseCssDeclarations(inlineCss));
+    }
+
+    const hasHiddenAttr = /(?:^|\s)hidden(?:\s|=|$)/i.test(attrs);
+    const opacityNum = merged.opacity !== undefined ? parseFloat(merged.opacity) : undefined;
+    const hidden =
+        hasHiddenAttr ||
+        merged.display?.toLowerCase() === 'none' ||
+        merged.visibility?.toLowerCase() === 'hidden' ||
+        (opacityNum !== undefined && Number.isFinite(opacityNum) && opacityNum <= 0.01);
+
+    const bgRef =
+        extractUrlFromCssValue(merged['background-image'] ?? '') ||
+        extractUrlFromCssValue(merged.background ?? '');
+
+    const filter = sanitizeCanvasFilter(merged.filter ?? '');
+
+    let flipX = false;
+    let flipY = false;
+    let rotateDeg: number | undefined;
+    const tf = merged.transform ?? '';
+    if (tf) {
+        if (/scaleX\(\s*-\s*1\s*\)/i.test(tf) || /scale\(\s*-\s*1(?:\s*,\s*1)?\s*\)/i.test(tf)) flipX = true;
+        if (/scaleY\(\s*-\s*1\s*\)/i.test(tf) || /scale\(\s*1\s*,\s*-\s*1\s*\)/i.test(tf)) flipY = true;
+        if (/scale\(\s*-\s*1\s*,\s*-\s*1\s*\)/i.test(tf)) { flipX = true; flipY = true; }
+        const rot = tf.match(/rotate\(\s*(-?\d+(?:\.\d+)?)deg\s*\)/i);
+        if (rot) {
+            const deg = parseFloat(rot[1]);
+            if (Number.isFinite(deg) && Math.abs(deg) > 0.1) rotateDeg = deg;
+        }
+    }
+
+    const wPx = parseNumericPx(merged.width) ?? parseNumericPx(merged['max-width']);
+    const hPx = parseNumericPx(merged.height) ?? parseNumericPx(merged['max-height']);
+    let aspectRatio = parseAspectRatioVal(merged['aspect-ratio']) ?? undefined;
+    if (!aspectRatio && wPx && hPx && wPx >= 48 && hPx >= 48) {
+        const ratio = wPx / hPx;
+        if (ratio >= 0.3 && ratio <= 3.5) aspectRatio = ratio;
+    }
+
+    const fitRaw = (merged['object-fit'] || '').toLowerCase();
+    const objectFit = fitRaw === 'cover' || fitRaw === 'contain' || fitRaw === 'fill' ? fitRaw : undefined;
+    const objectPosition = merged['object-position'] || merged['background-position'];
+
+    let borderRadius: string | undefined;
+    if (merged['border-radius']) {
+        const br = merged['border-radius'].trim();
+        if (/^[0-9.%px\s]+$/.test(br) && br.length <= 24) borderRadius = br;
+    }
+
+    let maxWidthCss: string | undefined;
+    const rawW = (merged['max-width'] || merged.width || '').trim();
+    if (/^\d+(?:\.\d+)?(?:px|%)$/.test(rawW)) {
+        const num = parseFloat(rawW);
+        if (rawW.endsWith('%') && num >= 20 && num < 100) maxWidthCss = rawW;
+        else if (rawW.endsWith('px') && num >= 64 && num <= 640) maxWidthCss = rawW;
+    }
+
+    return {
+        hidden,
+        bgRef,
+        bgPosition: merged['background-position'],
+        filter,
+        flipX: flipX || undefined,
+        flipY: flipY || undefined,
+        rotateDeg,
+        opacity: opacityNum !== undefined && Number.isFinite(opacityNum) && opacityNum > 0.01 && opacityNum < 0.99 ? opacityNum : undefined,
+        objectFit,
+        objectPosition,
+        aspectRatio,
+        borderRadius,
+        maxWidthCss,
+        isAbsoluteOverlay: merged.position?.toLowerCase() === 'absolute' || undefined,
+        sceneFx: detectSceneFxFromText(classStr),
+    };
+}
+
+function hasVisualDisplayOverride(style: AssetDisplayStyle): boolean {
+    return Boolean(
+        style.bgRef ||
+        style.filter ||
+        style.flipX ||
+        style.flipY ||
+        style.rotateDeg ||
+        style.opacity !== undefined ||
+        style.aspectRatio !== undefined ||
+        style.borderRadius ||
+        style.maxWidthCss ||
+        style.sceneFx
+    );
+}
+
+function mergeDisplayStyles(outer: AssetDisplayStyle, inner: AssetDisplayStyle): AssetDisplayStyle {
+    const filters = [outer.filter, inner.filter].filter(Boolean).join(' ') || undefined;
+    const opacity =
+        outer.opacity !== undefined && inner.opacity !== undefined
+            ? outer.opacity * inner.opacity
+            : (inner.opacity ?? outer.opacity);
+    return {
+        hidden: outer.hidden || inner.hidden,
+        bgRef: outer.bgRef || inner.bgRef,
+        bgPosition: inner.bgPosition || outer.bgPosition,
+        filter: filters,
+        flipX: (Boolean(outer.flipX) !== Boolean(inner.flipX)) || undefined,
+        flipY: (Boolean(outer.flipY) !== Boolean(inner.flipY)) || undefined,
+        rotateDeg: ((outer.rotateDeg ?? 0) + (inner.rotateDeg ?? 0)) || undefined,
+        opacity,
+        objectFit: inner.objectFit || outer.objectFit,
+        objectPosition: inner.objectPosition || outer.objectPosition,
+        aspectRatio: inner.aspectRatio ?? outer.aspectRatio,
+        borderRadius: inner.borderRadius || outer.borderRadius,
+        maxWidthCss: inner.maxWidthCss || outer.maxWidthCss,
+        isAbsoluteOverlay: inner.isAbsoluteOverlay,
+        sceneFx: inner.sceneFx || outer.sceneFx || null,
+    };
+}
+
+/**
+ * Finds the index immediately AFTER the matching closing tag for an opening tag whose `>` is at `openEndIdx`.
+ */
+function findBalancedCloseEnd(html: string, tagName: string, openEndIdx: number): number {
+    const re = new RegExp(`<(\\/)?${tagName}\\b[^>]*>`, 'gi');
+    re.lastIndex = openEndIdx;
+    let depth = 1;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+        const isClose = Boolean(m[1]);
+        const isSelfClosing = !isClose && m[0].endsWith('/>');
+        if (isSelfClosing) continue;
+        depth += isClose ? -1 : 1;
+        if (depth === 0) return re.lastIndex;
+    }
+    return -1;
+}
+
+/**
+ * Strips any hidden elements (display:none, visibility:hidden, opacity:0, hidden attribute)
+ * set via inline styles or class rules from editdisplay regex/Lua scripts.
+ */
+function stripHiddenHtmlElements(html: string, classRules: Map<string, Record<string, string>>): string {
+    let out = html;
+    // 1. Strip hidden void <img> tags first
+    out = out.replace(/<img\b([^>]*)>/gi, (full, attrs: string) => {
+        const style = parseDisplayStyleFromAttrs(attrs, classRules);
+        return style.hidden ? '' : full;
+    });
+
+    // 2. Strip hidden container blocks (div, figure, section, span, p)
+    const openRe = /<(div|figure|section|span|p)\b([^>]*)>/gi;
+    let cursor = 0;
+    let result = '';
+    while (cursor < out.length) {
+        openRe.lastIndex = cursor;
+        const m = openRe.exec(out);
+        if (!m) {
+            result += out.slice(cursor);
+            break;
+        }
+        const tag = m[1].toLowerCase();
+        const attrs = m[2] || '';
+        const style = parseDisplayStyleFromAttrs(attrs, classRules);
+        if (!style.hidden) {
+            result += out.slice(cursor, m.index + m[0].length);
+            cursor = m.index + m[0].length;
+            continue;
+        }
+        const closeEnd = findBalancedCloseEnd(out, tag, m.index + m[0].length);
+        if (closeEnd > 0) {
+            result += out.slice(cursor, m.index);
+            cursor = closeEnd;
+        } else {
+            result += out.slice(cursor, m.index);
+            cursor = m.index + m[0].length;
+        }
+    }
+    return result;
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement | null> {
+    if (!src || typeof Image === 'undefined') return Promise.resolve(null);
+    return new Promise((resolve) => {
+        const el = new Image();
+        const timer = setTimeout(() => resolve(null), 4000);
+        el.onload = () => { clearTimeout(timer); resolve(el); };
+        el.onerror = () => { clearTimeout(timer); resolve(null); };
+        el.src = src;
+    });
+}
+
+function applySceneFxOverlay(ctx: CanvasRenderingContext2D, w: number, h: number, fx?: SceneFxKind | null): void {
+    if (!fx) return;
+    ctx.save();
+    if (fx === 'night') {
+        ctx.fillStyle = 'rgba(18, 28, 62, 0.28)';
+        ctx.fillRect(0, 0, w, h);
+    } else if (fx === 'dark') {
+        ctx.fillStyle = 'rgba(8, 10, 16, 0.38)';
+        ctx.fillRect(0, 0, w, h);
+    } else if (fx === 'firelight') {
+        const g = ctx.createRadialGradient(w * 0.5, h * 0.65, w * 0.1, w * 0.5, h * 0.5, w * 0.8);
+        g.addColorStop(0, 'rgba(255, 168, 76, 0.18)');
+        g.addColorStop(1, 'rgba(28, 14, 6, 0.32)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+    } else if (fx === 'rain') {
+        ctx.fillStyle = 'rgba(30, 48, 72, 0.18)';
+        ctx.fillRect(0, 0, w, h);
+    } else if (fx === 'snow' || fx === 'fog') {
+        ctx.fillStyle = 'rgba(235, 242, 250, 0.18)';
+        ctx.fillRect(0, 0, w, h);
+    }
+    ctx.restore();
+}
+
+function drawTransformedImage(
+    ctx: CanvasRenderingContext2D,
+    img: HTMLImageElement,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    style: AssetDisplayStyle,
+    sx = 0,
+    sy = 0,
+    sw = img.naturalWidth,
+    sh = img.naturalHeight
+): void {
+    ctx.save();
+    if (style.opacity !== undefined) ctx.globalAlpha = style.opacity;
+    if (style.filter && 'filter' in ctx) {
+        try {
+            ctx.filter = style.filter;
+        } catch {}
+    }
+    if (style.flipX || style.flipY || style.rotateDeg) {
+        ctx.translate(dx + dw / 2, dy + dh / 2);
+        if (style.rotateDeg) ctx.rotate((style.rotateDeg * Math.PI) / 180);
+        ctx.scale(style.flipX ? -1 : 1, style.flipY ? -1 : 1);
+        ctx.drawImage(img, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
+    } else {
+        ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+    ctx.restore();
+}
+
+function buildImgExtraCss(style: AssetDisplayStyle, isBakedOnCanvas: boolean): string {
+    const parts: string[] = [];
+    if (style.borderRadius) parts.push(`border-radius:${style.borderRadius}`);
+    if (style.maxWidthCss) parts.push(`width:${style.maxWidthCss}`);
+    if (!isBakedOnCanvas) {
+        if (style.filter) parts.push(`filter:${style.filter}`);
+        const tf: string[] = [];
+        if (style.flipX && style.flipY) tf.push('scale(-1,-1)');
+        else if (style.flipX) tf.push('scaleX(-1)');
+        else if (style.flipY) tf.push('scaleY(-1)');
+        if (style.rotateDeg) tf.push(`rotate(${style.rotateDeg}deg)`);
+        if (tf.length > 0) parts.push(`transform:${tf.join(' ')}`);
+        if (style.opacity !== undefined) parts.push(`opacity:${Number(style.opacity.toFixed(2))}`);
+    }
+    return parts.join(';');
+}
+
+/**
+ * Composites background + foreground character sprite(s) + overlay layers + CSS display transforms
+ * (filter, flip, crop/aspect-ratio, opacity, scene lighting) into ONE compact JPEG.
+ */
+async function renderAssetSlotToDataUrl(
+    bgDataUrl: string | null,
+    fgItems: { dataUrl: string; style: AssetDisplayStyle }[],
+    containerStyle: AssetDisplayStyle,
+    opts: { maxWidth: number; quality: number; bgFill?: string },
+    compressedCache: Map<string, string>
+): Promise<{ src: string; extraCss: string } | null> {
+    // Prevent compositing the exact same image on top of itself (e.g. mask/aura duplicate)
+    let effectiveBg = bgDataUrl;
+    if (effectiveBg && fgItems.length > 0 && fgItems.some((f) => f.dataUrl === effectiveBg)) {
+        effectiveBg = null;
+    }
+
+    if (!effectiveBg && fgItems.length === 0) return null;
+
+    const mergedPrimaryStyle = fgItems.length === 1
+        ? mergeDisplayStyles(containerStyle, fgItems[0].style)
+        : containerStyle;
+
+    // Headless / Node fallback (e.g. unit tests)
+    if (typeof document === 'undefined') {
+        const primary = fgItems[0]?.dataUrl || effectiveBg!;
+        return {
+            src: primary,
+            extraCss: buildImgExtraCss(mergedPrimaryStyle, false),
+        };
+    }
+
+    const styleSig = JSON.stringify([
+        containerStyle.filter,
+        containerStyle.flipX,
+        containerStyle.flipY,
+        containerStyle.rotateDeg,
+        containerStyle.opacity,
+        containerStyle.aspectRatio,
+        containerStyle.objectFit,
+        containerStyle.objectPosition,
+        containerStyle.sceneFx,
+        fgItems.map((f) => [f.dataUrl.length, f.dataUrl.slice(0, 32), f.style.filter, f.style.flipX, f.style.flipY, f.style.opacity]),
+    ]);
+    const cacheKey = `slot:${opts.maxWidth}:${opts.quality}:${effectiveBg?.length ?? 0}:${effectiveBg?.slice(0, 32) ?? ''}:${styleSig}`;
+    const hit = compressedCache.get(cacheKey);
+    if (hit) {
+        return { src: hit, extraCss: buildImgExtraCss(mergedPrimaryStyle, true) };
+    }
+
+    try {
+        const bgImg = effectiveBg ? await loadHtmlImage(effectiveBg) : null;
+        const fgImgs: { img: HTMLImageElement; style: AssetDisplayStyle }[] = [];
+        for (const item of fgItems) {
+            const loaded = await loadHtmlImage(item.dataUrl);
+            if (loaded && loaded.naturalWidth > 0 && loaded.naturalHeight > 0) {
+                fgImgs.push({ img: loaded, style: mergeDisplayStyles(containerStyle, item.style) });
+            }
+        }
+
+        if (!bgImg && fgImgs.length === 0) {
+            const fallback = fgItems[0]?.dataUrl || effectiveBg!;
+            return { src: fallback, extraCss: buildImgExtraCss(mergedPrimaryStyle, false) };
+        }
+
+        // Single standalone image with no bg/overlay and no special Canvas transforms -> fast compress path
+        const single = !bgImg && fgImgs.length === 1 ? fgImgs[0] : (bgImg && fgImgs.length === 0 ? { img: bgImg, style: containerStyle } : null);
+        if (single && !single.style.filter && !single.style.flipX && !single.style.flipY && !single.style.rotateDeg && single.style.opacity === undefined && !single.style.aspectRatio && !single.style.sceneFx) {
+            const rawUrl = fgItems[0]?.dataUrl || effectiveBg!;
+            const compressed = await compressImageDataUrl(rawUrl, opts, compressedCache);
+            return { src: compressed, extraCss: buildImgExtraCss(single.style, true) };
+        }
+
+        // Determine output canvas dimensions
+        let w: number;
+        let h: number;
+        if (bgImg && fgImgs.length > 0) {
+            const baseW = Math.min(opts.maxWidth, Math.max(bgImg.naturalWidth, fgImgs[0].img.naturalWidth, 320));
+            const aspect = containerStyle.aspectRatio
+                ? 1 / containerStyle.aspectRatio
+                : Math.max(0.55, Math.min(1.15, bgImg.naturalHeight / Math.max(1, bgImg.naturalWidth)));
+            w = Math.max(1, Math.round(baseW));
+            h = Math.max(1, Math.round(w * aspect));
+        } else {
+            const refImg = bgImg || fgImgs[0].img;
+            const scale = refImg.naturalWidth > opts.maxWidth ? opts.maxWidth / refImg.naturalWidth : 1;
+            w = Math.max(1, Math.round(refImg.naturalWidth * scale));
+            if (mergedPrimaryStyle.aspectRatio) {
+                h = Math.max(1, Math.round(w / mergedPrimaryStyle.aspectRatio));
+            } else {
+                h = Math.max(1, Math.round(refImg.naturalHeight * scale));
+            }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+            const fallback = fgItems[0]?.dataUrl || effectiveBg!;
+            return { src: fallback, extraCss: buildImgExtraCss(mergedPrimaryStyle, false) };
+        }
+
+        ctx.fillStyle = opts.bgFill || '#1a1a1a';
+        ctx.fillRect(0, 0, w, h);
+
+        if (bgImg) {
+            const [px, py] = parsePositionPair(containerStyle.bgPosition || containerStyle.objectPosition);
+            const bgScale = Math.max(w / bgImg.naturalWidth, h / bgImg.naturalHeight);
+            const bw = bgImg.naturalWidth * bgScale;
+            const bh = bgImg.naturalHeight * bgScale;
+            drawTransformedImage(ctx, bgImg, (w - bw) * px, (h - bh) * py, bw, bh, containerStyle);
+        }
+
+        if (fgImgs.length === 1) {
+            const { img, style } = fgImgs[0];
+            if (bgImg) {
+                // Character standing sprite over background: bottom-centered neatly
+                const fgScale = Math.min((w * 0.92) / img.naturalWidth, (h * 0.96) / img.naturalHeight);
+                const fw = img.naturalWidth * fgScale;
+                const fh = img.naturalHeight * fgScale;
+                drawTransformedImage(ctx, img, (w - fw) / 2, h - fh, fw, fh, style);
+            } else if (style.aspectRatio && (style.objectFit === 'cover' || !style.objectFit)) {
+                // Cropped aspect-ratio frame respecting object-position
+                const [px, py] = parsePositionPair(style.objectPosition);
+                const coverScale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+                const sw = w / coverScale;
+                const sh = h / coverScale;
+                const sx = Math.max(0, (img.naturalWidth - sw) * px);
+                const sy = Math.max(0, (img.naturalHeight - sh) * py);
+                drawTransformedImage(ctx, img, 0, 0, w, h, style, sx, sy, sw, sh);
+            } else {
+                drawTransformedImage(ctx, img, 0, 0, w, h, style);
+            }
+        } else if (fgImgs.length > 1) {
+            const hasOverlay = fgImgs.some((f) => f.style.isAbsoluteOverlay);
+            if (hasOverlay || !bgImg) {
+                // Stacked overlay layers (e.g., base character + expression/accessory layer)
+                for (const { img, style } of fgImgs) {
+                    const s = Math.min(w / img.naturalWidth, h / img.naturalHeight);
+                    const dw = img.naturalWidth * s;
+                    const dh = img.naturalHeight * s;
+                    drawTransformedImage(ctx, img, (w - dw) / 2, bgImg ? h - dh : (h - dh) / 2, dw, dh, style);
+                }
+            } else {
+                // Multiple foreground characters side by side over a background
+                const slotW = w / fgImgs.length;
+                for (let idx = 0; idx < fgImgs.length; idx++) {
+                    const { img, style } = fgImgs[idx];
+                    const s = Math.min((slotW * 0.95) / img.naturalWidth, (h * 0.94) / img.naturalHeight);
+                    const dw = img.naturalWidth * s;
+                    const dh = img.naturalHeight * s;
+                    const cx = slotW * idx + (slotW - dw) / 2;
+                    drawTransformedImage(ctx, img, cx, h - dh, dw, dh, style);
+                }
+            }
+        }
+
+        applySceneFxOverlay(ctx, w, h, mergedPrimaryStyle.sceneFx);
+
+        const jpeg = canvas.toDataURL('image/jpeg', opts.quality);
+        const result = jpeg && jpeg.startsWith('data:image/jpeg') ? jpeg : (fgItems[0]?.dataUrl || effectiveBg!);
+        compressedCache.set(cacheKey, result);
+        return { src: result, extraCss: buildImgExtraCss(mergedPrimaryStyle, true) };
+    } catch {
+        const fallback = fgItems[0]?.dataUrl || effectiveBg!;
+        return { src: fallback, extraCss: buildImgExtraCss(mergedPrimaryStyle, false) };
+    }
 }
 
 async function compressImageDataUrl(
@@ -641,7 +1341,7 @@ async function compressImageDataUrl(
             ctx.fillRect(0, 0, s, s);
             const side = Math.min(img.naturalWidth, img.naturalHeight);
             const sx = Math.floor((img.naturalWidth - side) / 2);
-            const sy = Math.floor((img.naturalHeight - side) * 0.25);
+            const sy = Math.floor((img.naturalHeight - side) * 0.18);
             ctx.drawImage(img, sx, sy, side, side, 0, 0, s, s);
         } else {
             const scale = img.naturalWidth > opts.maxWidth ? opts.maxWidth / img.naturalWidth : 1;
@@ -684,7 +1384,7 @@ type NarrativeBlock =
     | { kind: 'p'; text: string }
     | { kind: 'quote'; text: string }
     | { kind: 'hr' }
-    | { kind: 'img'; src: string; alt?: string };
+    | { kind: 'img'; src: string; alt?: string; extraCss?: string };
 
 export function formatMinimalInlineText(
     rawText: string,
@@ -753,6 +1453,78 @@ export function minifyInlineHtml(html: string): string {
         .trim();
 }
 
+function hasNonLuaDisplayTrigger(char: character | groupChat): boolean {
+    if (char && char.type !== 'group') {
+        for (const t of char.triggerscript ?? []) {
+            if (t?.type === 'display' && t?.effect?.[0]?.type !== 'triggerlua') return true;
+        }
+    }
+    for (const t of getModuleTriggers()) {
+        if (t?.type === 'display' && t?.effect?.[0]?.type !== 'triggerlua') return true;
+    }
+    return false;
+}
+
+function applyDisplayRegexPipeline(
+    initialText: string,
+    char: character | groupChat,
+    msgIndex: number,
+    cbsConditions: CbsConditions,
+    displayRegexes: ParsedDisplayRegex[]
+): string {
+    let data = initialText;
+    for (const item of displayRegexes) {
+        const script = item.script;
+        try {
+            let pattern = script.in;
+            if (item.actions.includes('cbs')) {
+                pattern = risuChatParser(pattern, { chara: char, chatID: msgIndex, cbsConditions });
+            }
+            const reg = new RegExp(pattern, item.cleanFlags);
+            if (!reg.test(data)) continue;
+            reg.lastIndex = 0;
+
+            let outScript = (script.out ?? '').replaceAll('$n', '\n').replace(/\{\{data\}\}/g, '$&');
+            if (outScript.endsWith('>') && !item.actions.includes('no_end_nl')) {
+                outScript += '\n';
+            }
+
+            const isMoveTop = outScript.startsWith('@@move_top') || item.actions.includes('move_top');
+            const isMoveBottom = outScript.startsWith('@@move_bottom') || item.actions.includes('move_bottom');
+
+            if (isMoveTop || isMoveBottom) {
+                const isGlobal = item.cleanFlags.includes('g');
+                const matches = isGlobal ? Array.from(data.matchAll(reg)) : [data.match(reg)];
+                data = data.replace(reg, '');
+                let moved = false;
+                for (const matched of matches) {
+                    if (!matched) continue;
+                    moved = true;
+                    const inData = matched[0];
+                    const rendered = outScript
+                        .replace(/^@@move_top\s*/, '')
+                        .replace(/^@@move_bottom\s*/, '')
+                        .replace(/(?<!\$)\$[0-9]+/g, (v) => {
+                            const idx = parseInt(v.substring(1), 10);
+                            return idx < matched.length ? (matched[idx] ?? '') : v;
+                        })
+                        .replace(/\$\&/g, inData);
+                    data = isMoveTop ? `${rendered}\n${data}` : `${data}\n${rendered}`;
+                }
+                if (moved) {
+                    data = risuChatParser(data, { chara: char, chatID: msgIndex, cbsConditions });
+                }
+            } else if (!outScript.startsWith('@@')) {
+                const replaced = data.replace(reg, outScript);
+                if (replaced !== data) {
+                    data = risuChatParser(replaced, { chara: char, chatID: msgIndex, cbsConditions });
+                }
+            }
+        } catch {}
+    }
+    return data;
+}
+
 async function extractMessageContent(
     msg: LogExportMessageItem,
     options: Required<Pick<LogExportOptions, 'char' | 'includeImages' | 'imageQuality' | 'textSourceMode' | 'stripStatusBrackets'>>,
@@ -765,7 +1537,36 @@ async function extractMessageContent(
     let text = selectTextSource(msg.data ?? '', options.textSourceMode);
     text = stripExcludedLogBlocks(text);
 
-    // 1. Evaluate lightweight CBS FIRST so conditionals ({{#if_pure ...}}<img ...>{{/if}}) resolve accurately
+    // 1. Run Lua editDisplay hooks so Lua-driven asset swaps, injections, CSS styling, or hiding are reflected
+    try {
+        const safeChar =
+            options.char && options.char.type !== 'group' && !Array.isArray(options.char.triggerscript)
+                ? { ...options.char, triggerscript: [] }
+                : options.char;
+        const luaOut = await runLuaEditTrigger(safeChar, 'editdisplay', text, { index: msg.index });
+        if (typeof luaOut === 'string') {
+            text = stripExcludedLogBlocks(luaOut);
+        }
+    } catch {}
+
+    // 2. Run non-Lua V1/V2 display triggers if present (0ms early-exit when none exist)
+    if (options.char && options.char.type !== 'group' && hasNonLuaDisplayTrigger(options.char)) {
+        try {
+            const chat = getCurrentChat();
+            if (chat) {
+                const trigOut = await runTrigger(options.char, 'display', {
+                    chat,
+                    displayMode: true,
+                    displayData: text,
+                });
+                if (typeof trigOut?.displayData === 'string') {
+                    text = stripExcludedLogBlocks(trigOut.displayData);
+                }
+            }
+        } catch {}
+    }
+
+    // 3. Evaluate CBS ({{#if_pure ...}}, {{getvar::...}}, {{user}}, {{char}}, etc.)
     const cbsConditions: CbsConditions = {
         firstmsg: msg.index === -1,
         chatRole: msg.role,
@@ -778,73 +1579,156 @@ async function extractMessageContent(
         });
     } catch {}
 
-    const imageSlots: { candidates: string[]; alt?: string }[] = [];
-    const reserveSlot = (candidates: string[], alt?: string): string => {
-        if (!options.includeImages || candidates.length === 0) return '';
-        const cleaned = candidates.map((c) => c.trim()).filter((c) => c && !isUiChromeAssetName(c));
-        if (cleaned.length === 0) return '';
+    // 4. Run full ordered editdisplay regex pipeline BEFORE asset extraction so chained regexes,
+    //    display-only asset swaps/hides/CSS transforms, and move_top/move_bottom all compose cleanly
+    if (assetIndex.displayRegexes.length > 0) {
+        text = applyDisplayRegexPipeline(text, options.char, msg.index, cbsConditions, assetIndex.displayRegexes);
+        text = stripExcludedLogBlocks(text);
+    }
+
+    // 5. Collect CSS class rules emitted by <style> in display scripts (and character backgroundHTML)
+    const bgHtml = options.char && options.char.type !== 'group' ? options.char.backgroundHTML : undefined;
+    const classRules = collectCssClassRules(text, bgHtml);
+
+    // Strip <style> and <script> before element scanning (now that class rules are collected)
+    text = text.replace(/<(?:style|script)\b[^>]*>[\s\S]*?<\/(?:style|script)>/gi, '');
+
+    // 6. Remove elements hidden by display scripts (display:none, visibility:hidden, opacity:0, hidden)
+    text = stripHiddenHtmlElements(text, classRules);
+
+    const imageSlots: ImageSlotSpec[] = [];
+    const defaultStyle: AssetDisplayStyle = { hidden: false, bgRef: null };
+    const reserveSlot = (
+        fgLayers: ImageLayerSpec[],
+        bgCandidates: string[] = [],
+        containerStyle: AssetDisplayStyle = defaultStyle,
+        alt?: string
+    ): string => {
+        if (!options.includeImages) return '';
+        const cleanFg: ImageLayerSpec[] = [];
+        for (const layer of fgLayers) {
+            if (layer.style.hidden) continue;
+            const cands = layer.candidates
+                .map((c) => unwrapAssetMacro(c))
+                .filter((c) => c && !c.includes('{{') && !isUiChromeAssetName(c));
+            if (cands.length > 0) cleanFg.push({ candidates: cands, style: layer.style });
+        }
+        const cleanBg = bgCandidates
+            .map((c) => unwrapAssetMacro(c))
+            .filter((c) => c && !c.includes('{{') && !isUiChromeAssetName(c));
+        if (cleanFg.length === 0 && cleanBg.length === 0) return '';
         const idx = imageSlots.length;
-        imageSlots.push({ candidates: cleaned, alt });
+        imageSlots.push({ fgLayers: cleanFg, bgCandidates: cleanBg, containerStyle, alt });
         return `\n\n__RISU_IMG_SLOT_${idx}__\n\n`;
     };
 
-    // 2. Apply ONLY image-producing editdisplay regexes so custom bot image syntax (like [IMG:x],
-    //    <scene:y>, <img src="Char|Bg|Fx">) resolves cleanly to real character/module asset names
-    if (options.includeImages && assetIndex.imageRegexes.length > 0) {
-        for (const script of assetIndex.imageRegexes) {
-            try {
-                let flags = script.ableFlag ? (script.flag || 'g') : 'g';
-                flags = flags.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
-                if (!flags.includes('g')) flags += 'g';
-                const re = new RegExp(script.in, flags);
-                if (!re.test(text)) continue;
-                re.lastIndex = 0;
-                const outTemplate = script.out.replaceAll('$n', '\n');
-                text = text.replace(re, (...args) => {
-                    const fullMatch = String(args[0] ?? '');
-                    const replaced = fullMatch.replace(new RegExp(script.in, flags.replace('g', '')), outTemplate);
-                    let evaluated = replaced;
-                    try {
-                        evaluated = risuChatParser(replaced, {
-                            chara: options.char,
-                            chatID: msg.index,
-                            cbsConditions,
-                        });
-                    } catch {}
-                    const imgNames = extractImageNamesFromRegexReplacement(evaluated);
-                    if (imgNames.length > 0) {
-                        return reserveSlot(imgNames);
-                    }
-                    return fullMatch;
-                });
-            } catch {}
+    // 7. Balanced container scan for composite scenes (background-image + <img>, stacked absolute overlays,
+    //    or styled wrapper <div>/<figure> with sceneFx/filter/transform/crop around asset <img>)
+    if (options.includeImages) {
+        const containerOpenRe = /<(div|figure|section)\b([^>]*)>/gi;
+        let outText = '';
+        let cursor = 0;
+        while (cursor < text.length) {
+            containerOpenRe.lastIndex = cursor;
+            const m = containerOpenRe.exec(text);
+            if (!m) {
+                outText += text.slice(cursor);
+                break;
+            }
+            const tag = m[1].toLowerCase();
+            const attrs = m[2] || '';
+            const openStart = m.index;
+            const openEnd = openStart + m[0].length;
+            const containerStyle = parseDisplayStyleFromAttrs(attrs, classRules);
+            const closeEnd = findBalancedCloseEnd(text, tag, openEnd);
+
+            if (closeEnd < 0) {
+                outText += text.slice(cursor, openEnd);
+                cursor = openEnd;
+                continue;
+            }
+
+            const innerHtml = text.slice(openEnd, closeEnd - (`</${tag}>`).length);
+
+            // Inspect direct/nested <img> tags inside this container
+            const innerImgs: ImageLayerSpec[] = [];
+            let firstAlt: string | undefined;
+            innerHtml.replace(/<img\b([^>]*)>/gi, (_im, imgAttrs: string) => {
+                const imgStyle = parseDisplayStyleFromAttrs(imgAttrs, classRules);
+                if (imgStyle.hidden) return '';
+                const srcM = imgAttrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+                const srcVal = srcM ? (srcM[1] ?? srcM[2] ?? '') : '';
+                if (!srcVal) return '';
+                const altM = imgAttrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+                if (!firstAlt && altM) firstAlt = (altM[1] ?? altM[2] ?? '').trim() || undefined;
+                innerImgs.push({ candidates: [srcVal], style: imgStyle });
+                return '';
+            });
+
+            const innerFx = detectSceneFxFromText(innerHtml);
+            if (!containerStyle.sceneFx && innerFx) {
+                containerStyle.sceneFx = innerFx;
+            }
+
+            // Check if this container represents an asset scene/styled asset box
+            const hasBg = Boolean(containerStyle.bgRef);
+            const hasStackedOverlay = innerImgs.length >= 2 && innerImgs.some((l) => l.style.isAbsoluteOverlay);
+            const hasStyledSingleWrapper = innerImgs.length === 1 && hasVisualDisplayOverride(containerStyle);
+            // Make sure we don't swallow a huge narrative wrapper div containing paragraphs of story text
+            const strippedInnerText = innerHtml
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+            const isNarrativeWrapper = strippedInnerText.length > 80;
+
+            if (!isNarrativeWrapper && (hasBg || hasStackedOverlay || hasStyledSingleWrapper)) {
+                const bgCands = containerStyle.bgRef ? [containerStyle.bgRef] : [];
+                const slotMarker = reserveSlot(innerImgs, bgCands, containerStyle, firstAlt);
+                outText += text.slice(cursor, openStart) + slotMarker;
+                if (strippedInnerText) {
+                    outText += `\n${strippedInnerText}\n`;
+                }
+                cursor = closeEnd;
+                continue;
+            }
+
+            outText += text.slice(cursor, openEnd);
+            cursor = openEnd;
         }
+        text = outText;
     }
 
-    // 3. Capture all remaining standard image & asset syntaxes in place
-    text = text.replace(/\{\{(?:img|image|asset|emotion|bg|raw)::([^}]+?)\}\}/gi, (_m, name: string) =>
-        reserveSlot([name])
+    // 8. Capture all remaining standalone <img> tags (with their display styles) and standard asset syntaxes
+    text = text.replace(/<img\b([^>]*)>/gi, (_m, imgAttrs: string) => {
+        const style = parseDisplayStyleFromAttrs(imgAttrs, classRules);
+        if (style.hidden) return '';
+        const srcM = imgAttrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+        const srcVal = srcM ? (srcM[1] ?? srcM[2] ?? '') : '';
+        if (!srcVal) return '';
+        const altM = imgAttrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        const altVal = altM ? (altM[1] ?? altM[2] ?? '').trim() || undefined : undefined;
+        return reserveSlot([{ candidates: [srcVal], style }], [], defaultStyle, altVal);
+    });
+    text = text.replace(/\{\{(?:img|image|asset|emotion|bg|raw|path|source)::([^}]+?)\}\}/gi, (_m, name: string) =>
+        reserveSlot([{ candidates: [name], style: defaultStyle }])
     );
     text = text.replace(/\{\{(?:inlay|inlayed|inlayeddata)::([^}]+?)\}\}/gi, (_m, id: string) =>
-        reserveSlot([`inlay://${id.trim()}`])
+        reserveSlot([{ candidates: [`inlay://${id.trim()}`], style: defaultStyle }])
     );
     text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string, url: string) =>
-        reserveSlot([url], alt || undefined)
-    );
-    text = text.replace(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) =>
-        reserveSlot([src])
+        reserveSlot([{ candidates: [url], style: defaultStyle }], [], defaultStyle, alt || undefined)
     );
     text = text.replace(/<(?:img|image|pic)\s*(?:=|::?)\s*["']?([^"'>\n]+?)["']?\s*\/?>/gi, (_m, name: string) =>
-        reserveSlot([name])
+        reserveSlot([{ candidates: [name], style: defaultStyle }])
     );
 
     if (options.stripStatusBrackets) {
         text = stripRpgStatusArtifacts(text);
     }
 
-    // 4. Clean remaining HTML tags while preserving line breaks
+    // 9. Clean remaining HTML tags while preserving line breaks
     text = text
-        .replace(/<(?:style|script|details|summary|button|input|textarea|select)[^>]*>[\s\S]*?<\/(?:style|script|details|summary|button|input|textarea|select)>/gi, '')
+        .replace(/<(?:details|summary|button|input|textarea|select)[^>]*>[\s\S]*?<\/(?:details|summary|button|input|textarea|select)>/gi, '')
         .replace(/<br\s*\/?>/gi, '\n')
         .replace(/<\/(?:p|div|li|blockquote|h[1-6]|tr)>/gi, '\n\n')
         .replace(/<hr\s*\/?>/gi, '\n\n---\n\n')
@@ -852,25 +1736,41 @@ async function extractMessageContent(
 
     text = decodeHtmlEntities(text).replace(/\r\n?/g, '\n');
 
-    // 5. Resolve and JPEG-compress all captured image slots
-    const resolvedSlotSrcs: (string | null)[] = new Array(imageSlots.length).fill(null);
+    // 10. Resolve, composite (bg + fg layers + CSS display transforms), and JPEG-compress all slots
+    const resolvedSlots: ({ src: string; extraCss: string } | null)[] = new Array(imageSlots.length).fill(null);
     if (options.includeImages && imageSlots.length > 0) {
         for (let i = 0; i < imageSlots.length; i++) {
-            for (const cand of imageSlots[i].candidates) {
+            const slot = imageSlots[i];
+            let bgDataUrl: string | null = null;
+            for (const cand of slot.bgCandidates) {
                 const raw = await resolveAssetCandidateToDataUrl(cand, assetIndex, urlCache);
-                if (raw) {
-                    resolvedSlotSrcs[i] = await compressImageDataUrl(
-                        raw,
-                        { maxWidth: imgPreset.maxWidth, quality: imgPreset.quality, bgFill: theme.cardBg },
-                        compressedCache
-                    );
-                    break;
+                if (raw) { bgDataUrl = raw; break; }
+            }
+
+            const fgResolved: { dataUrl: string; style: AssetDisplayStyle }[] = [];
+            for (const layer of slot.fgLayers) {
+                for (const cand of layer.candidates) {
+                    const raw = await resolveAssetCandidateToDataUrl(cand, assetIndex, urlCache);
+                    if (raw) {
+                        fgResolved.push({ dataUrl: raw, style: layer.style });
+                        break;
+                    }
                 }
+            }
+
+            if (bgDataUrl || fgResolved.length > 0) {
+                resolvedSlots[i] = await renderAssetSlotToDataUrl(
+                    bgDataUrl,
+                    fgResolved,
+                    slot.containerStyle,
+                    { maxWidth: imgPreset.maxWidth, quality: imgPreset.quality, bgFill: theme.cardBg },
+                    compressedCache
+                );
             }
         }
     }
 
-    // 6. Build clean narrative blocks
+    // 11. Build clean narrative blocks
     const blocks: NarrativeBlock[] = [];
     const plainLines: string[] = [];
     let imageCount = 0;
@@ -888,9 +1788,14 @@ async function extractMessageContent(
             const slotMatch = s.match(/^__RISU_IMG_SLOT_(\d+)__$/);
             if (slotMatch) {
                 const slotIdx = parseInt(slotMatch[1], 10);
-                const src = resolvedSlotSrcs[slotIdx];
-                if (src) {
-                    blocks.push({ kind: 'img', src, alt: imageSlots[slotIdx]?.alt });
+                const resolved = resolvedSlots[slotIdx];
+                if (resolved) {
+                    blocks.push({
+                        kind: 'img',
+                        src: resolved.src,
+                        alt: imageSlots[slotIdx]?.alt,
+                        extraCss: resolved.extraCss || undefined,
+                    });
                     imageCount++;
                 }
                 continue;
@@ -940,6 +1845,7 @@ function normalizeOptions(options: LogExportOptions) {
         foldMode: options.foldMode ?? 'folded',
         fontSizePx: Math.max(12, Math.min(20, Math.round(options.fontSizePx ?? 15))),
         lineHeight: Math.max(1.4, Math.min(2.3, Number(options.lineHeight ?? 1.85))),
+        includeBotHeader: options.includeBotHeader ?? true,
         includeSpeakerNames: options.includeSpeakerNames ?? true,
         includeTurnNumber: options.includeTurnNumber ?? true,
         includeAvatars: options.includeAvatars ?? false,
@@ -967,8 +1873,10 @@ function renderTurnInnerHtml(msg: ExtractedMessage, norm: ReturnType<typeof norm
         const blk = msg.blocks[i];
         const isLast = i === msg.blocks.length - 1;
         if (blk.kind === 'img') {
+            const baseImgCss = `max-width:100%;height:auto;border-radius:6px;display:block;margin:${isLast ? '10px auto 0' : '10px auto 12px'}`;
+            const imgCss = blk.extraCss ? `${baseImgCss};${blk.extraCss}` : baseImgCss;
             parts.push(
-                `<img src="${blk.src}"${blk.alt ? ` alt="${escapeHtml(blk.alt)}"` : ''} style="max-width:100%;height:auto;border-radius:6px;display:block;margin:${isLast ? '10px auto 0' : '10px auto 12px'}">`
+                `<img src="${blk.src}"${blk.alt ? ` alt="${escapeHtml(blk.alt)}"` : ''} style="${imgCss}">`
             );
         } else if (blk.kind === 'hr') {
             parts.push(`<hr style="border:0;border-top:1px solid ${t.rule};margin:14px 0">`);
@@ -1027,6 +1935,30 @@ function renderMessageHtml(
     return `<details${openAttr} style="margin:0 0 ${marginBottom};border:1px solid ${t.rule};border-radius:8px;background:${boxBg}"><summary style="cursor:pointer;padding:10px 14px;font-size:13px;font-weight:600;color:${isUser ? t.accent : t.muted};letter-spacing:.01em">${label}</summary><div style="padding:12px 14px 14px;border-top:1px solid ${t.rule}">${inner}</div></details>`;
 }
 
+function renderBotHeaderHtml(
+    norm: ReturnType<typeof normalizeOptions>,
+    botMainImageDataUrl: string | null,
+    partInfo?: { partNumber: number; totalParts: number }
+): string {
+    if (!norm.includeBotHeader) return '';
+    const botName = (norm.char?.name || '').trim();
+    if (!botName && !botMainImageDataUrl) return '';
+    const t = norm.theme;
+    const partLabel = partInfo && partInfo.totalParts > 1 ? ` · ${partInfo.partNumber}/${partInfo.totalParts}` : '';
+
+    // Show full bot card main image + bot name on Part 1 (or single log);
+    // on Parts 2+, show a sleek 1-line bot name + part index to save image bytes.
+    if (partInfo && partInfo.partNumber > 1) {
+        return `<div style="margin:0 0 12px;padding:0 0 10px;border-bottom:1px solid ${t.rule};font-size:13px;font-weight:600;color:${t.muted}">${escapeHtml(botName)}${partLabel}</div>`;
+    }
+
+    const imgCell = botMainImageDataUrl
+        ? `<div style="display:table-cell;width:72px;vertical-align:middle"><img src="${botMainImageDataUrl}" width="72" height="72" alt="${escapeHtml(botName)}" style="display:block;width:72px;height:72px;border-radius:12px;object-fit:cover;border:1px solid ${t.rule}"></div>`
+        : '';
+    const namePad = botMainImageDataUrl ? 'padding-left:14px' : '';
+    return `<div style="display:table;width:100%;margin:0 0 14px;padding:0 0 14px;border-bottom:1px solid ${t.rule}">${imgCell}<div style="display:table-cell;vertical-align:middle;${namePad}"><div style="font-size:19px;font-weight:700;color:${t.dialogue};letter-spacing:-.02em;line-height:1.3">${escapeHtml(botName)}${partLabel ? `<span style="font-size:12px;font-weight:500;color:${t.muted}">${partLabel}</span>` : ''}</div></div></div>`;
+}
+
 function wrapMinimalContainer(
     bodyHtml: string,
     norm: ReturnType<typeof normalizeOptions>
@@ -1041,6 +1973,7 @@ function wrapMinimalContainer(
 async function prepareExtractedMessages(options: LogExportOptions): Promise<{
     norm: ReturnType<typeof normalizeOptions>;
     extracted: ExtractedMessage[];
+    botMainImageDataUrl: string | null;
     totalImages: number;
     rawTextChars: number;
 }> {
@@ -1055,8 +1988,20 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
     const userName = getUserName() || 'User';
     const charName = norm.char?.name || 'Character';
 
+    let botMainImageDataUrl: string | null = null;
     let charAvatarDataUrl: string | null = null;
     let userAvatarDataUrl: string | null = null;
+
+    if (norm.includeBotHeader && norm.char?.image) {
+        const raw = await resolveAssetCandidateToDataUrl(norm.char.image, assetIndex, urlCache);
+        if (raw) {
+            botMainImageDataUrl = await compressImageDataUrl(
+                raw,
+                { maxWidth: 160, quality: 0.8, squareSize: 160, bgFill: norm.theme.bg },
+                compressedCache
+            );
+        }
+    }
 
     if (norm.includeAvatars) {
         if (norm.char?.image) {
@@ -1119,7 +2064,7 @@ async function prepareExtractedMessages(options: LogExportOptions): Promise<{
         });
     }
 
-    return { norm, extracted, totalImages, rawTextChars };
+    return { norm, extracted, botMainImageDataUrl, totalImages, rawTextChars };
 }
 
 function getTurnLabel(msg: ExtractedMessage): string {
@@ -1157,8 +2102,9 @@ export async function buildPlainTextLog(options: LogExportOptions): Promise<stri
 }
 
 export async function buildHtmlLogPreview(options: LogExportOptions): Promise<HtmlPreviewResult> {
-    const { norm, extracted, totalImages, rawTextChars } = await prepareExtractedMessages(options);
-    const body = extracted.map((m, idx) => renderMessageHtml(m, norm, idx === extracted.length - 1)).join('');
+    const { norm, extracted, botMainImageDataUrl, totalImages, rawTextChars } = await prepareExtractedMessages(options);
+    const botHeader = renderBotHeaderHtml(norm, botMainImageDataUrl);
+    const body = botHeader + extracted.map((m, idx) => renderMessageHtml(m, norm, idx === extracted.length - 1)).join('');
     const wrapped = wrapMinimalContainer(body, norm);
 
     return {
@@ -1175,7 +2121,7 @@ export async function buildSplitHtmlParts(
     options: LogExportOptions,
     splitMode: HtmlSplitMode = 'auto_60k'
 ): Promise<SplitHtmlPart[]> {
-    const { norm, extracted } = await prepareExtractedMessages(options);
+    const { norm, extracted, botMainImageDataUrl } = await prepareExtractedMessages(options);
     if (extracted.length === 0) return [];
 
     const renderedMsgs = extracted.map((m) => ({
@@ -1197,15 +2143,17 @@ export async function buildSplitHtmlParts(
     } else {
         const charLimit = splitMode === 'auto_100k' ? 95000 : 58000;
         const shellReserve = 300;
+        const part1HeaderLen = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber: 1, totalParts: 2 }).length;
+        const nextHeaderLen = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber: 2, totalParts: 2 }).length;
         let current: typeof renderedMsgs = [];
-        let currentChars = shellReserve;
+        let currentChars = shellReserve + part1HeaderLen;
 
         for (const item of renderedMsgs) {
             const addedChars = item.htmlMid.length;
             if (current.length > 0 && currentChars + addedChars > charLimit) {
                 groups.push(current);
                 current = [item];
-                currentChars = shellReserve + addedChars;
+                currentChars = shellReserve + nextHeaderLen + addedChars;
             } else {
                 current.push(item);
                 currentChars += addedChars;
@@ -1220,7 +2168,8 @@ export async function buildSplitHtmlParts(
     for (let gIdx = 0; gIdx < totalParts; gIdx++) {
         const grp = groups[gIdx];
         const partNumber = gIdx + 1;
-        const body = grp.map((item, i) => (i === grp.length - 1 ? item.htmlLast : item.htmlMid)).join('');
+        const headerHtml = renderBotHeaderHtml(norm, botMainImageDataUrl, { partNumber, totalParts });
+        const body = headerHtml + grp.map((item, i) => (i === grp.length - 1 ? item.htmlLast : item.htmlMid)).join('');
         const wrapped = wrapMinimalContainer(body, norm);
 
         parts.push({
@@ -1438,7 +2387,7 @@ export async function exportLogAsPng(
     mode: 'copy' | 'save'
 ): Promise<{ partCount: number }> {
     // Render turns open in PNG so static image actually displays every response cleanly
-    const { norm, extracted } = await prepareExtractedMessages({
+    const { norm, extracted, botMainImageDataUrl } = await prepareExtractedMessages({
         ...options,
         foldMode: options.foldMode === 'flat' ? 'flat' : 'open',
     });
@@ -1475,6 +2424,17 @@ export async function exportLogAsPng(
         const slicesHtml: string[] = [];
         let currentItems: string[] = [];
         let currentHeight = 40;
+
+        const botHeaderHtml = renderBotHeaderHtml(norm, botMainImageDataUrl);
+        if (botHeaderHtml) {
+            const headerProbe = document.createElement('div');
+            headerProbe.innerHTML = botHeaderHtml;
+            wrap.appendChild(headerProbe);
+            await waitForImagesLoaded(headerProbe);
+            currentHeight += headerProbe.offsetHeight + 14;
+            wrap.removeChild(headerProbe);
+            currentItems.push(botHeaderHtml);
+        }
 
         for (let i = 0; i < extracted.length; i++) {
             const nodeHtml = renderMessageHtml(extracted[i], norm, i === extracted.length - 1);
