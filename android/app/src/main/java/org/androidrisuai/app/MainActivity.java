@@ -2,6 +2,7 @@ package org.androidrisuai.app;
 
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
@@ -9,6 +10,8 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.Window;
 import android.webkit.CookieManager;
@@ -45,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
 
@@ -213,6 +217,14 @@ public class MainActivity extends BridgeActivity {
             File assetCacheDir = new File(getFilesDir(), "risu_assets");
             RisuSqliteStore sqliteStore = RisuSqliteStore.getInstance(MainActivity.this);
             webView.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    super.onPageFinished(view, url);
+                    if (view != null) {
+                        view.evaluateJavascript(ProcessTextHelper.INSTALL_SELECTION_TRACKER_JS, null);
+                    }
+                }
+
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                     Uri reqUri = request != null ? request.getUrl() : null;
@@ -430,6 +442,66 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+        if (intent != null
+            && Intent.ACTION_PROCESS_TEXT.equals(intent.getAction())
+            && this.bridge != null
+            && this.bridge.getWebView() != null) {
+            WebView webView = this.bridge.getWebView();
+            CharSequence originalText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
+            Intent patchedIntent = new Intent(intent);
+            Bundle safeOptions = options != null ? new Bundle(options) : null;
+            AtomicBoolean launched = new AtomicBoolean(false);
+            Handler mainHandler = new Handler(Looper.getMainLooper());
+
+            Runnable fallbackLaunch = () -> {
+                if (launched.compareAndSet(false, true) && !isFinishing() && !isDestroyed()) {
+                    launchProcessTextSuper(patchedIntent, requestCode, safeOptions);
+                }
+            };
+            mainHandler.postDelayed(fallbackLaunch, 250L);
+
+            try {
+                webView.evaluateJavascript(ProcessTextHelper.GET_SELECTION_JS, rawValue -> {
+                    mainHandler.removeCallbacks(fallbackLaunch);
+                    if (!launched.compareAndSet(false, true) || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    String jsSelected = ProcessTextHelper.decodeJsStringResult(rawValue);
+                    String fullText = ProcessTextHelper.resolveFullProcessText(originalText, jsSelected);
+                    if (fullText != null) {
+                        patchedIntent.putExtra(Intent.EXTRA_PROCESS_TEXT, fullText);
+                    }
+                    try {
+                        launchProcessTextSuper(patchedIntent, requestCode, safeOptions);
+                    } catch (RuntimeException e) {
+                        if (fullText != null) {
+                            launchProcessTextSuper(new Intent(intent), requestCode, safeOptions);
+                        }
+                    }
+                });
+                return;
+            } catch (RuntimeException ignored) {
+                mainHandler.removeCallbacks(fallbackLaunch);
+                if (!launched.compareAndSet(false, true)) {
+                    return;
+                }
+            }
+        }
+        super.startActivityForResult(intent, requestCode, options);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchProcessTextSuper(Intent intent, int requestCode, Bundle options) {
+        try {
+            super.startActivityForResult(intent, requestCode, options);
+        } catch (ActivityNotFoundException ignored) {
+            // Match AwActionModeCallback: silently ignore if no handler activity exists
+        }
     }
 
     @Override
