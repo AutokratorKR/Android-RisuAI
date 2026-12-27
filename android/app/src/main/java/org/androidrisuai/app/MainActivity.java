@@ -56,6 +56,8 @@ public class MainActivity extends BridgeActivity {
     private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor();
     private ValueCallback<Uri[]> pendingFilePathCallback;
     private ActivityResultLauncher<Intent> externalFileChooserLauncher;
+    private ActivityResultLauncher<Intent> processTextLauncher;
+    private boolean launchingDirectProcessText = false;
     private long lastBackPressTime = 0L;
     private int lastPadLeft = -1;
     private int lastPadTop = -1;
@@ -151,6 +153,25 @@ public class MainActivity extends BridgeActivity {
             }
         );
 
+        // Launcher for editable ACTION_PROCESS_TEXT intents so external apps (e.g. Google Translate)
+        // receive the full untruncated text and can optionally return replacement text
+        processTextLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+                    return;
+                }
+                CharSequence replacement = result.getData().getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
+                if (replacement == null || this.bridge == null || this.bridge.getWebView() == null) {
+                    return;
+                }
+                this.bridge.getWebView().evaluateJavascript(
+                    ProcessTextHelper.buildReplaceSelectionJs(replacement.toString()),
+                    null
+                );
+            }
+        );
+
         super.onCreate(savedInstanceState);
 
         // Fix Android 15 edge-to-edge overlap with status bar, camera cutout, nav bar, and IME keyboard
@@ -195,6 +216,26 @@ public class MainActivity extends BridgeActivity {
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
+            if (webView instanceof RisuWebView) {
+                ((RisuWebView) webView).setProcessTextLauncher((intent, readOnly, fallback) -> {
+                    launchingDirectProcessText = true;
+                    try {
+                        if (readOnly || processTextLauncher == null) {
+                            MainActivity.this.startActivity(intent);
+                        } else {
+                            processTextLauncher.launch(intent);
+                        }
+                    } catch (ActivityNotFoundException ignored) {
+                        // Silently ignore if target activity cannot be launched
+                    } catch (RuntimeException e) {
+                        if (fallback != null) {
+                            fallback.run();
+                        }
+                    } finally {
+                        launchingDirectProcessText = false;
+                    }
+                });
+            }
             WebSettings settings = webView.getSettings();
             settings.setDomStorageEnabled(true);
             settings.setDatabaseEnabled(true);
@@ -447,7 +488,8 @@ public class MainActivity extends BridgeActivity {
     @SuppressWarnings("deprecation")
     @Override
     public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
-        if (intent != null
+        if (!launchingDirectProcessText
+            && intent != null
             && Intent.ACTION_PROCESS_TEXT.equals(intent.getAction())
             && this.bridge != null
             && this.bridge.getWebView() != null) {

@@ -11,35 +11,57 @@ final class ProcessTextHelper {
 
     static final int MAX_PROCESS_TEXT_LENGTH = 50_000;
 
+    static final class SelectionPayload {
+        final boolean editable;
+        final String text;
+
+        SelectionPayload(boolean editable, String text) {
+            this.editable = editable;
+            this.text = text;
+        }
+    }
+
     static final String INSTALL_SELECTION_TRACKER_JS =
         "(function(){"
             + "if(window.__risuSelTrackerInstalled)return;"
             + "window.__risuSelTrackerInstalled=true;"
             + "var timer=0;"
-            + "function readSel(w){"
+            + "function readSelPayload(w){"
             + "  try{"
-            + "    if(!w||!w.document)return '';"
+            + "    if(!w||!w.document)return null;"
             + "    var d=w.document,el=d.activeElement;"
             + "    while(el&&el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;}"
             + "    if(el&&(el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&typeof el.selectionStart==='number'))){"
             + "      var st=el.selectionStart,en=el.selectionEnd;"
-            + "      if(typeof st==='number'&&typeof en==='number'&&en>st)return el.value.slice(st,en);"
+            + "      if(typeof st==='number'&&typeof en==='number'&&en>st){"
+            + "        return {editable:!(el.readOnly||el.disabled),text:el.value.slice(st,en)};"
+            + "      }"
             + "    }"
             + "    var s=w.getSelection?w.getSelection():null;"
-            + "    if(s&&!s.isCollapsed){var t=s.toString();if(t)return t;}"
+            + "    if(s&&!s.isCollapsed){"
+            + "      var t=s.toString();"
+            + "      if(t){"
+            + "        var isEd=!!(el&&el.isContentEditable);"
+            + "        return {editable:isEd,text:t};"
+            + "      }"
+            + "    }"
             + "    var fs=d.querySelectorAll?d.querySelectorAll('iframe'):[];"
             + "    for(var i=0;i<fs.length;i++){"
-            + "      try{var sub=readSel(fs[i].contentWindow);if(sub)return sub;}catch(e){}"
+            + "      try{var sub=readSelPayload(fs[i].contentWindow);if(sub&&sub.text)return sub;}catch(e){}"
             + "    }"
             + "  }catch(e){}"
-            + "  return '';"
+            + "  return null;"
             + "}"
-            + "window.__risuReadFullSelection=function(){"
-            + "  var cur=readSel(window);"
-            + "  if(cur)return cur;"
+            + "window.__risuReadFullSelectionPayload=function(){"
+            + "  var cur=readSelPayload(window);"
+            + "  if(cur&&cur.text)return (cur.editable?'E:':'R:')+cur.text;"
             + "  var last=window.__risuLastSel;"
-            + "  if(last&&last.text&&(Date.now()-last.ts)<15000)return last.text;"
+            + "  if(last&&last.text&&(Date.now()-last.ts)<15000)return (last.editable?'E:':'R:')+last.text;"
             + "  return '';"
+            + "};"
+            + "window.__risuReadFullSelection=function(){"
+            + "  var p=window.__risuReadFullSelectionPayload();"
+            + "  return p.length>2?p.slice(2):'';"
             + "};"
             + "document.addEventListener('selectionchange',function(){"
             + "  var s=window.getSelection?window.getSelection():null;"
@@ -49,11 +71,43 @@ final class ProcessTextHelper {
             + "  if(timer)clearTimeout(timer);"
             + "  timer=setTimeout(function(){"
             + "    timer=0;"
-            + "    var cur=readSel(window);"
-            + "    if(cur)window.__risuLastSel={text:cur,ts:Date.now()};"
-            + "  },100);"
+            + "    var cur=readSelPayload(window);"
+            + "    if(cur&&cur.text)window.__risuLastSel={editable:cur.editable,text:cur.text,ts:Date.now()};"
+            + "  },80);"
             + "},true);"
             + "})();";
+
+    static final String GET_SELECTION_PAYLOAD_JS =
+        "(function(){"
+            + "try{"
+            + "  if(typeof window.__risuReadFullSelectionPayload==='function'){"
+            + "    return window.__risuReadFullSelectionPayload();"
+            + "  }"
+            + "  function readSelPayload(w){"
+            + "    if(!w||!w.document)return null;"
+            + "    var d=w.document,el=d.activeElement;"
+            + "    while(el&&el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;}"
+            + "    if(el&&(el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&typeof el.selectionStart==='number'))){"
+            + "      var st=el.selectionStart,en=el.selectionEnd;"
+            + "      if(typeof st==='number'&&typeof en==='number'&&en>st){"
+            + "        return {editable:!(el.readOnly||el.disabled),text:el.value.slice(st,en)};"
+            + "      }"
+            + "    }"
+            + "    var s=w.getSelection?w.getSelection():null;"
+            + "    if(s&&!s.isCollapsed){"
+            + "      var t=s.toString();"
+            + "      if(t)return {editable:!!(el&&el.isContentEditable),text:t};"
+            + "    }"
+            + "    var fs=d.querySelectorAll?d.querySelectorAll('iframe'):[];"
+            + "    for(var i=0;i<fs.length;i++){"
+            + "      try{var sub=readSelPayload(fs[i].contentWindow);if(sub&&sub.text)return sub;}catch(e){}"
+            + "    }"
+            + "    return null;"
+            + "  }"
+            + "  var p=readSelPayload(window);"
+            + "  return p&&p.text?(p.editable?'E:':'R:')+p.text:'';"
+            + "}catch(e){return '';}"
+            + "})()";
 
     static final String GET_SELECTION_JS =
         "(function(){"
@@ -61,27 +115,116 @@ final class ProcessTextHelper {
             + "  if(typeof window.__risuReadFullSelection==='function'){"
             + "    return window.__risuReadFullSelection();"
             + "  }"
-            + "  function readSel(w){"
-            + "    if(!w||!w.document)return '';"
-            + "    var d=w.document,el=d.activeElement;"
-            + "    while(el&&el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;}"
-            + "    if(el&&(el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&typeof el.selectionStart==='number'))){"
-            + "      var st=el.selectionStart,en=el.selectionEnd;"
-            + "      if(typeof st==='number'&&typeof en==='number'&&en>st)return el.value.slice(st,en);"
-            + "    }"
-            + "    var s=w.getSelection?w.getSelection():null;"
-            + "    if(s&&!s.isCollapsed){var t=s.toString();if(t)return t;}"
-            + "    var fs=d.querySelectorAll?d.querySelectorAll('iframe'):[];"
-            + "    for(var i=0;i<fs.length;i++){"
-            + "      try{var sub=readSel(fs[i].contentWindow);if(sub)return sub;}catch(e){}"
-            + "    }"
-            + "    return '';"
-            + "  }"
-            + "  return readSel(window);"
+            + "  var p=" + GET_SELECTION_PAYLOAD_JS + ";"
+            + "  return p&&p.length>2?p.slice(2):'';"
             + "}catch(e){return '';}"
             + "})()";
 
     private ProcessTextHelper() {}
+
+    static SelectionPayload parseSelectionPayload(String decoded) {
+        if (decoded == null || decoded.length() <= 2) {
+            return null;
+        }
+        if (decoded.startsWith("E:")) {
+            return new SelectionPayload(true, decoded.substring(2));
+        }
+        if (decoded.startsWith("R:")) {
+            return new SelectionPayload(false, decoded.substring(2));
+        }
+        return new SelectionPayload(false, decoded);
+    }
+
+    static String prepareDirectProcessText(String selected) {
+        if (selected == null || selected.isEmpty()) {
+            return null;
+        }
+        if (selected.length() > MAX_PROCESS_TEXT_LENGTH) {
+            return selected.substring(0, MAX_PROCESS_TEXT_LENGTH);
+        }
+        return selected;
+    }
+
+    /**
+     * Builds a JS snippet that replaces the currently selected text in an editable field
+     * (textarea, input, or contenteditable) when a PROCESS_TEXT app returns RESULT_OK.
+     */
+    static String buildReplaceSelectionJs(String replacement) {
+        String escaped = encodeJsStringLiteral(replacement != null ? replacement : "");
+        return "(function(){"
+            + "try{"
+            + "  var rep=" + escaped + ";"
+            + "  var el=document.activeElement;"
+            + "  while(el&&el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;}"
+            + "  if(el&&(el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&typeof el.selectionStart==='number'))){"
+            + "    if(el.readOnly||el.disabled)return;"
+            + "    var st=el.selectionStart,en=el.selectionEnd;"
+            + "    if(typeof st==='number'&&typeof en==='number'&&en>=st){"
+            + "      if(typeof el.setRangeText==='function'){"
+            + "        el.setRangeText(rep,st,en,'end');"
+            + "      }else{"
+            + "        el.value=el.value.slice(0,st)+rep+el.value.slice(en);"
+            + "        el.selectionStart=el.selectionEnd=st+rep.length;"
+            + "      }"
+            + "      el.dispatchEvent(new Event('input',{bubbles:true}));"
+            + "      return;"
+            + "    }"
+            + "  }"
+            + "  if(el&&el.isContentEditable){"
+            + "    document.execCommand('insertText',false,rep);"
+            + "  }"
+            + "}catch(e){}"
+            + "})();";
+    }
+
+    static String encodeJsStringLiteral(String text) {
+        if (text == null) {
+            return "\"\"";
+        }
+        StringBuilder sb = new StringBuilder(text.length() + 16);
+        sb.append('"');
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            switch (c) {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                case '\u2028':
+                    sb.append("\\u2028");
+                    break;
+                case '\u2029':
+                    sb.append("\\u2029");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
 
     /**
      * Decodes the JSON-encoded string literal returned by WebView.evaluateJavascript().

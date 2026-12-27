@@ -1,7 +1,10 @@
 package org.androidrisuai.app;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -14,6 +17,48 @@ public class ProcessTextHelperTest {
         assertNull(ProcessTextHelper.decodeJsStringResult("null"));
         assertNull(ProcessTextHelper.decodeJsStringResult(null));
         assertEquals("", ProcessTextHelper.decodeJsStringResult("\"\""));
+    }
+
+    @Test
+    public void parseSelectionPayload_parsesEditableAndReadOnlyPrefixes() {
+        ProcessTextHelper.SelectionPayload editable = ProcessTextHelper.parseSelectionPayload("E:## Revenant\nLine 2");
+        assertNotNull(editable);
+        assertTrue(editable.editable);
+        assertEquals("## Revenant\nLine 2", editable.text);
+
+        ProcessTextHelper.SelectionPayload readOnly = ProcessTextHelper.parseSelectionPayload("R:Chat narration\nParagraph 2");
+        assertNotNull(readOnly);
+        assertFalse(readOnly.editable);
+        assertEquals("Chat narration\nParagraph 2", readOnly.text);
+
+        assertNull(ProcessTextHelper.parseSelectionPayload(""));
+        assertNull(ProcessTextHelper.parseSelectionPayload("E:"));
+    }
+
+    @Test
+    public void prepareDirectProcessText_preservesLongTextAndCapsAtMaxLength() {
+        StringBuilder medium = new StringBuilder();
+        for (int i = 0; i < 150; i++) {
+            medium.append("#### History entry ").append(i).append("\n");
+        }
+        String mediumText = medium.toString(); // > 3,000 chars
+        assertTrue(mediumText.length() > 3000);
+        assertEquals(mediumText, ProcessTextHelper.prepareDirectProcessText(mediumText));
+
+        StringBuilder huge = new StringBuilder();
+        for (int i = 0; i < 6000; i++) {
+            huge.append("0123456789");
+        }
+        String capped = ProcessTextHelper.prepareDirectProcessText(huge.toString());
+        assertEquals(ProcessTextHelper.MAX_PROCESS_TEXT_LENGTH, capped.length());
+        assertNull(ProcessTextHelper.prepareDirectProcessText(""));
+    }
+
+    @Test
+    public void encodeJsStringLiteral_roundTripsThroughDecode() {
+        String sample = "Line 1\n\"Quoted\" \\ backslash \t tab \u2028 sep";
+        String encoded = ProcessTextHelper.encodeJsStringLiteral(sample);
+        assertEquals(sample, ProcessTextHelper.decodeJsStringResult(encoded));
     }
 
     @Test
