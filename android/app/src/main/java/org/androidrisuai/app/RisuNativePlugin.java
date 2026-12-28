@@ -33,6 +33,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -95,18 +96,23 @@ public class RisuNativePlugin extends Plugin {
         conn.setRequestMethod(method != null && !method.isEmpty() ? method.toUpperCase() : "POST");
         conn.setUseCaches(false);
 
+        Map<String, String> rawHeaders = new LinkedHashMap<>();
         if (headersObj != null) {
             Iterator<String> keys = headersObj.keys();
             while (keys.hasNext()) {
                 String key = keys.next();
+                if (key == null || headersObj.isNull(key)) {
+                    continue;
+                }
                 String value = headersObj.getString(key);
-                if (key != null && value != null) {
-                    // Avoid transparent gzip confusion if caller requests raw/SSE
-                    if (!key.equalsIgnoreCase("accept-encoding")) {
-                        conn.setRequestProperty(key, value);
-                    }
+                if (value != null) {
+                    rawHeaders.put(key, value);
                 }
             }
+        }
+        Map<String, String> preparedHeaders = NativeHttpHelper.prepareRequestHeaders(rawHeaders);
+        for (Map.Entry<String, String> entry : preparedHeaders.entrySet()) {
+            conn.setRequestProperty(entry.getKey(), entry.getValue());
         }
 
         boolean allowsBody = !"GET".equalsIgnoreCase(conn.getRequestMethod())
