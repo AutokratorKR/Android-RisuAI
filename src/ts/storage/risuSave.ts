@@ -252,6 +252,9 @@ export class RisuSaveEncoder {
             type: RisuSaveType.MODULES,
             name: 'modules'
         });
+        if(this.compressStaticBlocks){
+            await new Promise<void>((r) => setTimeout(r, 0));
+        }
         this.blocks['loadouts'] = await this.encodeBlock({
             compression: staticCompression,
             data: JSON.stringify(data.loadouts),
@@ -264,6 +267,9 @@ export class RisuSaveEncoder {
             type: RisuSaveType.PLUGINS,
             name: 'plugins'
         });
+        if(this.compressStaticBlocks){
+            await new Promise<void>((r) => setTimeout(r, 0));
+        }
         this.blocks['pluginStorage'] = await this.encodeBlock({
             compression: staticCompression,
             data: JSON.stringify(data.pluginCustomStorage),
@@ -273,6 +279,9 @@ export class RisuSaveEncoder {
         const context = this.makeCharacterContext(data);
         for( const character of data.characters ?? []) {
             await this.encodeCharacter(character, context, 'all', skipRemoteSavingOnCharacters, staticCompression);
+            if(this.compressStaticBlocks){
+                await new Promise<void>((r) => setTimeout(r, 0));
+            }
         }
         for(const ns of kv?.namespaces() ?? []){
             await this.encodeKVBlock(ns);

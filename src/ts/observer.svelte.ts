@@ -2,10 +2,18 @@ import { sleep } from "./util";
 import { globalFetch } from "./globalApi.svelte";
 
 let bgmElement:HTMLAudioElement|null = null;
+const observedNodes = new WeakSet<HTMLElement>();
 
 function nodeObserve(node:HTMLElement){
+    if(observedNodes.has(node)){
+        return
+    }
     const hlLang = node.getAttribute('x-hl-lang');
     const ctrlName = node.getAttribute('risu-ctrl');
+    if(!hlLang && !ctrlName){
+        return
+    }
+    observedNodes.add(node);
 
     if(hlLang){
         node.addEventListener('contextmenu', (e)=>{
@@ -33,9 +41,11 @@ function nodeObserve(node:HTMLElement){
             downloadOption.setAttribute('class', 'px-4 py-2 text-sm text-gray-300 hover:bg-gray-700 cursor-pointer')
             downloadOption.addEventListener('click', ()=>{
                 const a = document.createElement('a')
-                a.href = URL.createObjectURL(new Blob([node.textContent], {type: 'text/plain'}))
+                const url = URL.createObjectURL(new Blob([node.textContent ?? ''], {type: 'text/plain'}))
+                a.href = url
                 a.download = 'code.' + hlLang
                 a.click()
+                setTimeout(() => URL.revokeObjectURL(url), 5000)
                 menu.remove()
             })
 
@@ -74,21 +84,48 @@ function nodeObserve(node:HTMLElement){
     }
 }
 
-export async function startObserveDom(){
-    //For codeblock we are using MutationObserver since it doesn't appear well
-    const observer = new MutationObserver((mutations) => {
-        mutations.forEach((mutation) => {
-            mutation.addedNodes.forEach((node) => {
-                if(node instanceof HTMLElement){
-                    nodeObserve(node);
-                }
-            })
-        })
-    })
+let domObserverStarted = false;
 
-    while(true){
-        document.querySelectorAll('[x-hl-lang], [risu-ctrl]').forEach(nodeObserve);
-        await sleep(100);
+function observeSubtree(root: HTMLElement) {
+    if (root.hasAttribute('x-hl-lang') || root.hasAttribute('risu-ctrl')) {
+        nodeObserve(root);
+    }
+    const nested = root.querySelectorAll('[x-hl-lang], [risu-ctrl]');
+    for (let i = 0; i < nested.length; i++) {
+        const el = nested[i];
+        if (el instanceof HTMLElement) {
+            nodeObserve(el);
+        }
+    }
+}
+
+export async function startObserveDom(){
+    if (domObserverStarted || typeof document === 'undefined') {
+        return;
+    }
+    domObserverStarted = true;
+
+    const attach = () => {
+        if (!document.body) return;
+        observeSubtree(document.body);
+        const observer = new MutationObserver((mutations) => {
+            for (let i = 0; i < mutations.length; i++) {
+                const added = mutations[i].addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                    const node = added[j];
+                    if (node instanceof HTMLElement) {
+                        observeSubtree(node);
+                    }
+                }
+            }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    };
+
+    if (document.body) {
+        attach();
+    } else {
+        document.addEventListener('DOMContentLoaded', attach, { once: true });
     }
 }
 

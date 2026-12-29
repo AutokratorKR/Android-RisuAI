@@ -176,6 +176,58 @@ public class AssetRangeAndLocalServerTest {
         post.disconnect();
         assertArrayEquals(d1, store.get("assets/a.png"));
         assertArrayEquals(d2, store.get("assets/b.webp"));
+
+        // 5. HTTP/1.1 Keep-Alive reuse: send 2 sequential PUT requests on a SINGLE raw TCP socket
+        try (java.net.Socket rawSock = new java.net.Socket("127.0.0.1", port)) {
+            rawSock.setSoTimeout(5000);
+            OutputStream sos = rawSock.getOutputStream();
+            InputStream sis = rawSock.getInputStream();
+
+            for (int i = 0; i < 2; i++) {
+                String k = "assets/ka_" + i + ".bin";
+                byte[] body = ("keepalive-payload-" + i).getBytes(StandardCharsets.UTF_8);
+                String req = "PUT /kv/" + toHex(k) + " HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + port + "\r\n"
+                    + "X-Risu-Token: " + token + "\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Connection: " + (i == 0 ? "keep-alive" : "close") + "\r\n\r\n";
+                sos.write(req.getBytes(StandardCharsets.US_ASCII));
+                sos.write(body);
+                sos.flush();
+
+                String statusLine = readResponseHeadAndBody(sis);
+                assertTrue("Expected 200 OK on keep-alive req " + i + ", got: " + statusLine, statusLine.startsWith("HTTP/1.1 200 "));
+                assertArrayEquals(body, store.get(k));
+            }
+        }
+    }
+
+    private static String readResponseHeadAndBody(InputStream in) throws IOException {
+        ByteArrayOutputStream headBuf = new ByteArrayOutputStream();
+        int state = 0;
+        while (true) {
+            int b = in.read();
+            if (b == -1) throw new IOException("Unexpected EOF reading HTTP response headers");
+            headBuf.write(b);
+            if (state == 0 && b == '\r') state = 1;
+            else if (state == 1 && b == '\n') state = 2;
+            else if (state == 2 && b == '\r') state = 3;
+            else if (state == 3 && b == '\n') break;
+            else state = (b == '\r') ? 1 : 0;
+        }
+        String head = headBuf.toString("ISO-8859-1");
+        String[] lines = head.split("\r\n");
+        int contentLen = 0;
+        for (int i = 1; i < lines.length; i++) {
+            if (lines[i].toLowerCase().startsWith("content-length:")) {
+                contentLen = Integer.parseInt(lines[i].substring("content-length:".length()).trim());
+            }
+        }
+        if (contentLen > 0) {
+            byte[] body = new byte[contentLen];
+            RisuLocalStorageServer.readFully(in, body, 0, contentLen);
+        }
+        return lines[0];
     }
 
     private static String toHex(String s) {

@@ -792,6 +792,93 @@ describe('decoder robustness', () => {
     })
 })
 
+describe('Android RisuAI compressStaticBlocks & encodeChunks upstream compatibility', () => {
+    it('round-trips mixed compressed/uncompressed blocks via encodeChunks() through standard decodeRisuSave()', async () => {
+        const db = makeDatabase()
+        db.modules.push({
+            id: 'mod-large',
+            name: 'Large Module',
+            lorebook: [{ key: 'k', content: 'lore content '.repeat(200) }],
+            assets: [['a.png', 'assets/a.png', 'png'], ['b.webp', 'assets/b.webp', 'webp']],
+        })
+        db.plugins.push({ name: 'Plugin A', script: 'console.log("hello");'.repeat(100) })
+
+        const kvSource = {
+            namespaces: () => ['testNs'],
+            encodeNamespace: (ns: string) => ns === 'testNs'
+                ? JSON.stringify({ version: 1, entries: [{ k: 'hello', v: { nested: [1, 2, 3] } }] })
+                : null,
+        }
+
+        const encoder = new RisuSaveEncoder({
+            cache: false,
+            remote: false,
+            compressStaticBlocks: true,
+        })
+        await encoder.init(db, { compression: false, kv: kvSource })
+
+        // Verify incremental update keeps active character uncompressed while static blocks stay compressed
+        db.characters[0].chats[0].message.push({
+            role: 'char',
+            data: 'New live message with 한글 and emoji ✨',
+            time: 1700000999999,
+            chatId: 'live-1',
+        })
+        await encoder.set(db, emptyToSave({ character: ['cha-a'], modules: true }))
+
+        const chunks = encoder.encodeChunks()
+        expect(chunks).not.toBeNull()
+        const mergedLen = chunks!.reduce((sum, c) => sum + c.byteLength, 0)
+        const merged = new Uint8Array(mergedLen)
+        let offset = 0
+        for (const chunk of chunks!) {
+            merged.set(chunk, offset)
+            offset += chunk.byteLength
+        }
+
+        // Byte-for-byte identical to standard encoder.encode()
+        const singleEncoded = new Uint8Array(encoder.encode())
+        expect(equalBytes(merged, singleEncoded)).toBe(true)
+
+        // Verify per-block compression flags follow official RISUSAVE\0 spec
+        const blocks = parseBlocks(merged)
+        const byName = new Map(blocks.map((b) => [b.name, b]))
+        expect(byName.get('root')?.compressed).toBe(false)
+        expect(byName.get('modules')?.compressed).toBe(true)
+        expect(byName.get('plugins')?.compressed).toBe(true)
+        expect(byName.get('preset')?.compressed).toBe(true)
+        expect(byName.get('cha-a')?.compressed).toBe(false) // re-encoded live character
+        expect(byName.get('cha-b')?.compressed).toBe(true)  // untouched cold character
+
+        // Standard upstream decodeRisuSave() decodes mixed compressed + uncompressed blocks identically
+        const decoded = await decodeRisuSave(merged)
+        expect(decoded.database).toEqual(db)
+        expect(decoded.kv).toEqual({
+            testNs: { version: 1, entries: [{ k: 'hello', v: { nested: [1, 2, 3] } }] },
+        })
+    })
+
+    it('round-trips compressStaticBlocks with splitChats enabled through standard decodeRisuSave()', async () => {
+        const db = makeDatabase()
+        const encoder = new RisuSaveEncoder({
+            cache: false,
+            remote: false,
+            splitChats: true,
+            compressStaticBlocks: true,
+        })
+        await encoder.init(db, { compression: false })
+        const chunks = encoder.encodeChunks()!
+        const merged = new Uint8Array(chunks.reduce((s, c) => s + c.byteLength, 0))
+        let off = 0
+        for (const c of chunks) {
+            merged.set(c, off)
+            off += c.byteLength
+        }
+        const decoded = await decodeRisuSave(merged)
+        expect(decoded.database).toEqual(db)
+    })
+})
+
 function equalBytes(a: Uint8Array, b: Uint8Array) {
     if (a.length !== b.length) {
         return false

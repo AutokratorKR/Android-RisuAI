@@ -868,7 +868,24 @@ function trimmer(str:string){
     return str.trim().replace(/[_ -.]/g, '')
 }
 
+const BLOB_URL_CACHE_MAX = isCapacitor ? 64 : 256
 const blobUrlCache = new Map<string, string>()
+
+function setBlobUrlCache(id: string, url: string) {
+    if (blobUrlCache.has(id)) {
+        blobUrlCache.delete(id)
+    }
+    blobUrlCache.set(id, url)
+    while (blobUrlCache.size > BLOB_URL_CACHE_MAX) {
+        const oldestKey = blobUrlCache.keys().next().value
+        if (oldestKey === undefined) break
+        const oldestUrl = blobUrlCache.get(oldestKey)
+        blobUrlCache.delete(oldestKey)
+        if (oldestUrl) {
+            try { URL.revokeObjectURL(oldestUrl) } catch {}
+        }
+    }
+}
 
 async function parseInlayAssets(data:string){
     if (!data || !data.includes('{{inlay')) {
@@ -886,7 +903,7 @@ async function parseInlayAssets(data:string){
             let url = blobUrlCache.get(id)
             if(!url && asset?.data){
                 url = URL.createObjectURL(asset.data)
-                blobUrlCache.set(id, url)
+                setBlobUrlCache(id, url)
             } 
             switch(asset?.type){
                 case 'image':
@@ -1306,7 +1323,7 @@ const sharedCssSelectorParser = cssSelectorParser((root) => {
 
 const decodedStyleCache = new TwoLevelLRUCache(isCapacitor ? 12 : 32, (isCapacitor ? 3 : 12) * 1024 * 1024)
 
-export function trimParserCaches() {
+export function trimParserCaches(aggressive: boolean = false) {
     backPipelineCache.clear()
     markdownStageCache.clear()
     trimMarkdownCache.clear()
@@ -1314,6 +1331,12 @@ export function trimParserCaches() {
     closestMatchCache.clear()
     fileSrcCache.clear()
     encodedMetadataCache.clear()
+    if (aggressive && blobUrlCache.size > 0) {
+        for (const url of blobUrlCache.values()) {
+            try { URL.revokeObjectURL(url) } catch {}
+        }
+        blobUrlCache.clear()
+    }
 }
 
 const CONTAINER_AT_RULES = new Set([

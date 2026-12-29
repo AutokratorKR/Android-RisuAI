@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -142,21 +143,16 @@ public class MainActivity extends BridgeActivity {
         return null;
     }
 
-    private static WebResourceResponse serveAssetFile(File assetFile, String mime, WebResourceRequest request) throws Exception {
+    private static WebResourceResponse serveAssetFile(File assetFile, WebResourceRequest request) throws Exception {
         long fileSize = assetFile.length();
-        boolean isLargeOrMedia = fileSize > (2L * 1024L * 1024L)
-            || mime.startsWith("video/")
-            || mime.startsWith("audio/");
-
-        Map<String, String> headers = new HashMap<>();
-        headers.put("Access-Control-Allow-Origin", "*");
-        headers.put("Accept-Ranges", "bytes");
-        // Never duplicate huge >2 MB files or video/audio into WebView's HTTP disk/RAM cache
-        headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
-
         String rangeHeader = request != null ? getHeaderIgnoreCase(request.getRequestHeaders(), "Range") : null;
         AssetRangeHelper.ByteRange range = AssetRangeHelper.parseRange(rangeHeader, fileSize);
+
         if (range != null) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Accept-Ranges", "bytes");
+            headers.put("Cache-Control", "no-store");
             if (!range.satisfiable) {
                 headers.put("Content-Range", "bytes */" + fileSize);
                 headers.put("Content-Length", "0");
@@ -169,6 +165,7 @@ public class MainActivity extends BridgeActivity {
                     new ByteArrayInputStream(new byte[0])
                 );
             }
+            String mime = detectAssetMime(assetFile);
             long partLen = range.length();
             headers.put("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
             headers.put("Content-Length", String.valueOf(partLen));
@@ -182,19 +179,44 @@ public class MainActivity extends BridgeActivity {
             );
         }
 
-        headers.put("Content-Length", String.valueOf(fileSize));
-        return new WebResourceResponse(
-            mime,
-            null,
-            200,
-            "OK",
-            headers,
-            new FileInputStream(assetFile)
-        );
+        // Single-open fast path for full asset reads: sniff 12-byte magic header and stream from the same fd
+        BufferedInputStream bis = new BufferedInputStream(new FileInputStream(assetFile), 65536);
+        try {
+            bis.mark(16);
+            byte[] head = new byte[12];
+            int read = bis.read(head);
+            bis.reset();
+            String mime = detectMimeFromBytesAndName(head, read, assetFile.getName());
+            boolean isLargeOrMedia = fileSize > (2L * 1024L * 1024L)
+                || mime.startsWith("video/")
+                || mime.startsWith("audio/");
+
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Accept-Ranges", "bytes");
+            // Never duplicate huge >2 MB files or video/audio into WebView's HTTP disk/RAM cache
+            headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
+            headers.put("Content-Length", String.valueOf(fileSize));
+            return new WebResourceResponse(
+                mime,
+                null,
+                200,
+                "OK",
+                headers,
+                bis
+            );
+        } catch (Exception e) {
+            try { bis.close(); } catch (Exception ignored) {}
+            throw e;
+        }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Disable Chromium WebView remote debugging overhead on release builds
+        WebView.setWebContentsDebuggingEnabled(
+            (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        );
         // Register custom RisuNative plugin before super.onCreate initializes the bridge
         registerPlugin(RisuNativePlugin.class);
 
@@ -412,8 +434,7 @@ public class MainActivity extends BridgeActivity {
                                 File assetFile = new File(assetCacheDir, base);
                                 if (assetFile.exists() && assetFile.isFile()) {
                                     try {
-                                        String mime = detectAssetMime(assetFile);
-                                        return serveAssetFile(assetFile, mime, request);
+                                        return serveAssetFile(assetFile, request);
                                     } catch (Exception ignored) {
                                     }
                                 }

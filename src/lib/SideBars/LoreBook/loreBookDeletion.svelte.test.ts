@@ -10,6 +10,7 @@ import Sortable from 'sortablejs/modular/sortable.core.esm.js'
 vi.mock('src/ts/stores.svelte', () => ({
     DBState: { db: { characters: [] } },
     selectedCharID: writable(0),
+    selIdState: { selId: 0 },
 }))
 vi.mock('src/ts/storage/database.svelte', () => ({
     getCurrentCharacter: () => DBState.db.characters[0],
@@ -43,6 +44,7 @@ vi.mock('@lucide/svelte', () => ({
     FolderIcon: () => {},
     FolderOpen: () => {},
     PlusIcon: () => {},
+    DownloadIcon: () => {},
 }))
 
 let mounted: ReturnType<typeof mount>
@@ -110,7 +112,7 @@ function row(target: Element, name: string) {
 
 async function remove(target: Element, name: string) {
     const buttons = row(target, name).querySelectorAll('button')
-    ;(buttons[2] as HTMLButtonElement).click()
+    ;(buttons[buttons.length - 1] as HTMLButtonElement).click()
     await tick()
     await tick()
 }

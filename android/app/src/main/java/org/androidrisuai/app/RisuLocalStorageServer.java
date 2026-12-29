@@ -39,6 +39,8 @@ public final class RisuLocalStorageServer {
 
     private static final int MAX_HEADER_BYTES = 32 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 60_000;
+    private static final int KEEP_ALIVE_IDLE_TIMEOUT_MS = 15_000;
+    private static final int MAX_KEEP_ALIVE_REQUESTS = 256;
 
     private final StorageSink sink;
     private final String authToken;
@@ -179,116 +181,146 @@ public final class RisuLocalStorageServer {
 
     private void handleClient(Socket socket) {
         try {
-            socket.setSoTimeout(SOCKET_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 65536);
             OutputStream out = socket.getOutputStream();
 
-            String headerBlock = readHeaderBlock(in);
-            if (headerBlock == null || headerBlock.isEmpty()) {
-                return;
-            }
-            String[] lines = headerBlock.split("\r\n");
-            if (lines.length == 0) {
-                return;
-            }
-            String[] reqParts = lines[0].split(" ");
-            if (reqParts.length < 2) {
-                sendResponse(out, 400, "Bad Request", "https://localhost", "Bad Request");
-                return;
-            }
-            String method = reqParts[0].toUpperCase(Locale.US);
-            String fullPath = reqParts[1];
-            int qIdx = fullPath.indexOf('?');
-            String path = qIdx >= 0 ? fullPath.substring(0, qIdx) : fullPath;
-
-            Map<String, String> headers = new HashMap<>();
-            for (int i = 1; i < lines.length; i++) {
-                String line = lines[i];
-                if (line.isEmpty()) break;
-                int colon = line.indexOf(':');
-                if (colon > 0) {
-                    headers.put(
-                        line.substring(0, colon).trim().toLowerCase(Locale.US),
-                        line.substring(colon + 1).trim()
-                    );
+            int requestsHandled = 0;
+            while (running.get() && requestsHandled < MAX_KEEP_ALIVE_REQUESTS) {
+                socket.setSoTimeout(requestsHandled == 0 ? SOCKET_TIMEOUT_MS : KEEP_ALIVE_IDLE_TIMEOUT_MS);
+                String headerBlock;
+                try {
+                    headerBlock = readHeaderBlock(in);
+                } catch (java.net.SocketTimeoutException idleTimeout) {
+                    break;
                 }
-            }
+                if (headerBlock == null || headerBlock.isEmpty()) {
+                    break;
+                }
+                requestsHandled++;
 
-            String allowedOrigin = resolveAllowedOrigin(headers.get("origin"));
+                String[] lines = headerBlock.split("\r\n");
+                if (lines.length == 0) {
+                    break;
+                }
+                String[] reqParts = lines[0].split(" ");
+                if (reqParts.length < 2) {
+                    sendResponse(out, 400, "Bad Request", "https://localhost", "Bad Request", false);
+                    break;
+                }
+                String method = reqParts[0].toUpperCase(Locale.US);
+                String fullPath = reqParts[1];
+                String httpVersion = reqParts.length >= 3 ? reqParts[2].toUpperCase(Locale.US) : "HTTP/1.1";
+                int qIdx = fullPath.indexOf('?');
+                String path = qIdx >= 0 ? fullPath.substring(0, qIdx) : fullPath;
 
-            if ("OPTIONS".equals(method)) {
-                sendCorsPreflight(out, allowedOrigin);
-                return;
-            }
-
-            if (!isAuthorized(headers.get("x-risu-token"))) {
-                sendResponse(out, 403, "Forbidden", allowedOrigin, "Forbidden");
-                return;
-            }
-
-            if ("GET".equals(method) && "/ping".equals(path)) {
-                sendResponse(out, 200, "OK", allowedOrigin, "ok");
-                return;
-            }
-
-            boolean isChunked = headers.get("transfer-encoding") != null
-                && headers.get("transfer-encoding").toLowerCase(Locale.US).contains("chunked");
-            long contentLength = -1L;
-            if (!isChunked) {
-                String clHeader = headers.get("content-length");
-                if (clHeader != null) {
-                    try {
-                        contentLength = Long.parseLong(clHeader);
-                    } catch (NumberFormatException ignored) {
-                        sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid Content-Length");
-                        return;
+                Map<String, String> headers = new HashMap<>();
+                for (int i = 1; i < lines.length; i++) {
+                    String line = lines[i];
+                    if (line.isEmpty()) break;
+                    int colon = line.indexOf(':');
+                    if (colon > 0) {
+                        headers.put(
+                            line.substring(0, colon).trim().toLowerCase(Locale.US),
+                            line.substring(colon + 1).trim()
+                        );
                     }
                 }
-            }
 
-            if ("PUT".equals(method) && path.startsWith("/kv/")) {
-                String hex = path.substring("/kv/".length());
-                String key = decodeHexToUtf8(hex);
-                if (key == null || key.isEmpty()) {
-                    sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid key");
-                    return;
+                String connHeader = headers.get("connection");
+                boolean clientWantsClose = (connHeader != null && connHeader.toLowerCase(Locale.US).contains("close"))
+                    || ("HTTP/1.0".equals(httpVersion) && (connHeader == null || !connHeader.toLowerCase(Locale.US).contains("keep-alive")));
+                boolean keepAlive = !clientWantsClose && requestsHandled < MAX_KEEP_ALIVE_REQUESTS;
+                String allowedOrigin = resolveAllowedOrigin(headers.get("origin"));
+
+                // Use full active timeout while streaming potentially large request bodies
+                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
+
+                if ("OPTIONS".equals(method)) {
+                    sendCorsPreflight(out, allowedOrigin, keepAlive);
+                    if (!keepAlive) break;
+                    continue;
                 }
-                if (isChunked) {
-                    sink.putStream(key, new ChunkedInputStream(in), -1L);
-                } else {
-                    if (contentLength < 0) {
-                        sendResponse(out, 411, "Length Required", allowedOrigin, "Length Required");
-                        return;
+
+                if (!isAuthorized(headers.get("x-risu-token"))) {
+                    sendResponse(out, 403, "Forbidden", allowedOrigin, "Forbidden", false);
+                    break;
+                }
+
+                if ("GET".equals(method) && "/ping".equals(path)) {
+                    sendResponse(out, 200, "OK", allowedOrigin, "ok", keepAlive);
+                    if (!keepAlive) break;
+                    continue;
+                }
+
+                boolean isChunked = headers.get("transfer-encoding") != null
+                    && headers.get("transfer-encoding").toLowerCase(Locale.US).contains("chunked");
+                long contentLength = -1L;
+                if (!isChunked) {
+                    String clHeader = headers.get("content-length");
+                    if (clHeader != null) {
+                        try {
+                            contentLength = Long.parseLong(clHeader);
+                        } catch (NumberFormatException ignored) {
+                            sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid Content-Length", false);
+                            break;
+                        }
                     }
-                    sink.putStream(key, new LimitedInputStream(in, contentLength), contentLength);
                 }
-                sendResponse(out, 200, "OK", allowedOrigin, "ok");
-                return;
-            }
 
-            if ("POST".equals(method) && "/kv-batch".equals(path)) {
-                InputStream bodyStream;
-                if (isChunked) {
-                    bodyStream = new ChunkedInputStream(in);
-                } else {
-                    if (contentLength < 4) {
-                        sendResponse(out, 400, "Bad Request", allowedOrigin, "Missing batch payload");
-                        return;
+                if ("PUT".equals(method) && path.startsWith("/kv/")) {
+                    String hex = path.substring("/kv/".length());
+                    String key = decodeHexToUtf8(hex);
+                    if (key == null || key.isEmpty()) {
+                        sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid key", false);
+                        break;
                     }
-                    bodyStream = new LimitedInputStream(in, contentLength);
+                    if (isChunked) {
+                        sink.putStream(key, new ChunkedInputStream(in), -1L);
+                    } else {
+                        if (contentLength < 0) {
+                            sendResponse(out, 411, "Length Required", allowedOrigin, "Length Required", false);
+                            break;
+                        }
+                        LimitedInputStream limited = new LimitedInputStream(in, contentLength);
+                        sink.putStream(key, limited, contentLength);
+                        limited.drainRemaining();
+                    }
+                    sendResponse(out, 200, "OK", allowedOrigin, "ok", keepAlive);
+                    if (!keepAlive) break;
+                    continue;
                 }
-                int count = readUint32LE(bodyStream);
-                if (count < 0 || count > 10000) {
-                    sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid batch count");
-                    return;
-                }
-                int written = sink.putBatchFromStream(bodyStream, count);
-                sendResponse(out, 200, "OK", allowedOrigin, String.valueOf(written));
-                return;
-            }
 
-            sendResponse(out, 404, "Not Found", allowedOrigin, "Not Found");
+                if ("POST".equals(method) && "/kv-batch".equals(path)) {
+                    InputStream bodyStream;
+                    LimitedInputStream limited = null;
+                    if (isChunked) {
+                        bodyStream = new ChunkedInputStream(in);
+                    } else {
+                        if (contentLength < 4) {
+                            sendResponse(out, 400, "Bad Request", allowedOrigin, "Missing batch payload", false);
+                            break;
+                        }
+                        limited = new LimitedInputStream(in, contentLength);
+                        bodyStream = limited;
+                    }
+                    int count = readUint32LE(bodyStream);
+                    if (count < 0 || count > 10000) {
+                        sendResponse(out, 400, "Bad Request", allowedOrigin, "Invalid batch count", false);
+                        break;
+                    }
+                    int written = sink.putBatchFromStream(bodyStream, count);
+                    if (limited != null) {
+                        limited.drainRemaining();
+                    }
+                    sendResponse(out, 200, "OK", allowedOrigin, String.valueOf(written), keepAlive);
+                    if (!keepAlive) break;
+                    continue;
+                }
+
+                sendResponse(out, 404, "Not Found", allowedOrigin, "Not Found", false);
+                break;
+            }
         } catch (Exception e) {
             try {
                 sendResponse(
@@ -296,7 +328,8 @@ public final class RisuLocalStorageServer {
                     500,
                     "Internal Server Error",
                     "https://localhost",
-                    e.getMessage() != null ? e.getMessage() : "Server error"
+                    e.getMessage() != null ? e.getMessage() : "Server error",
+                    false
                 );
             } catch (Exception ignored) {
             }
@@ -308,26 +341,32 @@ public final class RisuLocalStorageServer {
         }
     }
 
-    private static void sendCorsPreflight(OutputStream out, String origin) throws IOException {
+    private static void sendCorsPreflight(OutputStream out, String origin, boolean keepAlive) throws IOException {
+        String conn = keepAlive
+            ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=" + MAX_KEEP_ALIVE_REQUESTS + "\r\n"
+            : "Connection: close\r\n";
         String resp = "HTTP/1.1 204 No Content\r\n"
             + "Access-Control-Allow-Origin: " + origin + "\r\n"
             + "Access-Control-Allow-Methods: GET, PUT, POST, OPTIONS\r\n"
             + "Access-Control-Allow-Headers: X-Risu-Token, Content-Type\r\n"
             + "Access-Control-Max-Age: 86400\r\n"
             + "Content-Length: 0\r\n"
-            + "Connection: close\r\n\r\n";
+            + conn + "\r\n";
         out.write(resp.getBytes(StandardCharsets.US_ASCII));
         out.flush();
     }
 
-    private static void sendResponse(OutputStream out, int code, String reason, String origin, String body) throws IOException {
+    private static void sendResponse(OutputStream out, int code, String reason, String origin, String body, boolean keepAlive) throws IOException {
         byte[] bodyBytes = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        String conn = keepAlive
+            ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=" + MAX_KEEP_ALIVE_REQUESTS + "\r\n"
+            : "Connection: close\r\n";
         String header = "HTTP/1.1 " + code + " " + reason + "\r\n"
             + "Content-Type: text/plain; charset=utf-8\r\n"
             + "Content-Length: " + bodyBytes.length + "\r\n"
             + "Access-Control-Allow-Origin: " + origin + "\r\n"
             + "Cache-Control: no-store\r\n"
-            + "Connection: close\r\n\r\n";
+            + conn + "\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         if (bodyBytes.length > 0) {
             out.write(bodyBytes);
@@ -383,6 +422,15 @@ public final class RisuLocalStorageServer {
             int n = delegate.read(b, off, toRead);
             if (n > 0) remaining -= n;
             return n;
+        }
+
+        public void drainRemaining() throws IOException {
+            if (remaining <= 0) return;
+            byte[] discard = new byte[4096];
+            while (remaining > 0) {
+                int n = read(discard, 0, discard.length);
+                if (n == -1) break;
+            }
         }
     }
 

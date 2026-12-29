@@ -38,6 +38,7 @@ vi.mock('@lucide/svelte', () => ({
     FolderIcon: () => {},
     FolderOpen: () => {},
     PlusIcon: () => {},
+    DownloadIcon: () => {},
 }))
 
 let mounted: ReturnType<typeof mount>
@@ -106,7 +107,7 @@ async function flush() {
 
 async function remove(target: Element, name: string) {
     const buttons = row(target, name).querySelectorAll('button')
-    ;(buttons[2] as HTMLButtonElement).click()
+    ;(buttons[buttons.length - 1] as HTMLButtonElement).click()
     await flush()
 }
 
@@ -129,7 +130,7 @@ vi.mock('src/ts/process/modules', () => ({ moduleUpdate: () => {} }))
 vi.mock('src/ts/process/scripts', () => ({ resetScriptCache: () => {} }))
 vi.mock('src/ts/drive/drive', () => ({ syncDrive: () => {} }))
 vi.mock('src/ts/kei/backup', () => ({ saveDbKei: async () => {} }))
-vi.mock('src/ts/platform', () => ({ isTauri: false, isNodeServer: false }))
+vi.mock('src/ts/platform', () => ({ isTauri: false, isNodeServer: false, isCapacitor: false }))
 
 // The production loop intentionally lives for the application lifetime. One test
 // owns one loop; fake timers are discarded at teardown. No encoder/tracker mocks.

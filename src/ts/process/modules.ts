@@ -1,7 +1,7 @@
 import { language } from "src/lang"
 import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait } from "../alert"
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
-import { AppendableBuffer, downloadFile, forageStorage, LocalWriter, readImage, saveAsset, VirtualWriter } from "../globalApi.svelte"
+import { AppendableBuffer, downloadFile, forageStorage, LocalWriter, readImage, saveAsset, saveAssetsBatch, VirtualWriter } from "../globalApi.svelte"
 import { checkPersonaBinded, selectFileByDom, sleep } from "../util"
 import { v4 } from "uuid"
 import { convertExternalLorebook } from "./lorebook.svelte"
@@ -199,6 +199,81 @@ export async function readModule(source:Buffer|File, arg:{
     }
 
     const runAssetTasks = async (tasks: AsyncIterable<AssetTask> | AssetTask[]) => {
+        const useCapacitorBatch = isCapacitor && forageStorage.isCapacitorSqlite
+        if (useCapacitorBatch) {
+            const BATCH_MAX_ITEMS = 24
+            const BATCH_MAX_BYTES = 3 * 1024 * 1024
+            const BATCH_SINGLE_ITEM_LIMIT = 512 * 1024
+            const failed: AssetTask[] = []
+            let pendingTasks: AssetTask[] = []
+            let pendingEntries: { data: Uint8Array }[] = []
+            let pendingBytes = 0
+            let lastAlertAt = 0
+
+            const updateProgress = (force = false) => {
+                const now = Date.now()
+                if (force || now - lastAlertAt >= 120 || completed >= totalAssets) {
+                    lastAlertAt = now
+                    alertWait(`Loading... (Adding Assets ${completed} / ${totalAssets})`)
+                }
+            }
+
+            const flushBatch = async () => {
+                if (pendingTasks.length === 0) return
+                const tasksToSave = pendingTasks
+                const entriesToSave = pendingEntries
+                pendingTasks = []
+                pendingEntries = []
+                pendingBytes = 0
+                try {
+                    const savedPaths = await saveAssetsBatch(entriesToSave)
+                    for (let i = 0; i < tasksToSave.length; i++) {
+                        const task = tasksToSave[i]
+                        if (!module.assets?.[task.index]) {
+                            throw new Error(`Missing asset metadata for index ${task.index}`)
+                        }
+                        module.assets[task.index][1] = savedPaths[i]
+                    }
+                    completed += tasksToSave.length
+                } catch {
+                    for (const task of tasksToSave) {
+                        failed.push({ index: task.index, offset: task.offset, length: task.length })
+                    }
+                } finally {
+                    updateProgress(true)
+                }
+            }
+
+            for await (const task of tasks) {
+                try {
+                    const decoded = await decodeRPack(task.data ?? await readAssetData(task))
+                    // Release raw encoded chunk reference immediately after decoding
+                    task.data = undefined
+                    if (!module.assets?.[task.index]) {
+                        throw new Error(`Missing asset metadata for index ${task.index}`)
+                    }
+                    if (decoded.byteLength > BATCH_SINGLE_ITEM_LIMIT) {
+                        await flushBatch()
+                        module.assets[task.index][1] = await saveAsset(decoded)
+                        completed += 1
+                        updateProgress()
+                    } else {
+                        pendingTasks.push(task)
+                        pendingEntries.push({ data: decoded })
+                        pendingBytes += decoded.byteLength
+                        if (pendingTasks.length >= BATCH_MAX_ITEMS || pendingBytes >= BATCH_MAX_BYTES) {
+                            await flushBatch()
+                        }
+                    }
+                } catch {
+                    failed.push({ index: task.index, offset: task.offset, length: task.length })
+                    updateProgress()
+                }
+            }
+            await flushBatch()
+            return failed
+        }
+
         const inFlight = new Set<Promise<void>>()
         const failed: AssetTask[] = []
         const runTask = (task: AssetTask) => {
@@ -528,17 +603,51 @@ export function getModuleLorebooks() {
     return lorebooks
 }
 
+let cachedModuleAssetsSource: RisuModule[] | null = null
+let cachedModuleAssetsRefs: (([string, string, string][] | undefined))[] = []
+let cachedModuleAssetsLens: number[] = []
+let cachedModuleAssetsResult: [string, string, string][] = []
+
 export function getModuleAssets() {
     const modules = getModules()
-    let assets: [string,string,string][] = []
-    for (const module of modules) {
-        if(!module){
-            continue
-        }
-        if (module.assets) {
-            assets = assets.concat(module.assets)
+    let hit = cachedModuleAssetsSource === modules && cachedModuleAssetsRefs.length === modules.length
+    if (hit) {
+        for (let i = 0; i < modules.length; i++) {
+            const a = modules[i]?.assets
+            if (a !== cachedModuleAssetsRefs[i] || (a ? a.length : -1) !== cachedModuleAssetsLens[i]) {
+                hit = false
+                break
+            }
         }
     }
+    if (hit) {
+        return cachedModuleAssetsResult
+    }
+    let total = 0
+    for (let i = 0; i < modules.length; i++) {
+        const a = modules[i]?.assets
+        if (a) {
+            total += a.length
+        }
+    }
+    const assets: [string, string, string][] = new Array(total)
+    const refs: (([string, string, string][] | undefined))[] = new Array(modules.length)
+    const lens: number[] = new Array(modules.length)
+    let offset = 0
+    for (let i = 0; i < modules.length; i++) {
+        const a = modules[i]?.assets
+        refs[i] = a
+        lens[i] = a ? a.length : -1
+        if (a) {
+            for (let j = 0; j < a.length; j++) {
+                assets[offset++] = a[j]
+            }
+        }
+    }
+    cachedModuleAssetsSource = modules
+    cachedModuleAssetsRefs = refs
+    cachedModuleAssetsLens = lens
+    cachedModuleAssetsResult = assets
     return assets
 }
 

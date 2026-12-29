@@ -51,6 +51,16 @@ export class SaveKVStore implements SaveKVSource {
     private spaces = new Map<string, Map<string, string>>()
     private dirty = new Set<string>()
     private loadedOnce = false
+    private onDirtyListener: (() => void) | null = null
+
+    setOnDirtyListener(listener: (() => void) | null) {
+        this.onDirtyListener = listener
+    }
+
+    private markNamespaceDirty(ns: string) {
+        this.dirty.add(ns)
+        this.onDirtyListener?.()
+    }
 
     /** Replaces the whole state with KV data decoded from the save file that just became the live database. */
     load(data: SaveKVData | null | undefined) {
@@ -88,12 +98,12 @@ export class SaveKVStore implements SaveKVSource {
             this.spaces.set(ns, entries)
         }
         entries.set(key, json)
-        this.dirty.add(ns)
+        this.markNamespaceDirty(ns)
     }
 
     delete(ns: string, key: string) {
         if (this.spaces.get(ns)?.delete(key)) {
-            this.dirty.add(ns)
+            this.markNamespaceDirty(ns)
         }
     }
 
@@ -105,7 +115,7 @@ export class SaveKVStore implements SaveKVSource {
         const entries = this.spaces.get(ns)
         if (entries && entries.size > 0) {
             entries.clear()
-            this.dirty.add(ns)
+            this.markNamespaceDirty(ns)
         }
     }
 
@@ -129,6 +139,9 @@ export class SaveKVStore implements SaveKVSource {
     markDirty(namespaces: string[]) {
         for (const ns of namespaces) {
             this.dirty.add(ns)
+        }
+        if (namespaces.length > 0) {
+            this.onDirtyListener?.()
         }
     }
 

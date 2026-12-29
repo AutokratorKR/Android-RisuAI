@@ -11,6 +11,7 @@ import { HypaProcesser } from "./memory/hypamemory";
 import { runLuaEditTrigger } from "./scriptings";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { runTrigger } from "./triggers";
+import { isCapacitor } from "../platform";
 
 const dreg = /{{data}}/g
 const randomness = /\|\|\|/g
@@ -82,14 +83,15 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 }
 
 let bestMatchCache = new Map<string, string>()
+const BEST_MATCH_CACHE_MAX = isCapacitor ? 250 : 1000
 let processScriptCache = new Map<string, Map<string, string>>()
 let processScriptCacheOrder: [string, string, number][] = []
 let processScriptCacheCount = 0
 let processScriptCacheChars = 0
-const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = 300
-const PROCESS_SCRIPT_CACHE_MAX_CHARS = 16 * 1024 * 1024
+const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = isCapacitor ? 100 : 300
+const PROCESS_SCRIPT_CACHE_MAX_CHARS = (isCapacitor ? 3 : 16) * 1024 * 1024
 
-const COMPILED_REGEX_CACHE_MAX = 512
+const COMPILED_REGEX_CACHE_MAX = isCapacitor ? 256 : 512
 const compiledRegexCache = new Map<string, RegExp>()
 
 function getCompiledRegex(pattern: string, flags: string): RegExp {
@@ -237,6 +239,14 @@ export function resetScriptCache(){
     processScriptCacheOrder = []
     processScriptCacheCount = 0
     processScriptCacheChars = 0
+}
+
+export function trimScriptCaches(aggressive: boolean = false){
+    resetScriptCache()
+    bestMatchCache.clear()
+    if (aggressive) {
+        compiledRegexCache.clear()
+    }
 }
 
 const MAX_SCRIPT_CBS_PASSES = 5
@@ -567,6 +577,10 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                     if(bestMatch){
                         data = data.replaceAll(match[0], `{{${type}::${bestMatch}}}`)
                         bestMatchCache.set(cacheKey, bestMatch)
+                        if (bestMatchCache.size > BEST_MATCH_CACHE_MAX) {
+                            const oldestKey = bestMatchCache.keys().next().value
+                            if (oldestKey !== undefined) bestMatchCache.delete(oldestKey)
+                        }
                     }
                 }
             }

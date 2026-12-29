@@ -55,6 +55,7 @@ import { appDataDir, join } from "@tauri-apps/api/path";
 import { initRapidCBS } from "./parser/rapidcbs";
 import { trimParserCaches } from "./parser/parser.svelte";
 import { trimLuaMemory } from "./process/scriptings";
+import { trimScriptCaches } from "./process/scripts";
 
 const appWindow = isTauri ? getCurrentWebviewWindow() : null
 
@@ -70,7 +71,8 @@ export async function loadData() {
             window.addEventListener('risu:trim-memory', (ev: Event) => {
                 const level = (ev as CustomEvent<{ level?: number }>)?.detail?.level ?? 0
                 const aggressive = level >= 15 // TRIM_MEMORY_RUNNING_CRITICAL or higher
-                trimParserCaches()
+                trimParserCaches(aggressive)
+                trimScriptCaches(aggressive)
                 trimLuaMemory(aggressive)
                 trimGlobalApiCaches()
             })

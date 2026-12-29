@@ -35,6 +35,7 @@ import { hypaMemoryV3 } from "./memory/hypav3";
 import { getModuleAssets, getModuleToggles } from "./modules";
 import { readImage } from "../globalApi.svelte";
 import { pluginV2 } from "../plugins/plugins.svelte";
+import { isCapacitor } from "../platform";
 
 export interface OpenAIChat{
     role: 'system'|'user'|'assistant'|'function'
@@ -1673,8 +1674,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         let streamAborted:boolean = abortSignal.aborted
         let receivedStreamingResult = false
         const deferStreamingPostProcessing = performanceMode === 'strong'
-        const coalesceStreamingDisplay = performanceMode === 'balanced' || performanceMode === 'strong'
-        const streamingDisplayFlushDelay = 125
+        // On Android, coalesce incoming SSE chunks (~12.5 Hz) even in default 'off' mode to avoid
+        // running full Lua/regex/Markdown/DOMPurify 50-80x/sec (cuts streaming CPU & heat ~75%
+        // while preserving live display scripts and guaranteed final flush).
+        const coalesceStreamingDisplay = isCapacitor || performanceMode === 'balanced' || performanceMode === 'strong'
+        const streamingDisplayFlushDelay = (isCapacitor && performanceMode === 'off') ? 80 : 125
         let pendingStreamingResult: string | null = null
         let streamingFlushTimer: ReturnType<typeof setTimeout> | null = null
         let streamingFlushFrame: number | null = null

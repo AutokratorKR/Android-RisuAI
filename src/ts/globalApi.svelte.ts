@@ -363,6 +363,53 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
 }
 
 /**
+ * Saves multiple assets in one batched storage transaction on Android native SQLite,
+ * preserving identical `assets/<hash>.<ext>` naming compatibility with `saveAsset`.
+ */
+export async function saveAssetsBatch(
+    entries: { data: Uint8Array; customId?: string; fileName?: string }[]
+): Promise<string[]> {
+    if (!entries || entries.length === 0) {
+        return []
+    }
+    if (isTauri || forageStorage.isAccount || !forageStorage.isCapacitorSqlite) {
+        const paths: string[] = []
+        for (const entry of entries) {
+            paths.push(await saveAsset(entry.data, entry.customId ?? '', entry.fileName ?? ''))
+        }
+        return paths
+    }
+    const batchItems: { key: string; value: Uint8Array }[] = new Array(entries.length)
+    const paths: string[] = new Array(entries.length)
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]
+        let id = ''
+        if (entry.customId && entry.customId !== '') {
+            id = entry.customId
+        }
+        else {
+            try {
+                id = await hasher(entry.data)
+            } catch (error) {
+                id = uuidv4()
+            }
+        }
+        let fileExtension: string = 'png'
+        if (entry.fileName && entry.fileName.split('.').length > 0) {
+            fileExtension = entry.fileName.split('.').pop()
+        }
+        const form = `assets/${id}.${fileExtension}`
+        paths[i] = form
+        batchItems[i] = { key: form, value: entry.data }
+    }
+    await forageStorage.setItemsBatch(batchItems)
+    for (let i = 0; i < paths.length; i++) {
+        forgetFailedFile(paths[i])
+    }
+    return paths
+}
+
+/**
  * Loads an asset file with the given ID.
  * 
  * @param {string} id - The ID of the asset file to load.
@@ -404,6 +451,7 @@ let pendingCharacterSavesSince: number | null = null
 let pendingCharacterSavesDueAt = 0
 
 let notifyDbChangedHook: ((chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) => void) | null = null
+let wakeSaveLoopHook: (() => void) | null = null
 
 export function markDbChanged(chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) {
     if (opts?.fullReload) {
@@ -433,6 +481,7 @@ export function markCharactersForSave(chaIds: Iterable<string>) {
     if (now < pendingCharacterSavesDueAt || pendingCharacterSavesDueAt === 0) {
         pendingCharacterSavesDueAt = Math.min(now + debounceTime, pendingCharacterSavesSince + pendingCharacterSavesMaxWait)
     }
+    wakeSaveLoopHook?.()
 }
 
 function pendingCharacterSavesDue() {
@@ -513,6 +562,8 @@ export async function saveDb() {
             resolve()
         }
     }
+    wakeSaveLoopHook = wakeSaveLoop
+    saveKV.setOnDirtyListener(wakeSaveLoop)
 
     function waitForSaveSignal(timeoutMs: number): Promise<void> {
         return new Promise((resolve) => {
@@ -724,7 +775,10 @@ export async function saveDb() {
         }
         //SaveKV is not reactive: it reports its own changes
         if (!changed && !saveKV.hasDirty() && !pendingCharacterSavesDue()) {
-            await waitForSaveSignal(500)
+            const idleWaitMs = pendingCharacterSaves.size > 0
+                ? Math.max(10, Math.min(500, pendingCharacterSavesDueAt - performance.now()))
+                : (isCapacitor ? 5000 : 500)
+            await waitForSaveSignal(idleWaitMs)
             continue
         }
 
@@ -933,8 +987,10 @@ export async function saveDb() {
             }
             else {
                 console.error(error)
-                changed = true
-                await sleep(1000)
+                if (isCapacitor) {
+                    changed = true
+                    await sleep(1000)
+                }
             }
             await sleep(1000)
         }
