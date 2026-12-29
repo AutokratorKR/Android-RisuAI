@@ -271,7 +271,7 @@
     import { sleep } from 'src/ts/util';
     import { onDestroy, onMount } from 'svelte';
   import { DBState, disableHighlight, popUpEditorStore } from 'src/ts/stores.svelte';
-  import { isMobile } from 'src/ts/platform'
+  import { isCapacitor, isMobile } from 'src/ts/platform'
     import { hotkeyMatches } from 'src/ts/hotkey';
     import { hasAnyHotkeyModifier } from 'src/ts/hotkeyModifiers';
     interface Props {
@@ -328,7 +328,8 @@
     let lastCommittedValue = value ?? '';
     let textareaDom: HTMLTextAreaElement = $state();
 
-    let useNativeTextarea = $derived(!highlight || $disableHighlight || (localValue?.length ?? 0) > HIGHLIGHT_MAX_CHARS);
+    // Always use native <textarea> on Android Capacitor to eliminate WebView contenteditable + CSS.highlights IME jank
+    let useNativeTextarea = $derived(isCapacitor || !highlight || $disableHighlight || (localValue?.length ?? 0) > HIGHLIGHT_MAX_CHARS);
     let enableSpellcheck = $derived(!highlight && popupLanguage === 'markdown' && (localValue?.length ?? 0) <= 6000);
 
     function applyProgrammaticValue(nextValue: string) {
@@ -381,8 +382,12 @@
         if (isComposing) return;
         localValue = nextVal;
         const len = nextVal.length;
-        if (len <= 2000) {
-            flushLocalValue(true);
+        // Always debounce committing to reactive DBState proxies so typing even in short regex/lorebook
+        // fields never triggers synchronous deep reactive tracking on every single keystroke.
+        if (isCapacitor) {
+            scheduleCommit(len > 12000 ? 450 : 280);
+        } else if (len <= 2000) {
+            scheduleCommit(100);
         } else {
             scheduleCommit(len > 12000 ? 280 : 150);
         }

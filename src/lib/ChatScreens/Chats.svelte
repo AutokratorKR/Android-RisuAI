@@ -5,6 +5,7 @@
     import { getCharImage } from 'src/ts/characters';
     import { createSimpleCharacter, DBState, selectedCharID, ReloadChatPointer } from 'src/ts/stores.svelte';
     import { chatFoldedStateMessageIndex } from 'src/ts/globalApi.svelte';
+    import { isCapacitor } from 'src/ts/platform';
     import { get } from 'svelte/store';
     
     const getCurrentChatRoomId = () => {
@@ -73,8 +74,8 @@
         return hash;
     }
 
-    const INITIAL_SYNC_MOUNT_COUNT = 4;
-    const CHUNK_MOUNT_COUNT = 4;
+    const INITIAL_SYNC_MOUNT_COUNT = isCapacitor ? 2 : 4;
+    const CHUNK_MOUNT_COUNT = isCapacitor ? 2 : 4;
 
     const updateChatBody = () => {
         if(!chatBody){
@@ -244,10 +245,10 @@
                     batch++;
                 }
                 if (nextIdx < planned.length) {
-                    hydrationTimer = setTimeout(pump, 32);
+                    hydrationTimer = setTimeout(pump, isCapacitor ? 20 : 32);
                 }
             };
-            hydrationTimer = setTimeout(pump, 32);
+            hydrationTimer = setTimeout(pump, isCapacitor ? 20 : 32);
         }
     };
 

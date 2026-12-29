@@ -3,7 +3,7 @@
     import Suggestion from './Suggestion.svelte';
     import { CameraIcon, DatabaseIcon, DicesIcon, FileTextIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, SparkleIcon, CompassIcon, ChevronRightIcon } from "@lucide/svelte";
     import { selectedCharID, PlaygroundStore, createSimpleCharacter, hypaV3ModalOpen, ScrollToMessageStore, additionalChatMenu, additionalFloatingActionButtons, easyPanelStore, chatPanelStore, onboardingModalStore } from "../../ts/stores.svelte";
-    import { tick } from 'svelte';
+    import { onDestroy, tick } from 'svelte';
     import Chat from "./Chat.svelte";
     import { type Message } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
@@ -497,6 +497,9 @@
 
     const inputResizeState = { lastLen: 0, lastLines: 1 }
     const translateResizeState = { lastLen: 0, lastLines: 1 }
+    let inputResizeRaf = 0
+    let pendingMainResize = false
+    let pendingTranslateResize = false
 
     function countInputLines(text: string): number {
         let lines = 1
@@ -517,6 +520,12 @@
         const val = el.value
         const len = val.length
         const lines = countInputLines(val)
+        // Fast skip for short single-line typing at base height (zero scrollHeight layout reflow)
+        if (!force && lines === 1 && len <= 16 && currentHeight === "44px") {
+            metrics.lastLen = len
+            metrics.lastLines = 1
+            return
+        }
         const needsGrow = el.scrollHeight > el.clientHeight + 2
         const maybeShrink =
             force ||
@@ -539,6 +548,41 @@
         setHeight(nextH)
         el.style.height = nextH
     }
+
+    function scheduleInputResize(target: 'main' | 'translate') {
+        if (target === 'main') pendingMainResize = true
+        else pendingTranslateResize = true
+        if (inputResizeRaf) return
+        if (typeof requestAnimationFrame !== 'function') {
+            if (pendingMainResize) {
+                pendingMainResize = false
+                updateInputSize(false)
+            }
+            if (pendingTranslateResize) {
+                pendingTranslateResize = false
+                updateInputTranslateSize(false)
+            }
+            return
+        }
+        inputResizeRaf = requestAnimationFrame(() => {
+            inputResizeRaf = 0
+            if (pendingMainResize) {
+                pendingMainResize = false
+                updateInputSize(false)
+            }
+            if (pendingTranslateResize) {
+                pendingTranslateResize = false
+                updateInputTranslateSize(false)
+            }
+        })
+    }
+
+    onDestroy(() => {
+        if (inputResizeRaf) {
+            cancelAnimationFrame(inputResizeRaf)
+            inputResizeRaf = 0
+        }
+    })
 
     function updateInputSizeAll(force = false) {
         updateInputSize(force)
@@ -839,7 +883,7 @@
                             }
                         }
                     }}
-                          oninput={()=>{updateInputSizeAll();updateInputTransateMessage(false)}}
+                          oninput={()=>{scheduleInputResize('main');if(DBState.db.useAutoTranslateInput)updateInputTransateMessage(false)}}
                           style:height={inputHeight}
                 ></textarea>
 
@@ -1066,7 +1110,7 @@
                                 e.preventDefault()
                             }
                         }}
-                              oninput={()=>{updateInputSizeAll();updateInputTransateMessage(true)}}
+                              oninput={()=>{scheduleInputResize('translate');if(DBState.db.useAutoTranslateInput)updateInputTransateMessage(true)}}
                               placeholder={language.enterMessageForTranslateToEnglish}
                               style:height={inputTranslateHeight}
                     ></textarea>
@@ -1288,6 +1332,12 @@
     </div>
 {/if}
 <style>
+    /* Isolate chat composer layout & GPU layer from heavy bot CSS (:has, *, filters, animations)
+       so typing never forces full-chat style recalculation or background layer re-rasterization. */
+    .text-input-area {
+        contain: layout style;
+        transform: translateZ(0);
+    }
 
     .chat-process-stage-1{
         border-top: 0.4rem solid #60a5fa;

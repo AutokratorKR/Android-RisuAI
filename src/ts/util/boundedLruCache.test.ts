@@ -5,6 +5,7 @@ import {
     decodeDataUrlToBytes,
     detectMediaMime,
     getPathBasename,
+    hashChunkListFast,
     hashChunks64,
     uint8ToBase64,
     utf8ToHex,
@@ -47,8 +48,8 @@ describe('BoundedTwoLevelLruCache', () => {
         expect(cache.get('b', 'k2')).toBe('bbbb');
     });
 
-    it('accounts for both key.length and value size in char budget', () => {
-        // maxChars = 40 -> single-entry cap is maxChars / 2 = 20
+    it('accounts for key + value char budget and enforces 85% single-entry cap', () => {
+        // maxChars = 40 -> single-entry cap is floor(40 * 0.85) = 34
         const cache = new BoundedTwoLevelLruCache<string>(10, 40, (v) => v.length);
 
         // Key (10) + value (10) = 20 chars -> fits
@@ -56,8 +57,8 @@ describe('BoundedTwoLevelLruCache', () => {
         expect(cache.size).toBe(1);
         expect(cache.chars).toBe(20);
 
-        // Oversized key (15) + value (10) = 25 > maxChars/2 (20) -> skipped
-        cache.set('b', '012345678901234', 'abcdefghij');
+        // Oversized key (20) + value (15) = 35 > 34 -> skipped
+        cache.set('b', '01234567890123456789', 'abcdefghijklmno');
         expect(cache.size).toBe(1);
 
         // Adding 15-char entry brings total to 35 <= 40 -> both fit
@@ -72,6 +73,23 @@ describe('BoundedTwoLevelLruCache', () => {
         expect(cache.get('b', '0123456789')).toBeUndefined();
         expect(cache.get('b', '12345')).toBe('1234567890');
         expect(cache.get('b', '67890')).toBe('1234567890');
+    });
+
+    it('digests huge (> 8KB) keys without retaining duplicate multi-MB raw key strings', () => {
+        // Realistic 1.23MB backgroundHTML scenario inside an 8MB mobile cache
+        const cache = new BoundedTwoLevelLruCache<string>(4, 2 * 1024 * 1024, (v) => v.length);
+        const hugeKeyA = '<style>' + 'a'.repeat(1_200_000) + '</style>';
+        const hugeKeyB = '<style>' + 'a'.repeat(600_000) + 'b' + 'a'.repeat(599_999) + '</style>';
+        const valA = '<style>.chattext .a{color:red}</style>';
+        const valB = '<style>.chattext .b{color:blue}</style>';
+
+        cache.set('back', hugeKeyA, valA);
+        cache.set('back', hugeKeyB, valB);
+        expect(cache.size).toBe(2);
+        // Digested keys are ~100 chars each, NOT 1.2MB each!
+        expect(cache.chars).toBeLessThan(1000);
+        expect(cache.get('back', hugeKeyA)).toBe(valA);
+        expect(cache.get('back', hugeKeyB)).toBe(valB);
     });
 });
 
@@ -98,11 +116,18 @@ describe('binaryUtils', () => {
         expect(decodeDataUrlToBytes('not-a-data-url')).toBeNull();
     });
 
-    it('hashes multi-chunk payloads deterministically', () => {
+    it('hashes multi-chunk payloads deterministically and caches immutable chunks in hashChunkListFast', () => {
         const a = new Uint8Array([1, 2, 3, 4]);
         const b = new Uint8Array([5, 6, 7, 8]);
+        const c = new Uint8Array([5, 6, 7, 9]);
         const combined = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
         expect(hashChunks64([a, b])).toStrictEqual(hashChunks64([combined]));
         expect(hashChunks64([a, b])).not.toStrictEqual(hashChunks64([b, a]));
+
+        const fast1 = hashChunkListFast([a, b]);
+        const fast2 = hashChunkListFast([a, b]);
+        const fastChanged = hashChunkListFast([a, c]);
+        expect(fast1).toStrictEqual(fast2);
+        expect(fast1).not.toStrictEqual(fastChanged);
     });
 });

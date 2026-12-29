@@ -4,8 +4,8 @@
 
     // End-to-end LRU cache for compiled backgroundHTML across character switches.
     // Module-scoped so it survives remounts and registers only ONE risu:trim-memory listener.
-    const BG_CACHE_MAX = isCapacitor ? 4 : 16
-    const BG_CACHE_MAX_CHARS = isCapacitor ? 3 * 1024 * 1024 : 16 * 1024 * 1024
+    const BG_CACHE_MAX = isCapacitor ? 8 : 16
+    const BG_CACHE_MAX_CHARS = isCapacitor ? 8 * 1024 * 1024 : 16 * 1024 * 1024
     const bgDomCache = new BoundedTwoLevelLruCache<string>(
         BG_CACHE_MAX,
         BG_CACHE_MAX_CHARS,
@@ -21,7 +21,7 @@
 </script>
 
 <script lang="ts">
-    import { getAssetsCacheRevision, ParseMarkdown, risuChatParser } from "src/ts/parser/parser.svelte";
+    import { getAssetsCacheFingerprint, ParseMarkdown, risuChatParser } from "src/ts/parser/parser.svelte";
     import { getChatVarRevision } from "src/ts/parser/chatVar.svelte";
     import { type character, type groupChat } from "src/ts/storage/database.svelte";
     import { DBState, moduleBackgroundEmbedding, ReloadGUIPointer, selIdState } from "src/ts/stores.svelte";
@@ -71,7 +71,7 @@
         const rawCombined = bg + '\n' + modBg
         const canCache = !VOLATILE_BG_CBS.test(rawCombined)
         const cacheBucket = canCache
-            ? `${charRef?.chaId ?? selId}|${activeChatId}|${getChatVarRevision()}|${getAssetsCacheRevision()}|${window.innerWidth}|${hideAllImages ? 1 : 0}|${returnCSSError ? 1 : 0}|${colorSchemeName}|${charRef?.customscript?.length ?? 0}|${charRef?.triggerscript?.length ?? 0}`
+            ? `${charRef?.chaId ?? selId}|${activeChatId}|${getChatVarRevision()}|${getAssetsCacheFingerprint()}|${window.innerWidth}|${hideAllImages ? 1 : 0}|${returnCSSError ? 1 : 0}|${colorSchemeName}|${charRef?.customscript?.length ?? 0}|${charRef?.triggerscript?.length ?? 0}`
             : ''
 
         if (canCache && !forceRefresh) {

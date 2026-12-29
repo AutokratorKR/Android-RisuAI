@@ -46,7 +46,7 @@ import { getColdStorageItem, makeColdData } from "./process/coldstorage.svelte";
 import { attachFetchLogToResponse, pipeFetchLogEntry } from "./fetchLogPipe";
 import { isTauri, isCapacitor, isNodeServer } from "./platform";
 import { CapacitorDownloadWriter, base64ToUint8, capacitorSaveFileToDownloads, ensureCapacitorAssetUrl, getRisuNativePlugin, mirrorCapacitorAsset, uint8ToBase64, utf8ToHex } from "./capacitorBridge";
-import { detectMediaMime, getPathBasename, hashChunks64, sharedTextEncoder } from "./storage/binaryUtils";
+import { detectMediaMime, getPathBasename, hashChunkListFast, sharedTextEncoder } from "./storage/binaryUtils";
 import { isLocalNetworkUrl } from "./network/localNetwork";
 import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
 import { getNodeServerProxyAuth } from "./storage/nodeStorage";
@@ -417,7 +417,7 @@ export let requiresFullEncoderReload = $state({
     state: false
 })
 
-const debounceTime = isCapacitor ? 800 : 500;
+const debounceTime = isCapacitor ? 1800 : 500;
 // a plugin that keeps patching characters would otherwise push the save back forever
 const pendingCharacterSavesMaxWait = 2000 // milliseconds
 
@@ -861,7 +861,7 @@ export async function saveDb() {
                 continue
             }
             const dbData = encodedBuffer ? new Uint8Array(encodedBuffer) : null
-            const { totalLen, hash1, hash2 } = hashChunks64(encodedChunks ?? [dbData!])
+            const { totalLen, hash1, hash2 } = hashChunkListFast(encodedChunks ?? [dbData!])
             const isIdenticalToLastSave = (
                 lastSavedLen >= 0 &&
                 totalLen === lastSavedLen &&
@@ -876,6 +876,11 @@ export async function saveDb() {
                     await waitForSaveSignal(250)
                 }
                 continue
+            }
+
+            if (isCapacitor) {
+                // Yield one frame between serialization and disk write so typing/animations never stutter
+                await new Promise<void>((r) => setTimeout(r, 0))
             }
 
             if (useZeroCopyChunks && encodedChunks) {

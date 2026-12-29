@@ -5,7 +5,7 @@
     import { copyTextToClipboard } from "src/ts/gui/clipboard";
     import { exportSingleRegex } from "src/ts/process/scripts";
     import { language } from "src/lang";
-    import { ReloadGUIPointer } from "src/ts/stores.svelte";
+    import { ReloadGUIPointer, requestGuiReload } from "src/ts/stores.svelte";
     import { alertConfirm } from "src/ts/alert";
     import type { customscript } from "src/ts/storage/database.svelte";
     import Check from "../../UI/GUI/CheckInput.svelte";
@@ -85,27 +85,95 @@ interface Props {
     let open = $state(false)
     let copiedIn = $state(false)
     let copiedInTimer: ReturnType<typeof setTimeout> | null = null
-    let guiReloadTimer: ReturnType<typeof setTimeout> | null = null
     let guiReloadPending = false
 
-    function scheduleGuiReload(delayMs = 500) {
+    // Local drafts for comment & IN prevent per-keystroke DBState proxy mutations & trackDeep traversals
+    // svelte-ignore state_referenced_locally
+    let commentDraft = $state(value.comment ?? '')
+    // svelte-ignore state_referenced_locally
+    let lastCommittedComment = value.comment ?? ''
+    let commentCommitTimer: ReturnType<typeof setTimeout> | null = null
+
+    // svelte-ignore state_referenced_locally
+    let inDraft = $state(value.in ?? '')
+    // svelte-ignore state_referenced_locally
+    let lastCommittedIn = value.in ?? ''
+    let inCommitTimer: ReturnType<typeof setTimeout> | null = null
+
+    function flushCommentDraft() {
+        if (commentCommitTimer) {
+            clearTimeout(commentCommitTimer)
+            commentCommitTimer = null
+        }
+        if (commentDraft !== lastCommittedComment || commentDraft !== (value.comment ?? '')) {
+            lastCommittedComment = commentDraft
+            value.comment = commentDraft
+        }
+    }
+
+    function scheduleCommentCommit() {
+        if (commentCommitTimer) clearTimeout(commentCommitTimer)
+        commentCommitTimer = setTimeout(() => {
+            commentCommitTimer = null
+            flushCommentDraft()
+        }, 280)
+    }
+
+    function flushInDraft() {
+        if (inCommitTimer) {
+            clearTimeout(inCommitTimer)
+            inCommitTimer = null
+        }
+        if (inDraft !== lastCommittedIn || inDraft !== (value.in ?? '')) {
+            lastCommittedIn = inDraft
+            value.in = inDraft
+            guiReloadPending = true
+        }
+    }
+
+    function scheduleInCommit() {
         guiReloadPending = true
-        if (guiReloadTimer) clearTimeout(guiReloadTimer)
-        guiReloadTimer = setTimeout(() => {
-            guiReloadTimer = null
-            guiReloadPending = false
-            $ReloadGUIPointer += 1
-        }, delayMs)
+        if (inCommitTimer) clearTimeout(inCommitTimer)
+        inCommitTimer = setTimeout(() => {
+            inCommitTimer = null
+            flushInDraft()
+        }, 280)
+    }
+
+    $effect(() => {
+        const ext = value.comment ?? ''
+        if (ext !== lastCommittedComment) {
+            if (commentCommitTimer) {
+                clearTimeout(commentCommitTimer)
+                commentCommitTimer = null
+            }
+            commentDraft = ext
+            lastCommittedComment = ext
+        }
+    })
+
+    $effect(() => {
+        const ext = value.in ?? ''
+        if (ext !== lastCommittedIn) {
+            if (inCommitTimer) {
+                clearTimeout(inCommitTimer)
+                inCommitTimer = null
+            }
+            inDraft = ext
+            lastCommittedIn = ext
+        }
+    })
+
+    function markGuiReloadPending() {
+        guiReloadPending = true
     }
 
     function flushGuiReload() {
-        if (guiReloadTimer) {
-            clearTimeout(guiReloadTimer)
-            guiReloadTimer = null
-        }
+        flushCommentDraft()
+        flushInDraft()
         if (guiReloadPending) {
             guiReloadPending = false
-            $ReloadGUIPointer += 1
+            requestGuiReload()
         }
     }
 
@@ -117,8 +185,9 @@ interface Props {
         flushGuiReload()
     })
     async function copyRegexIn() {
-        const text = value.in ?? ''
-        const res = await copyTextToClipboard(text, value.comment || 'Regex IN')
+        flushInDraft()
+        const text = inDraft ?? ''
+        const res = await copyTextToClipboard(text, commentDraft || 'Regex IN')
         if (res.ok) {
             copiedIn = true
             if (copiedInTimer) clearTimeout(copiedInTimer)
@@ -129,10 +198,12 @@ interface Props {
         }
     }
     async function clearRegexIn() {
-        if (!value.in) return
+        if (!inDraft) return
         if (await alertConfirm('이 입력란의 내용을 모두 지울까요?')) {
+            inDraft = ''
+            lastCommittedIn = ''
             value.in = ''
-            $ReloadGUIPointer += 1
+            requestGuiReload()
         }
     }
 </script>
@@ -145,10 +216,11 @@ interface Props {
                 onOpen()
             }
             else{
+                flushGuiReload()
                 onClose()
             }
         }}>
-            <span>{value.comment.length === 0 ? 'Unnamed Script' : value.comment}</span>
+            <span>{commentDraft.length === 0 ? 'Unnamed Script' : commentDraft}</span>
         </button>
         <button
             class="valuer mr-1"
@@ -176,12 +248,13 @@ interface Props {
     {#if open}
         <div class="seperator p-2 risu-list-editor">
             <span class="text-textcolor mt-6">{language.name}</span>
-            <TextInput size="sm" bind:value={value.comment} onchange={(e) => {
-                $ReloadGUIPointer += 1
+            <TextInput size="sm" bind:value={commentDraft} oninput={scheduleCommentCommit} onchange={() => {
+                flushCommentDraft()
+                requestGuiReload()
             }} />
             <span class="text-textcolor mt-4">Modification Type</span>
-            <SelectInput bind:value={value.type} onchange={(e) => {
-                $ReloadGUIPointer += 1
+            <SelectInput bind:value={value.type} onchange={() => {
+                requestGuiReload()
             }}>
                 <OptionInput value="editinput">{language.editInput}</OptionInput>
                 <OptionInput value="editoutput">{language.editOutput}</OptionInput>
@@ -208,7 +281,7 @@ interface Props {
                     <button
                         type="button"
                         class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-red-400 hover:border-red-500/70 disabled:opacity-35"
-                        disabled={!value.in}
+                        disabled={!inDraft}
                         title="IN 비우기"
                         onclick={clearRegexIn}
                     >
@@ -219,13 +292,16 @@ interface Props {
                         class="p-1 rounded border border-darkborderc text-textcolor2 hover:text-textcolor hover:border-blue-500"
                         title="정규식 IN 큰 화면으로 편집"
                         onclick={() => {
+                            flushInDraft()
                             openFullscreenEditor({
-                                title: `${value.comment || language.regexScript} (IN)`,
-                                value: value.in ?? '',
+                                title: `${commentDraft || language.regexScript} (IN)`,
+                                value: inDraft ?? '',
                                 language: 'regex',
                                 onApply: (nextVal) => {
+                                    inDraft = nextVal
+                                    lastCommittedIn = nextVal
                                     value.in = nextVal
-                                    $ReloadGUIPointer += 1
+                                    requestGuiReload()
                                 }
                             })
                         }}
@@ -234,17 +310,20 @@ interface Props {
                     </button>
                 </div>
             </div>
-            <TextInput size="sm" bind:value={value.in} />
+            <TextInput size="sm" bind:value={inDraft} oninput={scheduleInCommit} onchange={() => {
+                flushInDraft()
+                flushGuiReload()
+            }} />
             <span class="text-textcolor mt-6">OUT:</span>
             <TextAreaInput
                 highlight
                 autocomplete="off"
                 size="sm"
-                editorTitle={`${value.comment || language.regexScript} (OUT)`}
+                editorTitle={`${commentDraft || language.regexScript} (OUT)`}
                 popupLanguage="html"
                 bind:value={value.out}
                 onInput={() => {
-                    scheduleGuiReload(500)
+                    markGuiReloadPending()
                 }}
                 onchange={() => {
                     flushGuiReload()

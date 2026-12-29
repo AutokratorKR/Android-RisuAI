@@ -91,8 +91,8 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 let bestMatchCache = new Map<string, string>()
 const BEST_MATCH_CACHE_MAX = isCapacitor ? 250 : 1000
 const processScriptCache = new BoundedTwoLevelLruCache<string>(
-    isCapacitor ? 100 : 300,
-    (isCapacitor ? 3 : 16) * 1024 * 1024,
+    isCapacitor ? 140 : 300,
+    (isCapacitor ? 8 : 16) * 1024 * 1024,
     (val) => val.length
 )
 
@@ -238,7 +238,7 @@ function parseScriptCBS(text: string, chatID: number, cbsConditions: CbsConditio
     let current = text
     for (let pass = 0; pass < MAX_SCRIPT_CBS_PASSES; pass++) {
         const next = risuChatParser(current, { chatID, cbsConditions })
-        if (next === current || (!next.includes('{') && !next.includes('<'))) {
+        if (next === current || (!next.includes('{{') && !next.includes('{#') && (!next.includes('<') || !/<(?:user|char|bot)>/i.test(next)))) {
             return next
         }
         current = next

@@ -88,8 +88,8 @@ type LuaDisplayCacheEntry = {
     lastMsgRef: string | undefined
 }
 const luaDisplayCache = new BoundedTwoLevelLruCache<LuaDisplayCacheEntry>(
-    isCapacitor ? 100 : 300,
-    (isCapacitor ? 3 : 16) * 1024 * 1024,
+    isCapacitor ? 140 : 300,
+    (isCapacitor ? 6 : 16) * 1024 * 1024,
     (entry) => entry.res.length
 )
 

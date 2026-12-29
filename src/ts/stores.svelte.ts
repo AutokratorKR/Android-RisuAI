@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 import type { character, Database, groupChat } from "./storage/database.svelte";
 import { type simpleCharacterArgument } from "./parser/parser.svelte";
 import type { alertData } from "./alert";
@@ -195,7 +195,37 @@ ReloadGUIPointer.subscribe(() => {
     resetScriptCache()
 })
 
+let deferredGuiReloadPending = false
+
+/**
+ * Triggers a GUI reload immediately when the chat screen is visible, or defers it
+ * until Settings / the full-screen mobile Sidebar closes so editing regex scripts
+ * or modules never freezes typing by re-rendering hidden heavy chats & BackgroundDom.
+ */
+export function requestGuiReload() {
+    const chatHiddenByOverlay = get(settingsOpen) || (get(DynamicGUI) && get(sideBarStore))
+    if (chatHiddenByOverlay) {
+        deferredGuiReloadPending = true
+        return
+    }
+    deferredGuiReloadPending = false
+    ReloadGUIPointer.update((v) => v + 1)
+}
+
 $effect.root(() => {
+    let wasOverlayOpen = false
+    const flushIfOverlayClosed = () => {
+        const isOverlayOpen = get(settingsOpen) || (get(DynamicGUI) && get(sideBarStore))
+        if (wasOverlayOpen && !isOverlayOpen && deferredGuiReloadPending) {
+            deferredGuiReloadPending = false
+            ReloadGUIPointer.update((v) => v + 1)
+        }
+        wasOverlayOpen = isOverlayOpen
+    }
+    settingsOpen.subscribe(flushIfOverlayClosed)
+    sideBarStore.subscribe(flushIfOverlayClosed)
+    DynamicGUI.subscribe(flushIfOverlayClosed)
+
     selectedCharID.subscribe((v) => {
         selIdState.selId = v
 

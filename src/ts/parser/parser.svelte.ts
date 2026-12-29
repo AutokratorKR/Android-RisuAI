@@ -526,15 +526,64 @@ type TrimmedAssetEntry = {
 let assetsCache: AssetPaths | null = null
 let emoAssetsCache: AssetPaths | null = null
 let assetsCacheRevision = 0
+let assetsCacheFingerprint = '0'
 let closestMatchCache = new Map<string, { srcPaths: string[]; ext?: string } | null>()
 let trimmedAssetsSource: string[][] | null = null
 let trimmedAssetsIndex: TrimmedAssetEntry[] = []
+
+function hashAssetMatrix(arr: string[][] | undefined, seed1: number, seed2: number): [number, number] {
+    let h1 = seed1 | 0
+    let h2 = seed2 | 0
+    if (!arr) return [h1, h2]
+    const len = arr.length
+    h1 = Math.imul(h1 ^ len, 0x01000193)
+    h2 = ((h2 << 5) + h2) ^ len
+    for (let i = 0; i < len; i++) {
+        const row = arr[i]
+        if (!row) continue
+        const name = row[0] ?? ''
+        const path = row[1] ?? ''
+        const ext = row[2] ?? ''
+        for (let j = 0; j < name.length; j++) {
+            const c = name.charCodeAt(j)
+            h1 = Math.imul(h1 ^ c, 0x01000193)
+        }
+        h1 = Math.imul(h1 ^ 1, 0x01000193)
+        for (let j = 0; j < path.length; j++) {
+            const c = path.charCodeAt(j)
+            h2 = ((h2 << 5) + h2) ^ c
+        }
+        for (let j = 0; j < ext.length; j++) {
+            const c = ext.charCodeAt(j)
+            h1 = Math.imul(h1 ^ c, 0x01000193)
+        }
+    }
+    return [h1 >>> 0, h2 >>> 0]
+}
 
 export function getAssetsCacheRevision(): number {
     return assetsCacheRevision
 }
 
+/**
+ * Content-based 64-bit fingerprint of the currently active character + emotion + module assets.
+ * Unlike a global monotonic counter, switching back to a previously visited character yields the
+ * exact same fingerprint so BackgroundDom's LRU cache hits immediately in O(1).
+ */
+export function getAssetsCacheFingerprint(): string {
+    return assetsCacheFingerprint
+}
+
 export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], moduleAssets: string[][]) {
+    let [h1, h2] = hashAssetMatrix(charAssets, 0x811c9dc5, 5381)
+    ;[h1, h2] = hashAssetMatrix(emoAssets, h1 ^ 0x9e3779b9, h2 ^ 0x85ebca6b)
+    ;[h1, h2] = hashAssetMatrix(moduleAssets, h1 ^ 0xc2b2ae35, h2 ^ 0x27d4eb2f)
+    const nextFingerprint = `${charAssets?.length ?? 0}:${emoAssets?.length ?? 0}:${moduleAssets?.length ?? 0}:${h1.toString(36)}:${h2.toString(36)}`
+
+    if (assetsCache && emoAssetsCache && nextFingerprint === assetsCacheFingerprint) {
+        return
+    }
+
     const assetPaths: AssetPaths = {}
     const charEmoPaths: AssetPaths = {}
 
@@ -544,9 +593,9 @@ export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], 
 
     assetsCache = assetPaths
     emoAssetsCache = charEmoPaths
-    closestMatchCache.clear()
     trimmedAssetsSource = null
     trimmedAssetsIndex = []
+    assetsCacheFingerprint = nextFingerprint
     assetsCacheRevision++
 }
 
@@ -971,22 +1020,28 @@ export interface simpleCharacterArgument{
 }
 
 function parseThoughtsAndTools(data:string){
-    const result = replaceThoughtBlocks(data, (content) => {
-        return `<details><summary>${language.cot}</summary>${content}</details>`
-    })
+    if (!data) return ''
+    let result = data.includes('<Thoughts>')
+        ? replaceThoughtBlocks(data, (content) => {
+            return `<details><summary>${language.cot}</summary>${content}</details>`
+        })
+        : data
+    if (!result.includes('<tool_call>')) {
+        return result
+    }
     return result.replace(/<tool_call>(.+?)<\/tool_call>/gms, (full, txt:string) => {
         return `<div class="x-risu-tool-call">🛠️ ${language.toolCalled.replace('{{tool}}',txt.split('\uf100')?.[1] ?? 'unknown')}</div>\n\n`
     })
 }
 
 const backPipelineCache = new BoundedTwoLevelLruCache<string>(
-    isCapacitor ? 8 : 24,
-    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    isCapacitor ? 12 : 24,
+    (isCapacitor ? 8 : 16) * 1024 * 1024,
     (v) => v.length
 )
 const markdownStageCache = new BoundedTwoLevelLruCache<string>(
-    isCapacitor ? 60 : 120,
-    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    isCapacitor ? 80 : 120,
+    (isCapacitor ? 6 : 12) * 1024 * 1024,
     (v) => v.length
 )
 
@@ -1037,8 +1092,17 @@ export async function ParseMarkdown(
         if (cachedBack !== undefined) {
             return cachedBack
         }
-        const encoded = encodeStyle(data)
-        const result = trimMarkdown(encoded, trimPurifyConfig, { themeHiddenImages: true })
+        // Zero-hex fast path for backgroundHTML (e.g. 479KB-1.23MB pure <style> blocks):
+        // avoids 2x hex encoding, multi-MB DOMPurify text-node parsing, hex decoding, and innerHTML re-serialization!
+        const pureStyleResult = tryCompilePureStyleBackHtml(data)
+        let result: string
+        if (pureStyleResult !== null) {
+            result = pureStyleResult
+        } else {
+            const styleVault = new Map<string, string>()
+            const encoded = encodeStyleWithVault(data, styleVault)
+            result = trimMarkdown(encoded, trimPurifyConfig, { themeHiddenImages: true, styleVault })
+        }
         backPipelineCache.set(backBucket, data, result)
         return result
     }
@@ -1059,11 +1123,13 @@ export async function ParseMarkdown(
             return data
         }
     } else {
-        data = encodeStyle(data)
+        const styleVault = new Map<string, string>()
+        data = encodeStyleWithVault(data, styleVault)
+        // pretranslate output is the LLM translation input and its cache key, so it
+        // keeps the short placeholder path. The display pass themes it afterwards.
+        return trimMarkdown(data, trimPurifyConfig, { themeHiddenImages: mode !== 'pretranslate', styleVault })
     }
-    // pretranslate output is the LLM translation input and its cache key, so it
-    // keeps the short placeholder path. The display pass themes it afterwards.
-    return trimMarkdown(data, trimPurifyConfig, { themeHiddenImages: mode !== 'pretranslate' })
+    return trimMarkdown(data, trimPurifyConfig, { themeHiddenImages: true })
 }
 
 const trimPurifyConfig = {
@@ -1099,8 +1165,8 @@ export async function parseOnboardingHTML(data:string, char:character){
 }
 
 const trimMarkdownCache = new BoundedTwoLevelLruCache<string>(
-    isCapacitor ? 60 : 120,
-    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    isCapacitor ? 80 : 120,
+    (isCapacitor ? 6 : 12) * 1024 * 1024,
     (v) => v.length
 )
 
@@ -1118,7 +1184,7 @@ function getTrimCacheBucket(
 export function trimMarkdown(
     data:string,
     purifyConfig:typeof trimPurifyConfig = trimPurifyConfig,
-    { themeHiddenImages: theme = true }:{ themeHiddenImages?:boolean } = {},
+    { themeHiddenImages: theme = true, styleVault }: { themeHiddenImages?: boolean; styleVault?: Map<string, string> } = {},
 ){
     // Placeholders are themed on the DOM, so only real image references change
     const hideAllImages = !!DBState.db?.hideAllImages
@@ -1134,8 +1200,9 @@ export function trimMarkdown(
     // output and user scripts can author one directly. Only its position in the
     // parsed tree is relied on.
     const hasRisuStyle = data.includes('<risu-style')
-    // Cache BOTH plain and <risu-style> sanitized outputs using zero-hash TwoLevelLRUCache
-    const canCacheTrim = purifyConfig === trimPurifyConfig || purifyConfig === onboardingPurifyConfig
+    // When a per-call styleVault is used (short placeholder tokens), skip trimMarkdownCache
+    // because the caller (backPipelineCache) caches by the full raw input already.
+    const canCacheTrim = !styleVault && (purifyConfig === trimPurifyConfig || purifyConfig === onboardingPurifyConfig)
     let trimBucket = ''
     if (canCacheTrim) {
         trimBucket = getTrimCacheBucket(purifyConfig, themeImages, hideAllImages)
@@ -1173,7 +1240,11 @@ export function trimMarkdown(
     // and a <style> tag can never be restored into an attribute context.
     let styleUsedCbs = false
     for(const el of Array.from(root.querySelectorAll('risu-style'))){
-        const decoded = decodeStyleContent(el.textContent ?? '')
+        const token = el.textContent ?? ''
+        const rawFromVault = styleVault?.get(token)
+        const decoded = rawFromVault !== undefined
+            ? decodeRawStyleContent(rawFromVault)
+            : decodeStyleContent(token)
         if (decoded.usedCbs) {
             styleUsedCbs = true
         }
@@ -1310,6 +1381,62 @@ function encodeStyle(txt:string){
     })
 }
 
+let styleVaultNonce = 0
+function encodeStyleWithVault(txt: string, vault: Map<string, string>): string {
+    if (!txt.includes('<style>')) return txt
+    const prefix = `__rv_${(++styleVaultNonce).toString(36)}_`
+    let idx = 0
+    return txt.replaceAll(styleRegex, (_f, c1: string) => {
+        const key = `${prefix}${idx++}__`
+        vault.set(key, c1)
+        return `<risu-style>${key}</risu-style>`
+    })
+}
+
+function escapePlainTextHtml(text: string): string {
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * Fast path for backgroundHTML composed strictly of `<style>...</style>` blocks and whitespace
+ * (true for heavy RPG bots like Saintess Punch! 479KB and The Grail Pilgrimage 1.23MB).
+ * Produces output identical to encodeStyle -> DOMPurify -> decodeStyleContent while skipping
+ * multi-megabyte hex round-tripping and DOM tree parsing/serialization.
+ */
+function tryCompilePureStyleBackHtml(data: string): string | null {
+    if (!data.includes('<style>') || data.includes('<risu-style')) return null
+    const blocks: string[] = []
+    let cursor = 0
+    const len = data.length
+    while (cursor < len) {
+        const openIdx = data.indexOf('<style>', cursor)
+        if (openIdx === -1) {
+            if (data.slice(cursor).trim().length > 0) return null
+            break
+        }
+        if (data.slice(cursor, openIdx).trim().length > 0) return null
+        const contentStart = openIdx + 7
+        const closeIdx = data.indexOf('</style>', contentStart)
+        if (closeIdx === -1) return null
+        const rawCss = data.slice(contentStart, closeIdx)
+        if (rawCss.length === 0) return null
+        blocks.push(rawCss)
+        cursor = closeIdx + 8
+    }
+    if (blocks.length === 0) return null
+
+    const out: string[] = new Array(blocks.length)
+    for (let i = 0; i < blocks.length; i++) {
+        const decoded = decodeRawStyleContent(blocks[i])
+        if (decoded.css === undefined) {
+            out[i] = decoded.fallback ? escapePlainTextHtml(decoded.fallback) : ''
+        } else {
+            out[i] = `<style>${decoded.css.replaceAll(/<\/(?=style)/gi, '<\\/')}</style>`
+        }
+    }
+    return out.join('')
+}
+
 const sharedCssSelectorParser = cssSelectorParser((root) => {
     root.walkClasses((classes) => {
         if(classes.type === 'class' && !classes.value.startsWith('x-risu-')){
@@ -1319,8 +1446,8 @@ const sharedCssSelectorParser = cssSelectorParser((root) => {
 })
 
 const decodedStyleCache = new BoundedTwoLevelLruCache<string>(
-    isCapacitor ? 12 : 32,
-    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    isCapacitor ? 256 : 512,
+    (isCapacitor ? 8 : 16) * 1024 * 1024,
     (v) => v.length
 )
 
@@ -1712,10 +1839,10 @@ function decodeStyleRule(rule:CssAtRuleAST){
  * On a CSS parse error the style is dropped and `fallback` holds the text that
  * takes its place.
  */
-function decodeStyleContent(hexText:string):{css?:string, fallback?:string, usedCbs?:boolean}{
+function decodeRawStyleContent(rawCssText:string):{css?:string, fallback?:string, usedCbs?:boolean}{
     let usedCbs = false
     try {
-        let text = Buffer.from(hexText, 'hex').toString('utf-8')
+        let text = rawCssText
         if (text.includes('{{')) {
             usedCbs = true
             text = risuChatParser(text)
@@ -1727,9 +1854,9 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string, used
         if (cachedCss !== undefined) {
             return { css: cachedCss, usedCbs }
         }
-        // Fast single-pass O(n) scoper for large stylesheets (>= 4KB): ~30x faster than @adobe/css-tools
+        // Fast single-pass O(n) scoper for stylesheets (>= 64 bytes): avoids @adobe/css-tools + postcss-selector-parser overhead
         if (
-            text.length >= 4096 &&
+            text.length >= 64 &&
             !hideAllImages &&
             !returnCSSError
         ) {
@@ -1764,6 +1891,18 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string, used
             return { fallback: `CSS ERROR: ${error}`, usedCbs }
         }
         return { fallback: "", usedCbs }
+    }
+}
+
+function decodeStyleContent(hexText:string):{css?:string, fallback?:string, usedCbs?:boolean}{
+    try {
+        const text = Buffer.from(hexText, 'hex').toString('utf-8')
+        return decodeRawStyleContent(text)
+    } catch (error) {
+        if(DBState.db.returnCSSError){
+            return { fallback: `CSS ERROR: ${error}`, usedCbs: false }
+        }
+        return { fallback: "", usedCbs: false }
     }
 }
 
@@ -2350,6 +2489,10 @@ export function risuChatParser(da:string, arg:{
     callStack?:number
     cbsConditions?:CbsConditions
 } = {}):string{
+    // Fast bailout: avoid copying 1MB+ CSS/HTML through RapidCBS WASM or JS char loop when no CBS syntax exists
+    if (!da || (!da.includes('{{') && !da.includes('{#') && (!da.includes('<') || !/<(?:user|char|bot)>/i.test(da)))) {
+        return da
+    }
     const chatID = arg.chatID ?? -1
     const db = arg.db ?? DBState.db
     const aChara = arg.chara
@@ -2614,7 +2757,17 @@ export function risuChatParser(da:string, arg:{
                 break
             }
             default:{
-                nested[0] += da[pointer]
+                // Bulk-slice contiguous plain-text runs between '{', '#', '}' instead of 1-char-at-a-time concat
+                const runStart = pointer
+                let nextPos = pointer + 1
+                const daLen = da.length
+                while (nextPos < daLen) {
+                    const ch = da.charCodeAt(nextPos)
+                    if (ch === 123 || ch === 35 || ch === 125) break
+                    nextPos++
+                }
+                nested[0] += da.slice(runStart, nextPos)
+                pointer = nextPos - 1
                 break
             }
         }
