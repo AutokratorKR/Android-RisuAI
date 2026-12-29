@@ -9,7 +9,7 @@ import rcbsWasmUrl from "@panpka/rapidcbs/rcbs.wasm?url";
 import { get } from "svelte/store";
 import { getModelInfo, type LLMModel } from "../model/modellist";
 import { LLMFlags, LLMFormat } from "../model/types";
-import { isNodeServer, isTauri } from "../platform";
+import { isCapacitor, isNodeServer, isTauri } from "../platform";
 import { getModuleLorebooks, getModules, type RisuModule } from "../process/modules";
 import { appVer, type Chat, type character, type Database, type groupChat } from "../storage/database.svelte";
 import { CurrentTriggerIdStore, DBState, selectedCharID } from "../stores.svelte";
@@ -198,7 +198,7 @@ const rapidCBSHost: RCBSHost<RapidCBSArgs> = {
             case "version":
                 return appVer;
             case "platform":
-                return isTauri ? "local" : isNodeServer ? "node" : "web";
+                return (isTauri || isCapacitor) ? "local" : isNodeServer ? "node" : "web";
             case "hostLanguage":
                 return args.db?.language;
             case "browserLanguage":

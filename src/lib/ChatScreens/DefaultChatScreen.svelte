@@ -495,10 +495,8 @@
     let inputTranslateHeight = $state("44px")
     let inputTranslateEle:HTMLTextAreaElement = $state()
 
-    let lastInputLen = 0
-    let lastInputLines = 1
-    let lastTranslateLen = 0
-    let lastTranslateLines = 1
+    const inputResizeState = { lastLen: 0, lastLines: 1 }
+    const translateResizeState = { lastLen: 0, lastLines: 1 }
 
     function countInputLines(text: string): number {
         let lines = 1
@@ -506,6 +504,40 @@
             if (text.charCodeAt(i) === 10) lines++
         }
         return lines
+    }
+
+    function resizeTextareaHeight(
+        el: HTMLTextAreaElement | undefined,
+        metrics: { lastLen: number; lastLines: number },
+        currentHeight: string,
+        setHeight: (h: string) => void,
+        force = false
+    ) {
+        if (!el) return
+        const val = el.value
+        const len = val.length
+        const lines = countInputLines(val)
+        const needsGrow = el.scrollHeight > el.clientHeight + 2
+        const maybeShrink =
+            force ||
+            len === 0 ||
+            (!needsGrow && len < metrics.lastLen && (lines < metrics.lastLines || metrics.lastLen - len >= 12))
+        metrics.lastLen = len
+        metrics.lastLines = lines
+        if (!needsGrow && !maybeShrink) return
+        if (needsGrow && !maybeShrink) {
+            // Grow directly without collapsing height to 0 (avoids synchronous full-screen layout reflow on every keystroke)
+            const nextH = el.scrollHeight + "px"
+            if (currentHeight !== nextH) {
+                setHeight(nextH)
+                el.style.height = nextH
+            }
+            return
+        }
+        el.style.height = "0"
+        const nextH = el.scrollHeight + "px"
+        setHeight(nextH)
+        el.style.height = nextH
     }
 
     function updateInputSizeAll(force = false) {
@@ -516,66 +548,23 @@
     }
 
     function updateInputTranslateSize(force = false) {
-        if (!inputTranslateEle) return
-        const val = inputTranslateEle.value
-        const len = val.length
-        const lines = countInputLines(val)
-        const needsGrow = inputTranslateEle.scrollHeight > inputTranslateEle.clientHeight + 2
-        const maybeShrink =
-            force ||
-            len === 0 ||
-            (!needsGrow && len < lastTranslateLen && (lines < lastTranslateLines || lastTranslateLen - len >= 12))
-        lastTranslateLen = len
-        lastTranslateLines = lines
-        if (!needsGrow && !maybeShrink) return
-        if (needsGrow && !maybeShrink) {
-            const nextH = inputTranslateEle.scrollHeight + "px"
-            if (inputTranslateHeight !== nextH) {
-                inputTranslateHeight = nextH
-                inputTranslateEle.style.height = nextH
-            }
-            return
-        }
-        inputTranslateEle.style.height = "0"
-        const nextH = inputTranslateEle.scrollHeight + "px"
-        inputTranslateHeight = nextH
-        inputTranslateEle.style.height = nextH
+        resizeTextareaHeight(inputTranslateEle, translateResizeState, inputTranslateHeight, (h) => {
+            inputTranslateHeight = h
+        }, force)
     }
 
     function updateInputSize(force = false) {
-        if (!inputEle) return
-        const val = inputEle.value
-        const len = val.length
-        const lines = countInputLines(val)
-        const needsGrow = inputEle.scrollHeight > inputEle.clientHeight + 2
-        const maybeShrink =
-            force ||
-            len === 0 ||
-            (!needsGrow && len < lastInputLen && (lines < lastInputLines || lastInputLen - len >= 12))
-        lastInputLen = len
-        lastInputLines = lines
-        if (!needsGrow && !maybeShrink) return
-        if (needsGrow && !maybeShrink) {
-            // Grow directly without collapsing height to 0 (avoids synchronous full-screen layout reflow on every keystroke)
-            const nextH = inputEle.scrollHeight + "px"
-            if (inputHeight !== nextH) {
-                inputHeight = nextH
-                inputEle.style.height = nextH
-            }
-            return
-        }
-        inputEle.style.height = "0"
-        const nextH = inputEle.scrollHeight + "px"
-        inputHeight = nextH
-        inputEle.style.height = nextH
+        resizeTextareaHeight(inputEle, inputResizeState, inputHeight, (h) => {
+            inputHeight = h
+        }, force)
     }
 
-    $effect.pre(() => {
+    $effect(() => {
         if (inputEle && messageInput === '') {
             updateInputSize(true)
         }
     });
-    $effect.pre(() => {
+    $effect(() => {
         if (inputTranslateEle && messageInputTranslate === '') {
             updateInputTranslateSize(true)
         }

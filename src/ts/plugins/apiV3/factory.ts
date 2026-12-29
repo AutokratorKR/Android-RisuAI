@@ -472,6 +472,7 @@ await (async function() {
     }
 
     if (window.__RISU_IS_CAPACITOR__) {
+        const MAX_CAPPED_BLOBS = 32;
         const blobRegistry = new Map();
         const origCreateObjectURL = URL.createObjectURL.bind(URL);
         const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
@@ -479,7 +480,13 @@ await (async function() {
         URL.createObjectURL = function(obj) {
             const url = origCreateObjectURL(obj);
             if (obj instanceof Blob) {
+                if (blobRegistry.has(url)) blobRegistry.delete(url);
                 blobRegistry.set(url, obj);
+                while (blobRegistry.size > MAX_CAPPED_BLOBS) {
+                    const oldest = blobRegistry.keys().next().value;
+                    if (oldest === undefined) break;
+                    blobRegistry.delete(oldest);
+                }
             }
             return url;
         };
@@ -489,23 +496,28 @@ await (async function() {
             setTimeout(() => {
                 blobRegistry.delete(url);
                 try { origRevokeObjectURL(url); } catch (_) {}
-            }, 15000);
+            }, 5000);
         };
 
         const decodeDataUrlToBytes = (dataUrl) => {
-            const commaIdx = dataUrl.indexOf(',');
-            if (commaIdx === -1) return null;
-            const header = dataUrl.slice(0, commaIdx);
-            const payload = dataUrl.slice(commaIdx + 1);
-            if (/;base64/i.test(header)) {
-                const binary = atob(payload);
-                const bytes = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i++) {
-                    bytes[i] = binary.charCodeAt(i);
+            try {
+                const commaIdx = dataUrl.indexOf(',');
+                if (commaIdx === -1) return null;
+                const header = dataUrl.slice(0, commaIdx);
+                const payload = dataUrl.slice(commaIdx + 1);
+                if (/;base64/i.test(header)) {
+                    const normalized = payload.includes('%') ? decodeURIComponent(payload) : payload;
+                    const binary = atob(normalized.replace(/\s+/g, ''));
+                    const bytes = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) {
+                        bytes[i] = binary.charCodeAt(i);
+                    }
+                    return bytes;
                 }
-                return bytes;
+                return new TextEncoder().encode(decodeURIComponent(payload));
+            } catch (_) {
+                return null;
             }
-            return new TextEncoder().encode(decodeURIComponent(payload));
         };
 
         const handleAnchorDownload = (anchor) => {
@@ -519,8 +531,12 @@ await (async function() {
                 const blob = blobRegistry.get(href);
                 if (!blob) return false;
                 (async () => {
-                    const buf = await blob.arrayBuffer();
-                    await window.risuai._capacitorDownloadFile(fileName, new Uint8Array(buf));
+                    try {
+                        const buf = await blob.arrayBuffer();
+                        await window.risuai._capacitorDownloadFile(fileName, new Uint8Array(buf));
+                    } finally {
+                        blobRegistry.delete(href);
+                    }
                 })().catch((err) => console.error('[RisuAI Plugin Download] blob save failed:', err));
                 return true;
             }

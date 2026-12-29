@@ -43,9 +43,10 @@ final class NativeHttpHelper {
                     }
                     hasUserAgent = true;
                 } else if (key.equalsIgnoreCase("accept")) {
-                    if (!value.trim().isEmpty()) {
-                        hasAccept = true;
+                    if (value.trim().isEmpty()) {
+                        continue;
                     }
+                    hasAccept = true;
                 }
                 out.put(key, value);
             }

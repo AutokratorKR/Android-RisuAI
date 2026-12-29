@@ -26,6 +26,7 @@
         type AssetSortMode,
     } from 'src/ts/gui/assetViewerStore.svelte';
     import { downloadFile, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
+    import { copyTextToClipboard } from 'src/ts/gui/clipboard';
     import { isCapacitor } from 'src/ts/platform';
     import { alertInput, alertNormal } from 'src/ts/alert';
     import { language } from 'src/lang';
@@ -219,25 +220,46 @@
         });
     }
 
-    // Position carousel ONCE when lightbox opens (never snap scrollLeft during user touch swipes!)
+    // Keep activeIdx within bounds whenever filteredItems shrinks (e.g. rename under search filter)
     $effect(() => {
-        if (activeIdx < 0 || !carouselEl) {
+        const len = filteredItems.length;
+        if (activeIdx >= len) {
+            editingName = false;
+            lightboxPositioned = false;
+            activeIdx = len > 0 ? len - 1 : -1;
+        }
+    });
+
+    // Position carousel ONCE when lightbox opens & keep scrollLeft aligned on viewport resize/rotation
+    $effect(() => {
+        const el = carouselEl;
+        if (activeIdx < 0 || !el) {
             lightboxPositioned = false;
             return;
         }
-        if (lightboxPositioned) {
-            return;
-        }
-        lightboxPositioned = true;
-        const targetIdx = activeIdx;
-        ignoreScrollUntil = performance.now() + 300;
-        tick().then(() => {
-            requestAnimationFrame(() => {
-                if (carouselEl && carouselEl.clientWidth > 0) {
-                    carouselEl.scrollLeft = targetIdx * carouselEl.clientWidth;
-                }
+        if (!lightboxPositioned) {
+            lightboxPositioned = true;
+            const targetIdx = activeIdx;
+            ignoreScrollUntil = performance.now() + 300;
+            tick().then(() => {
+                requestAnimationFrame(() => {
+                    if (carouselEl && carouselEl.clientWidth > 0) {
+                        carouselEl.scrollLeft = targetIdx * carouselEl.clientWidth;
+                    }
+                });
             });
+        }
+        if (typeof ResizeObserver === 'undefined') return;
+        const obs = new ResizeObserver(() => {
+            if (!carouselEl || carouselEl.clientWidth <= 0) return;
+            const idx = untrack(() => activeIdx);
+            if (idx >= 0) {
+                ignoreScrollUntil = performance.now() + 250;
+                carouselEl.scrollLeft = idx * carouselEl.clientWidth;
+            }
         });
+        obs.observe(el);
+        return () => obs.disconnect();
     });
 
     function startRename() {
@@ -507,7 +529,7 @@
         };
     }
 
-    async function handlePromptMove(fromOrigIndex: number, fromLightbox = false) {
+    async function handlePromptMove(fromOrigIndex: number) {
         if (!assetViewerStore.onMove || searchQuery.trim()) return;
         const total = assetViewerStore.items.length;
         if (total <= 1) return;
@@ -518,13 +540,7 @@
         const targetIdx = Math.max(0, Math.min(total - 1, targetNum - 1));
         if (targetIdx === fromOrigIndex) return;
         const nextIdx = moveAssetInViewer(fromOrigIndex, targetIdx);
-        if (fromLightbox) {
-            lightboxPositioned = false;
-            activeIdx = nextIdx;
-            showLightboxToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
-        } else {
-            showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
-        }
+        showGalleryToast(`위치 이동: #${fromOrigIndex + 1} → #${nextIdx + 1}`);
     }
 
     function handleSortChange(mode: AssetSortMode) {
@@ -541,22 +557,10 @@
 
     async function copyAssetSyntax(name: string) {
         const tag = `{{img::${name}}}`;
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(tag);
-            } else {
-                const ta = document.createElement('textarea');
-                ta.value = tag;
-                ta.style.position = 'fixed';
-                ta.style.opacity = '0';
-                document.body.appendChild(ta);
-                ta.focus();
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            }
+        const res = await copyTextToClipboard(tag, 'RisuAI Asset Tag');
+        if (res.ok) {
             alertNormal(`${tag} 복사됨`);
-        } catch {}
+        }
     }
 
     async function saveAssetToDownloads(item: { name: string; path: string; ext: string }) {
@@ -794,7 +798,7 @@
                                             class="px-1.5 py-1 rounded bg-white/10 hover:bg-blue-600/80 text-[10px] text-white/85 tabular-nums transition-colors"
                                             title="번호로 바로 이동"
                                             ontouchstart={(e) => e.stopPropagation()}
-                                            onclick={() => handlePromptMove(item.origIndex, false)}
+                                            onclick={() => handlePromptMove(item.origIndex)}
                                         >
                                             #{item.origIndex + 1}
                                         </button>

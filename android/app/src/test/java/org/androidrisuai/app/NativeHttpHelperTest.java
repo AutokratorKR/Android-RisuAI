@@ -42,13 +42,16 @@ public class NativeHttpHelperTest {
     }
 
     @Test
-    public void prepareRequestHeaders_replacesBlankUserAgentSoDalvikIsNeverUsed() {
+    public void prepareRequestHeaders_replacesBlankUserAgentAndAcceptWithoutDuplicateKeys() {
         Map<String, String> input = new LinkedHashMap<>();
         input.put("User-Agent", "   ");
+        input.put("accept", "   ");
 
         Map<String, String> prepared = NativeHttpHelper.prepareRequestHeaders(input);
 
         assertEquals(NativeHttpHelper.DEFAULT_USER_AGENT, prepared.get("User-Agent"));
+        assertEquals(NativeHttpHelper.DEFAULT_ACCEPT, prepared.get("Accept"));
+        assertFalse(prepared.containsKey("accept"));
     }
 
     @Test

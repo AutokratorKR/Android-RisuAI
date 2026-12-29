@@ -51,7 +51,6 @@
     import QuickSettingsGui from "../Others/QuickSettingsGUI.svelte";
     import PluginDefinedIcon from "../Others/PluginDefinedIcon.svelte";
     import { RISU_SIDEBAR_DRAG_TYPE } from "src/ts/dragTypes";
-    import { sidebarTouchDrag } from "src/ts/gui/sidebarTouchDrag";
   let sideBarMode = $state(0);
   let editMode = $state(false);
   let menuMode = $state(0);
@@ -346,65 +345,6 @@
   let touchHoldTimer = 0;
   let touchStartPos = { x: 0, y: 0 };
   let suppressClickUntil = 0;
-
-  async function openFolderContextMenu(ind: number, folderName: string) {
-    const sel = parseInt(await alertSelect([language.renameFolder, language.changeFolderColor, language.changeFolderImage, language.cancel]))
-    if (sel === 0) {
-      const v = await alertInput(language.changeFolderName, [], folderName)
-      const db = DBState.db
-      if (v) {
-        const oder = db.characterOrder[ind]
-        if (typeof (oder) === 'string') {
-          return
-        }
-        oder.name = v
-        db.characterOrder[ind] = oder
-        DBState.db.characterOrder = [...db.characterOrder]
-      }
-    }
-    else if (sel === 1) {
-      const colors = ["red", "green", "blue", "yellow", "indigo", "purple", "pink", "default"]
-      const colorSel = parseInt(await alertSelect(colors))
-      const db = DBState.db
-      const oder = db.characterOrder[ind]
-      if (typeof (oder) === 'string' || Number.isNaN(colorSel) || !colors[colorSel]) {
-        return
-      }
-      oder.color = colors[colorSel].toLocaleLowerCase()
-      db.characterOrder[ind] = oder
-      DBState.db.characterOrder = [...db.characterOrder]
-    }
-    else if (sel === 2) {
-      const imgSel = parseInt(await alertSelect(['Reset to Default Image', 'Select Image File']))
-      const db = DBState.db
-      const oder = db.characterOrder[ind]
-      if (typeof (oder) === 'string') {
-        return
-      }
-
-      switch (imgSel) {
-        case 0:
-          oder.imgFile = null
-          oder.img = ''
-          db.characterOrder[ind] = oder
-          DBState.db.characterOrder = [...db.characterOrder]
-          break;
-
-        case 1: {
-          const folderImage = await selectSingleFile(['png', 'jpg', 'webp'])
-          if (!folderImage) {
-            return
-          }
-          const folderImageData = await saveAsset(folderImage.data)
-          oder.imgFile = folderImageData
-          oder.img = await getFileSrc(folderImageData)
-          db.characterOrder[ind] = oder
-          DBState.db.characterOrder = [...db.characterOrder]
-          break;
-        }
-      }
-    }
-  }
 
   function clearTouchDropHighlight(state: TouchDragState) {
     if (!state.activeDrop) return;

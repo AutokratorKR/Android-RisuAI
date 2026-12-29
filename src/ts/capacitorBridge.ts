@@ -1,5 +1,12 @@
 import { writable } from 'svelte/store'
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import {
+    base64ToUint8,
+    decodeDataUrlToBytes,
+    getPathBasename,
+    uint8ToBase64,
+    utf8ToHex,
+} from './storage/binaryUtils'
 
 export interface DownloadProgressState {
     visible: boolean
@@ -143,6 +150,7 @@ export interface RisuNativePluginInterface {
         missingKeys: string[]
     }>
     closeDownloadStream(options: { streamId: string }): Promise<{ path: string }>
+    abortDownloadStream(options: { streamId: string }): Promise<void>
 
     openExternalUrl(options: { url: string }): Promise<void>
 
@@ -191,27 +199,6 @@ export function getRisuNativePlugin(): RisuNativePluginInterface | null {
     return RisuNative
 }
 
-function uint8ToBase64(bytes: Uint8Array): string {
-    let binary = ''
-    const chunkSize = 0x4000
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-        const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length))
-        binary += String.fromCharCode.apply(null, slice as unknown as number[])
-    }
-    return btoa(binary)
-}
-
-function base64ToUint8(base64: string): Uint8Array {
-    if (!base64) return new Uint8Array(0)
-    const binary = atob(base64)
-    const len = binary.length
-    const bytes = new Uint8Array(len)
-    for (let i = 0; i < len; i++) {
-        bytes[i] = binary.charCodeAt(i)
-    }
-    return bytes
-}
-
 export async function capacitorSaveFileToDownloads(fileName: string, data: Uint8Array): Promise<string | null> {
     const plugin = getRisuNativePlugin()
     if (!plugin) return null
@@ -248,7 +235,11 @@ export async function capacitorSaveFileToDownloads(fileName: string, data: Uint8
     } catch (err) {
         if (streamId) {
             try {
-                await plugin.closeDownloadStream({ streamId })
+                if (typeof plugin.abortDownloadStream === 'function') {
+                    await plugin.abortDownloadStream({ streamId })
+                } else {
+                    await plugin.closeDownloadStream({ streamId })
+                }
             } catch {
                 // ignore cleanup errors
             }
@@ -363,20 +354,44 @@ export class CapacitorDownloadWriter {
 
     async close(): Promise<void> {
         if (!this.streamId) return
+        const id = this.streamId
         const plugin = getRisuNativePlugin()
         try {
             await this.flushPending()
             let finalPath = this.savedPath
             if (plugin) {
-                const res = await plugin.closeDownloadStream({ streamId: this.streamId })
+                const res = await plugin.closeDownloadStream({ streamId: id })
                 if (res?.path) finalPath = res.path
             }
+            this.streamId = null
             finishDownloadProgress(this.fileName, this.totalWritten, finalPath)
         } catch (err) {
+            this.streamId = null
+            this.pendingBuf = []
+            this.pendingLen = 0
+            if (plugin && typeof plugin.abortDownloadStream === 'function') {
+                try { await plugin.abortDownloadStream({ streamId: id }) } catch {}
+            }
             failDownloadProgress(this.fileName, err instanceof Error ? err.message : String(err))
             throw err
-        } finally {
-            this.streamId = null
+        }
+    }
+
+    async abort(reason?: string): Promise<void> {
+        const id = this.streamId
+        this.streamId = null
+        this.pendingBuf = []
+        this.pendingLen = 0
+        const plugin = getRisuNativePlugin()
+        if (id && plugin && typeof plugin.abortDownloadStream === 'function') {
+            try {
+                await plugin.abortDownloadStream({ streamId: id })
+            } catch {}
+        }
+        if (reason) {
+            failDownloadProgress(this.fileName, reason)
+        } else {
+            dismissDownloadProgress()
         }
     }
 }
@@ -387,54 +402,50 @@ export function installCapacitorDownloadInterceptor() {
     if (win.__risuCapDownloadPatched__) return
     win.__risuCapDownloadPatched__ = true
 
-    // Never retain Blob object references in JS (previously leaked every plugin/preview blob).
-    // Instead, fetch active blob: URLs on demand ONLY when an <a download> is actually clicked,
-    // and defer native revokeObjectURL only for URLs currently being read for a download.
-    const activeDownloadBlobUrls = new Set<string>()
+    // Ref-count active blob: URLs so overlapping clicks on the same URL never revoke prematurely.
+    const activeDownloadBlobCounts = new Map<string, number>()
     const deferredRevokeUrls = new Set<string>()
     const origRevokeObjectURL = URL.revokeObjectURL.bind(URL)
 
     URL.revokeObjectURL = (url: string) => {
-        if (activeDownloadBlobUrls.has(url)) {
+        if ((activeDownloadBlobCounts.get(url) ?? 0) > 0) {
             deferredRevokeUrls.add(url)
             return
         }
         try { origRevokeObjectURL(url) } catch {}
     }
 
-    const decodeDataUrl = (dataUrl: string): Uint8Array | null => {
-        const commaIdx = dataUrl.indexOf(',')
-        if (commaIdx === -1) return null
-        const header = dataUrl.slice(0, commaIdx)
-        const payload = dataUrl.slice(commaIdx + 1)
-        if (/;base64/i.test(header)) {
-            return base64ToUint8(payload)
-        }
-        return new TextEncoder().encode(decodeURIComponent(payload))
-    }
-
     const handleAnchor = (anchor: HTMLAnchorElement): boolean => {
         if (!anchor.hasAttribute('download')) return false
+        if (anchor.dataset?.risuSkipCapIntercept === '1') return false
         const href = anchor.getAttribute('href') || anchor.href || ''
         if (!href.startsWith('blob:') && !href.startsWith('data:')) return false
         const fileName = anchor.getAttribute('download') || 'download.bin'
 
         if (href.startsWith('blob:')) {
-            activeDownloadBlobUrls.add(href)
+            activeDownloadBlobCounts.set(href, (activeDownloadBlobCounts.get(href) ?? 0) + 1)
             fetch(href)
-                .then((res) => res.arrayBuffer())
+                .then((res) => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+                    return res.arrayBuffer()
+                })
                 .then((buf) => capacitorSaveFileToDownloads(fileName, new Uint8Array(buf)))
                 .catch((err) => console.error('[Capacitor Main Download] blob save failed:', err))
                 .finally(() => {
-                    activeDownloadBlobUrls.delete(href)
-                    if (deferredRevokeUrls.delete(href)) {
-                        try { origRevokeObjectURL(href) } catch {}
+                    const next = (activeDownloadBlobCounts.get(href) ?? 1) - 1
+                    if (next <= 0) {
+                        activeDownloadBlobCounts.delete(href)
+                        if (deferredRevokeUrls.delete(href)) {
+                            try { origRevokeObjectURL(href) } catch {}
+                        }
+                    } else {
+                        activeDownloadBlobCounts.set(href, next)
                     }
                 })
             return true
         }
         if (href.startsWith('data:')) {
-            const bytes = decodeDataUrl(href)
+            const bytes = decodeDataUrlToBytes(href)
             if (!bytes) return false
             capacitorSaveFileToDownloads(fileName, bytes)
                 .catch((err) => console.error('[Capacitor Main Download] data URI save failed:', err))
@@ -460,22 +471,8 @@ export function installCapacitorDownloadInterceptor() {
 
 const cachedNativeAssetNames = new Set<string>()
 let assetCacheInitPromise: Promise<void> | null = null
-const inFlightAssetCaching = new Map<string, Promise<string>>()
-
-function utf8ToHex(str: string): string {
-    const bytes = new TextEncoder().encode(str)
-    let hex = ''
-    for (let i = 0; i < bytes.length; i++) {
-        hex += bytes[i].toString(16).padStart(2, '0')
-    }
-    return hex
-}
-
-function assetBasename(loc: string): string {
-    const norm = loc.replace(/\\/g, '/')
-    const idx = norm.lastIndexOf('/')
-    return idx >= 0 ? norm.slice(idx + 1) : norm
-}
+const inFlightAssetCaching = new Map<string, Promise<string | null>>()
+const deletedAssetGenerations = new Map<string, number>()
 
 export function initCapacitorAssetCache(): Promise<void> {
     if (!Capacitor.isNativePlatform()) return Promise.resolve()
@@ -496,7 +493,7 @@ export async function mirrorCapacitorAsset(loc: string, data: Uint8Array): Promi
     if (!Capacitor.isNativePlatform() || !data || data.byteLength === 0) return
     const plugin = getRisuNativePlugin()
     if (!plugin) return
-    const base = assetBasename(loc)
+    const base = getPathBasename(loc)
     if (!base) return
     try {
         const res = await plugin.cacheAsset({ key: base, dataBase64: uint8ToBase64(data) })
@@ -510,8 +507,9 @@ export async function deleteCapacitorCachedAsset(loc: string): Promise<void> {
     if (!Capacitor.isNativePlatform()) return
     const plugin = getRisuNativePlugin()
     if (!plugin) return
-    const base = assetBasename(loc)
+    const base = getPathBasename(loc)
     if (!base) return
+    deletedAssetGenerations.set(base, (deletedAssetGenerations.get(base) ?? 0) + 1)
     cachedNativeAssetNames.delete(base)
     try {
         await plugin.deleteCachedAsset({ key: base })
@@ -527,7 +525,7 @@ export async function ensureCapacitorAssetUrl(
     if (!plugin) return null
     await initCapacitorAssetCache()
 
-    const base = assetBasename(loc)
+    const base = getPathBasename(loc)
     if (!base) return null
     const assetUrl = `/api/asset/${utf8ToHex(loc)}`
     if (cachedNativeAssetNames.has(base)) {
@@ -537,20 +535,22 @@ export async function ensureCapacitorAssetUrl(
     const existing = inFlightAssetCaching.get(base)
     if (existing) return existing
 
-    const task = (async () => {
+    const startGen = deletedAssetGenerations.get(base) ?? 0
+    const task = (async (): Promise<string | null> => {
         try {
             const raw = await loadBytes()
-            if (!raw) return ''
+            if (!raw) return null
             const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
-            if (bytes.byteLength === 0) return ''
+            if (bytes.byteLength === 0) return null
+            if ((deletedAssetGenerations.get(base) ?? 0) !== startGen) return null
             const res = await plugin.cacheAsset({ key: base, dataBase64: uint8ToBase64(bytes) })
-            if (res?.ok) {
+            if (res?.ok && (deletedAssetGenerations.get(base) ?? 0) === startGen) {
                 cachedNativeAssetNames.add(base)
                 return assetUrl
             }
-            return ''
+            return null
         } catch {
-            return ''
+            return null
         } finally {
             inFlightAssetCaching.delete(base)
         }
@@ -558,22 +558,6 @@ export async function ensureCapacitorAssetUrl(
 
     inFlightAssetCaching.set(base, task)
     return task
-}
-
-export function markCapacitorAssetCached(loc: string) {
-    if (!assetCacheInitPromise) return
-    const base = assetBasename(loc)
-    if (base) {
-        cachedNativeAssetNames.add(base)
-    }
-}
-
-export function unmarkCapacitorAssetCached(loc: string) {
-    if (!assetCacheInitPromise) return
-    const base = assetBasename(loc)
-    if (base) {
-        cachedNativeAssetNames.delete(base)
-    }
 }
 
 export { uint8ToBase64, base64ToUint8, utf8ToHex }

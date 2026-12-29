@@ -37,11 +37,11 @@ vi.mock('../process/scripts', () => ({
 }));
 
 vi.mock('../process/scriptings', () => ({
-    runLuaEditTrigger: (...args: any[]) => luaEditHandler(...args),
+    runLuaEditTrigger: (char: any, mode: string, text: string, meta?: any) => luaEditHandler(char, mode, text, meta),
 }));
 
 vi.mock('../process/triggers', () => ({
-    runTrigger: (...args: any[]) => triggerDisplayHandler(...args),
+    runTrigger: (char: any, mode: string, arg: any) => triggerDisplayHandler(char, mode, arg),
 }));
 
 vi.mock('../globalApi.svelte', () => ({

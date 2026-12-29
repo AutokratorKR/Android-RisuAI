@@ -21,6 +21,7 @@
         exportLogAsText,
         MINIMAL_LOG_THEMES,
         stripExcludedLogBlocks,
+        type HtmlPreviewResult,
         type LogExportMessageItem,
         type LogExportOptions,
         type LogImageQuality,
@@ -82,6 +83,8 @@
     let previewError = $state('');
     let previewSeq = 0;
     let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let cachedHtmlPreview: HtmlPreviewResult | null = null;
+    let cachedHtmlConfigKey = '';
 
     // Busy & feedback
     let exportBusy = $state(false);
@@ -213,6 +216,7 @@
     async function refreshPreview() {
         if (!targetChar) return;
         const seq = ++previewSeq;
+        const configKey = currentConfigKey();
         if (selectedExportItems.length === 0) {
             previewFullHtml = '';
             previewText = '';
@@ -221,6 +225,8 @@
             previewImageCount = 0;
             previewError = '';
             previewLoading = false;
+            cachedHtmlPreview = null;
+            cachedHtmlConfigKey = '';
             return;
         }
         previewLoading = true;
@@ -235,6 +241,8 @@
             } else {
                 const res = await buildHtmlLogPreview(buildOptions());
                 if (seq !== previewSeq) return;
+                cachedHtmlPreview = res;
+                cachedHtmlConfigKey = configKey;
                 previewFullHtml = res.fullHtml;
                 previewCharCount = res.charCount;
                 previewSizeKb = res.sizeKb;
@@ -285,6 +293,10 @@
         });
 
         try {
+            const reusablePreview =
+                cachedHtmlPreview && cachedHtmlConfigKey === currentConfigKey()
+                    ? cachedHtmlPreview
+                    : null;
             if (kind === 'txt_copy') {
                 await exportLogAsText(opts, 'copy');
                 showToast('텍스트를 복사했습니다.');
@@ -292,13 +304,13 @@
                 await exportLogAsText(opts, 'save');
                 showToast('TXT 파일을 저장했습니다.');
             } else if (kind === 'html_copy') {
-                const res = await exportLogAsHtml(opts, 'copy');
+                const res = await exportLogAsHtml(opts, 'copy', reusablePreview);
                 previewCharCount = res.charCount;
                 previewSizeKb = res.sizeKb;
                 previewImageCount = res.imageCount;
                 showToast(`HTML 복사 완료 (${res.charCount.toLocaleString()}자) · 일반 글쓰기 본문에 붙여넣기하세요`);
             } else if (kind === 'html_save') {
-                const res = await exportLogAsHtml(opts, 'save');
+                const res = await exportLogAsHtml(opts, 'save', reusablePreview);
                 previewCharCount = res.charCount;
                 previewSizeKb = res.sizeKb;
                 previewImageCount = res.imageCount;

@@ -20,8 +20,8 @@
     let statusMsg = $state("")
     let autoClean = $state(localStorage.getItem(AUTO_CLEAN_ORPHANS_KEY) === "1")
 
-    async function runScan() {
-        if (scanning || purging) return
+    async function doScan(ignorePurging = false) {
+        if (scanning || (!ignorePurging && purging)) return
         scanning = true
         statusMsg = ""
         try {
@@ -31,6 +31,10 @@
         } finally {
             scanning = false
         }
+    }
+
+    function runScan() {
+        return doScan(false)
     }
 
     async function handlePurgeMedia() {
@@ -57,7 +61,7 @@
             } else {
                 alertNormal(`고아 미디어 ${count}개 (${formatBytes(res.freedBytes)})를 삭제했습니다.`)
             }
-            await runScan()
+            await doScan(true)
         } catch (err) {
             alertError(`고아 미디어 삭제 실패: ${err}`)
         } finally {
@@ -90,7 +94,7 @@
             } else {
                 alertNormal(`고아 데이터 ${count}개 (${formatBytes(res.freedBytes)})를 삭제했습니다.`)
             }
-            await runScan()
+            await doScan(true)
         } catch (err) {
             alertError(`고아 데이터 삭제 실패: ${err}`)
         } finally {
@@ -122,8 +126,13 @@
                 dataRes.deletedColdStorage +
                 dataRes.deletedArchive
             const totalFreed = mediaRes.freedBytes + dataRes.freedBytes
-            alertNormal(`총 ${totalDeleted}개 항목 (${formatBytes(totalFreed)})을 정리했습니다.`)
-            await runScan()
+            const errorCount = mediaRes.errors.length + dataRes.errors.length
+            if (errorCount > 0) {
+                alertError(`일부 항목 삭제 실패 (${errorCount}건)\n정리 완료: ${totalDeleted}개 (${formatBytes(totalFreed)})`)
+            } else {
+                alertNormal(`총 ${totalDeleted}개 항목 (${formatBytes(totalFreed)})을 정리했습니다.`)
+            }
+            await doScan(true)
         } catch (err) {
             alertError(`정리 실패: ${err}`)
         } finally {

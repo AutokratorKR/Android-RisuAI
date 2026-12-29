@@ -1,4 +1,5 @@
 import { globalFetch } from '../globalApi.svelte'
+import { isCapacitor } from '../platform'
 import { getDatabase } from '../storage/database.svelte'
 import type { ModelGridItem, ModelGridSource } from './modelGrid'
 
@@ -48,28 +49,35 @@ function parseOllamaModelsResponse(data: any): OllamaTagModel[] {
     return []
 }
 
+export function normalizeOllamaHost(host: string): string {
+    const trimmed = (host ?? '').trim().replace(/\/+$/, '')
+    if (!trimmed) return ''
+    return !/^https?:\/\//i.test(trimmed) ? `http://${trimmed}` : trimmed
+}
+
 export async function getOllamaModels(host: string, source: OllamaModelSource, apiKey = ''): Promise<ModelGridItem[]> {
     try {
         const cleanKey = sanitizeApiKey(apiKey)
-        const normalizedHost = (host ?? '').trim().replace(/\/$/, '')
         const baseUrl = source === 'cloud'
             ? 'https://ollama.com'
-            : (normalizedHost && !/^https?:\/\//i.test(normalizedHost) ? `http://${normalizedHost}` : normalizedHost)
+            : normalizeOllamaHost(host)
 
         if (!baseUrl) return []
 
         const headers: Record<string, string> = {}
-        if (cleanKey) {
+        // Never leak Ollama Cloud API key to local/third-party Ollama hosts
+        if (source === 'cloud' && cleanKey) {
             headers.Authorization = `Bearer ${cleanKey}`
         }
 
-        // Force native/proxy fetch (plainFetchDeforce: true) because https://ollama.com/api/tags
-        // does not emit Access-Control-Allow-Origin headers and fails under WebView Plain Fetch.
+        // Force native/proxy fetch for Ollama Cloud (no CORS) or Capacitor native fetch,
+        // while keeping local Web plainFetch working for LAN/localhost on browser builds.
+        const deforcePlain = source === 'cloud' || isCapacitor
         const response = await globalFetch(`${baseUrl}/api/tags`, {
             method: 'GET',
             headers,
             interceptor: 'ollama_models',
-            plainFetchDeforce: true,
+            plainFetchDeforce: deforcePlain,
         })
 
         let models = response.ok ? parseOllamaModelsResponse(response.data) : []
@@ -93,7 +101,7 @@ export async function getOllamaModels(host: string, source: OllamaModelSource, a
                 method: 'GET',
                 headers,
                 interceptor: 'ollama_models',
-                plainFetchDeforce: true,
+                plainFetchDeforce: deforcePlain,
             })
             if (v1Res.ok) {
                 models = parseOllamaModelsResponse(v1Res.data)

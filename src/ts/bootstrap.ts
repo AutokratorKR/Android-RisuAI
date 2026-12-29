@@ -70,7 +70,10 @@ export async function loadData() {
             win.__risuTrimMemoryHooked__ = true
             window.addEventListener('risu:trim-memory', (ev: Event) => {
                 const level = (ev as CustomEvent<{ level?: number }>)?.detail?.level ?? 0
-                const aggressive = level >= 15 // TRIM_MEMORY_RUNNING_CRITICAL or higher
+                // TRIM_MEMORY_UI_HIDDEN is 20 (> RUNNING_CRITICAL=15); only treat RUNNING_CRITICAL (15)
+                // or MODERATE/COMPLETE (>= 60) as aggressive memory pressure so simple app switching never
+                // revokes live DOM inlay blobs or destroys hot caches.
+                const aggressive = (level >= 15 && level < 20) || level >= 60
                 trimParserCaches(aggressive)
                 trimScriptCaches(aggressive)
                 trimLuaMemory(aggressive)
@@ -146,13 +149,29 @@ export async function loadData() {
                 await forageStorage.Init()
 
                 LoadingStatusState.text = "Loading Local Save File..."
-                let gotStorage: Uint8Array | null = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+                let gotStorage: Uint8Array | null = null
+                let primaryReadError: unknown = null
+                try {
+                    gotStorage = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+                } catch (readErr) {
+                    primaryReadError = readErr
+                    console.error('[Bootstrap] Primary database.bin read failed, attempting backup recovery:', readErr)
+                }
                 LoadingStatusState.text = "Decoding Local Save File..."
-                if (checkNullish(gotStorage)) {
-                    gotStorage = await encodeRisuSave({})
-                    await forageStorage.setItem('database/database.bin', gotStorage)
+                if (!primaryReadError && checkNullish(gotStorage)) {
+                    // Before initializing an empty DB, check if rolling backups exist (protects against missing primary file)
+                    const existingBackups = await getDbBackups().catch(() => [] as number[])
+                    if (existingBackups.length === 0) {
+                        gotStorage = await encodeRisuSave({})
+                        await forageStorage.setItem('database/database.bin', gotStorage)
+                    } else {
+                        primaryReadError = new Error('Primary database.bin missing while backups exist')
+                    }
                 }
                 try {
+                    if (primaryReadError) {
+                        throw primaryReadError
+                    }
                     await applyDecodedSave(gotStorage)
                     gotStorage = null
                 } catch (error) {
@@ -178,7 +197,7 @@ export async function loadData() {
 
                 if (await forageStorage.checkAccountSync()) {
                     LoadingStatusState.text = "Checking Account Sync..."
-                    let gotStorage: Uint8Array = await (forageStorage.realStorage as AccountStorage).getItem('database/database.bin', (v) => {
+                    let gotStorage: Uint8Array | null = await (forageStorage.realStorage as AccountStorage).getItem('database/database.bin', (v) => {
                         LoadingStatusState.text = `Loading Remote Save File ${(v * 100).toFixed(2)}%`
                     })
                     if (checkNullish(gotStorage)) {
@@ -187,14 +206,17 @@ export async function loadData() {
                     }
                     try {
                         await applyDecodedSave(gotStorage)
+                        gotStorage = null
                     } catch (error) {
+                        gotStorage = null
                         const backups = await getDbBackups()
                         let backupLoaded = false
                         for (const backup of backups) {
                             try {
                                 LoadingStatusState.text = `Reading Backup File ${backup}...`
-                                const backupData: Uint8Array = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
+                                let backupData: Uint8Array | null = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
                                 await applyDecodedSave(backupData)
+                                backupData = null
                                 backupLoaded = true
                                 break
                             } catch (error) { }

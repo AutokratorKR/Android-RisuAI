@@ -1,28 +1,18 @@
+import { getRisuNativePlugin } from "../capacitorBridge"
 import {
-    getRisuNativePlugin,
+    sharedTextEncoder,
+    toUint8Array,
     uint8ToBase64,
     utf8ToHex,
-} from "../capacitorBridge"
+} from "./binaryUtils"
 
 const SINGLE_SHOT_THRESHOLD = 256 * 1024 // 256 KB
 const STREAM_CHUNK_SIZE = 512 * 1024 // 512 KB
+const LOCAL_SERVER_RETRY_BACKOFF_MS = 5000
 
 type LocalServerEndpoint = {
     baseUrl: string
     token: string
-}
-
-function toUint8Array(value: Uint8Array | ArrayBuffer | ArrayBufferView | string | null | undefined): Uint8Array {
-    if (!value) return new Uint8Array(0)
-    if (value instanceof Uint8Array) return value
-    if (value instanceof ArrayBuffer) return new Uint8Array(value)
-    if (ArrayBuffer.isView(value)) {
-        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-    }
-    if (typeof value === "string") {
-        return new TextEncoder().encode(value)
-    }
-    return new TextEncoder().encode(JSON.stringify(value))
 }
 
 function encodeUint32LE(v: number): Uint8Array {
@@ -33,8 +23,6 @@ function encodeUint32LE(v: number): Uint8Array {
     out[3] = (v >>> 24) & 0xff
     return out
 }
-
-const textEncoder = new TextEncoder()
 
 /**
  * Android Native SQLite (WAL) + file-backed BLOB storage backend for AutoStorage.
@@ -51,11 +39,18 @@ const textEncoder = new TextEncoder()
 export class CapacitorSqliteStorage {
     readonly isCapacitorSqlite = true
     private localServer: LocalServerEndpoint | null | undefined = undefined
+    private localServerUnavailableUntil = 0
     private localServerInitPromise: Promise<LocalServerEndpoint | null> | null = null
 
     private async getLocalServer(): Promise<LocalServerEndpoint | null> {
+        if (this.localServer === null) {
+            return null
+        }
         if (this.localServer !== undefined) {
             return this.localServer
+        }
+        if (Date.now() < this.localServerUnavailableUntil) {
+            return null
         }
         if (this.localServerInitPromise) {
             return this.localServerInitPromise
@@ -69,7 +64,7 @@ export class CapacitorSqliteStorage {
                 }
                 const info = await plugin.getLocalServerInfo()
                 if (!info?.port || !info?.token) {
-                    this.localServer = null
+                    this.localServerUnavailableUntil = Date.now() + LOCAL_SERVER_RETRY_BACKOFF_MS
                     return null
                 }
                 const baseUrl = `http://127.0.0.1:${info.port}`
@@ -79,13 +74,14 @@ export class CapacitorSqliteStorage {
                     cache: "no-store",
                 })
                 if (!pingRes.ok) {
-                    this.localServer = null
+                    this.localServerUnavailableUntil = Date.now() + LOCAL_SERVER_RETRY_BACKOFF_MS
                     return null
                 }
                 this.localServer = { baseUrl, token: info.token }
                 return this.localServer
             } catch {
-                this.localServer = null
+                // Retry later instead of permanently disabling fast binary server after a cold-start glitch
+                this.localServerUnavailableUntil = Date.now() + LOCAL_SERVER_RETRY_BACKOFF_MS
                 return null
             } finally {
                 this.localServerInitPromise = null
@@ -202,6 +198,7 @@ export class CapacitorSqliteStorage {
     async setItemsBatch(entries: { key: string; value: Uint8Array }[]): Promise<void> {
         if (!entries || entries.length === 0) return
 
+        let remainingEntries = entries
         const srv = await this.getLocalServer()
         if (srv) {
             const MAX_HTTP_BATCH_BYTES = 4 * 1024 * 1024 // 4 MB raw binary streamed in 64 KB Java buffer
@@ -209,7 +206,7 @@ export class CapacitorSqliteStorage {
 
             let batchEntries: { key: string; bytes: Uint8Array }[] = []
             let batchBytes = 0
-            let httpFailed = false
+            let committedCount = 0
 
             const flushHttp = async () => {
                 if (batchEntries.length === 0) return
@@ -219,7 +216,7 @@ export class CapacitorSqliteStorage {
 
                 const parts: BlobPart[] = [encodeUint32LE(toSend.length) as BlobPart]
                 for (const item of toSend) {
-                    const keyBytes = textEncoder.encode(item.key)
+                    const keyBytes = sharedTextEncoder.encode(item.key)
                     parts.push(encodeUint32LE(keyBytes.byteLength) as BlobPart)
                     parts.push(keyBytes as BlobPart)
                     parts.push(encodeUint32LE(item.bytes.byteLength) as BlobPart)
@@ -240,6 +237,7 @@ export class CapacitorSqliteStorage {
                 if (!res.ok) {
                     throw new Error(`Local batch POST failed: HTTP ${res.status}`)
                 }
+                committedCount += toSend.length
             }
 
             try {
@@ -248,6 +246,7 @@ export class CapacitorSqliteStorage {
                     if (bytes.byteLength > MAX_HTTP_BATCH_BYTES) {
                         await flushHttp()
                         await this.setItem(entry.key, bytes)
+                        committedCount += 1
                         continue
                     }
                     if (
@@ -264,10 +263,12 @@ export class CapacitorSqliteStorage {
             } catch (err) {
                 console.warn("[CapacitorSqlite] Local batch POST failed, falling back to plugin:", err)
                 this.localServer = undefined
-                httpFailed = true
+                this.localServerUnavailableUntil = Date.now() + LOCAL_SERVER_RETRY_BACKOFF_MS
+                remainingEntries = entries.slice(committedCount)
             }
-            if (!httpFailed) return
         }
+
+        if (remainingEntries.length === 0) return
 
         const plugin = getRisuNativePlugin()
         if (!plugin) {
@@ -289,7 +290,7 @@ export class CapacitorSqliteStorage {
             await plugin.sqliteSetBatch({ items: toSend })
         }
 
-        for (const entry of entries) {
+        for (const entry of remainingEntries) {
             const bytes = toUint8Array(entry.value)
             if (bytes.byteLength > MAX_SINGLE_BATCH_ITEM) {
                 await flush()

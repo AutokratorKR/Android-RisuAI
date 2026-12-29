@@ -16,7 +16,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -73,16 +77,6 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         }
     }
 
-    public static class BatchItem {
-        public final String key;
-        public final byte[] data;
-
-        public BatchItem(String key, byte[] data) {
-            this.key = key;
-            this.data = data != null ? data : new byte[0];
-        }
-    }
-
     public interface BatchSource {
         int size();
         String getKey(int index);
@@ -111,8 +105,16 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         ensureDir(assetsDir);
         ensureDir(blobsDir);
         ensureDir(stagingDir);
-        cleanupStaleStagingFiles();
         setWriteAheadLoggingEnabled(true);
+        // Never scan 10,000+ asset files synchronously on the UI thread during Application/Activity startup.
+        // Only delete stale temp files older than startup so in-flight writes are never disturbed.
+        final long startupCutoffMs = System.currentTimeMillis() - 10_000L;
+        Thread cleanupThread = new Thread(
+            () -> cleanupStaleStagingFiles(startupCutoffMs),
+            "RisuSqliteStaleCleanup"
+        );
+        cleanupThread.setDaemon(true);
+        cleanupThread.start();
     }
 
     public static RisuSqliteStore getInstance(Context context) {
@@ -132,18 +134,20 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         }
     }
 
-    private void cleanupStaleStagingFiles() {
-        cleanupTempFilesInDir(stagingDir, null);
-        cleanupTempFilesInDir(blobsDir, ".tmp_");
-        cleanupTempFilesInDir(assetsDir, ".tmp_");
+    private void cleanupStaleStagingFiles(long cutoffMs) {
+        cleanupTempFilesInDir(stagingDir, null, cutoffMs);
+        cleanupTempFilesInDir(blobsDir, ".tmp_", cutoffMs);
+        cleanupTempFilesInDir(assetsDir, ".tmp_", cutoffMs);
     }
 
-    private static void cleanupTempFilesInDir(File dir, String requiredPrefix) {
+    private static void cleanupTempFilesInDir(File dir, String requiredPrefix, long cutoffMs) {
         try {
             File[] files = dir.listFiles();
             if (files != null) {
                 for (File f : files) {
-                    if (f.isFile() && (requiredPrefix == null || f.getName().startsWith(requiredPrefix))) {
+                    if (f.isFile()
+                        && (requiredPrefix == null || f.getName().startsWith(requiredPrefix))
+                        && f.lastModified() <= cutoffMs) {
                         f.delete();
                     }
                 }
@@ -254,13 +258,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(digest.length * 2 + 4);
-            for (byte b : digest) {
-                sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
-                sb.append(Character.forDigit(b & 0xF, 16));
-            }
-            sb.append(".bin");
-            return sb.toString();
+            return RisuCodecAndMimeHelper.encodeBytesToHex(digest) + ".bin";
         } catch (Exception e) {
             return Integer.toHexString(key.hashCode()) + "_" + Math.abs(key.length()) + ".bin";
         }
@@ -516,7 +514,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
 
             ContentValues cv = new ContentValues();
             cv.put("k", toKey);
-            cv.put("size", actualSize > 0 ? actualSize : srcSize);
+            cv.put("size", actualSize);
             cv.put("updated_at", System.currentTimeMillis());
             cv.put("storage_type", newType);
             cv.putNull("v");
@@ -524,6 +522,83 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
             db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
             cleanupObsoleteFile(oldTarget, newType, newFileName);
             return true;
+        }
+    }
+
+    /**
+     * Commits a deduplicated batch inside one SQLite WAL transaction and safely deletes only
+     * obsolete disk files that are NOT referenced by any final entry in this batch.
+     */
+    private void commitBatchLocked(
+        SQLiteDatabase db,
+        String[] keys,
+        int[] newTypes,
+        String[] newFileNames,
+        long[] sizes,
+        byte[][] inlinePayloads
+    ) {
+        int count = keys.length;
+        // Deduplicate by key (last occurrence wins) and track all final live disk targets
+        Map<String, Integer> finalIndexByKey = new HashMap<>(count);
+        for (int i = 0; i < count; i++) {
+            if (keys[i] != null) {
+                finalIndexByKey.put(keys[i], i);
+            }
+        }
+        Set<String> liveFinalFileTags = new HashSet<>(finalIndexByKey.size());
+        for (int idx : finalIndexByKey.values()) {
+            if (newTypes[idx] != TYPE_INLINE && newFileNames[idx] != null) {
+                liveFinalFileTags.add(newTypes[idx] + ":" + newFileNames[idx]);
+            }
+        }
+
+        List<OldEntry> obsoleteOldEntries = new ArrayList<>();
+        List<Integer> obsoleteNewTypes = new ArrayList<>();
+        List<String> obsoleteNewFiles = new ArrayList<>();
+
+        long now = System.currentTimeMillis();
+        db.beginTransaction();
+        try {
+            for (int i = 0; i < count; i++) {
+                String key = keys[i];
+                if (key == null) continue;
+                Integer winner = finalIndexByKey.get(key);
+                if (winner == null || winner != i) {
+                    inlinePayloads[i] = null;
+                    continue;
+                }
+                OldEntry oldEntry = queryOldEntryLocked(db, key);
+                if (oldEntry != null) {
+                    obsoleteOldEntries.add(oldEntry);
+                    obsoleteNewTypes.add(newTypes[i]);
+                    obsoleteNewFiles.add(newFileNames[i]);
+                }
+                ContentValues cv = new ContentValues();
+                cv.put("k", key);
+                cv.put("size", sizes[i]);
+                cv.put("updated_at", now);
+                cv.put("storage_type", newTypes[i]);
+                if (newTypes[i] == TYPE_INLINE) {
+                    cv.put("v", inlinePayloads[i]);
+                    cv.putNull("file_name");
+                    inlinePayloads[i] = null;
+                } else {
+                    cv.putNull("v");
+                    cv.put("file_name", newFileNames[i]);
+                }
+                db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+
+        for (int i = 0; i < obsoleteOldEntries.size(); i++) {
+            OldEntry old = obsoleteOldEntries.get(i);
+            if (old != null && old.fileName != null && liveFinalFileTags.contains(old.type + ":" + old.fileName)) {
+                continue;
+            }
+            cleanupObsoleteFile(old, obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
         }
     }
 
@@ -540,7 +615,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
             String[] keys = new String[count];
             int[] newTypes = new int[count];
             String[] newFileNames = new String[count];
-            int[] sizes = new int[count];
+            long[] sizes = new long[count];
             byte[][] inlinePayloads = new byte[count][];
             int validCount = 0;
 
@@ -573,46 +648,8 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
                 }
             }
 
-            List<OldEntry> obsoleteOldEntries = new ArrayList<>();
-            List<Integer> obsoleteNewTypes = new ArrayList<>();
-            List<String> obsoleteNewFiles = new ArrayList<>();
-
-            long now = System.currentTimeMillis();
-            db.beginTransaction();
-            try {
-                for (int i = 0; i < count; i++) {
-                    String key = keys[i];
-                    if (key == null) continue;
-                    OldEntry oldEntry = queryOldEntryLocked(db, key);
-                    if (oldEntry != null) {
-                        obsoleteOldEntries.add(oldEntry);
-                        obsoleteNewTypes.add(newTypes[i]);
-                        obsoleteNewFiles.add(newFileNames[i]);
-                    }
-                    ContentValues cv = new ContentValues();
-                    cv.put("k", key);
-                    cv.put("size", sizes[i]);
-                    cv.put("updated_at", now);
-                    cv.put("storage_type", newTypes[i]);
-                    if (newTypes[i] == TYPE_INLINE) {
-                        cv.put("v", inlinePayloads[i]);
-                        cv.putNull("file_name");
-                        inlinePayloads[i] = null;
-                    } else {
-                        cv.putNull("v");
-                        cv.put("file_name", newFileNames[i]);
-                    }
-                    db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-                }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
-
-            for (int i = 0; i < obsoleteOldEntries.size(); i++) {
-                cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
-            }
-        return validCount;
+            commitBatchLocked(db, keys, newTypes, newFileNames, sizes, inlinePayloads);
+            return validCount;
         }
     }
 
@@ -681,12 +718,15 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         // If unknown chunked length turned out tiny for a non-asset key, store inline cleanly
         if (assetBase == null && totalWritten <= INLINE_THRESHOLD) {
             byte[] inlineBytes = new byte[(int) totalWritten];
-            if (totalWritten > 0) {
-                try (FileInputStream fis = new FileInputStream(siblingTmp)) {
-                    RisuLocalStorageServer.readFully(fis, inlineBytes, 0, (int) totalWritten);
+            try {
+                if (totalWritten > 0) {
+                    try (FileInputStream fis = new FileInputStream(siblingTmp)) {
+                        RisuLocalStorageServer.readFully(fis, inlineBytes, 0, (int) totalWritten);
+                    }
                 }
+            } finally {
+                siblingTmp.delete();
             }
-            siblingTmp.delete();
             putBytes(key, inlineBytes);
             return;
         }
@@ -780,6 +820,22 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
 
             synchronized (writeLock) {
                 SQLiteDatabase db = getWritableDatabase();
+                // Deduplicate target renames (last occurrence wins if batch contains duplicate keys)
+                Map<String, Integer> finalIndexByKey = new HashMap<>(count);
+                for (int i = 0; i < count; i++) {
+                    if (keys[i] != null) {
+                        finalIndexByKey.put(keys[i], i);
+                    }
+                }
+                for (int i = 0; i < count; i++) {
+                    if (stagedTemps[i] != null) {
+                        Integer winner = keys[i] != null ? finalIndexByKey.get(keys[i]) : null;
+                        if (winner == null || winner != i) {
+                            stagedTemps[i].delete();
+                            stagedTemps[i] = null;
+                        }
+                    }
+                }
                 for (int i = 0; i < count; i++) {
                     if (stagedTemps[i] != null && finalTargets[i] != null) {
                         if (!stagedTemps[i].renameTo(finalTargets[i])) {
@@ -789,45 +845,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
                     }
                 }
 
-                List<OldEntry> obsoleteOldEntries = new ArrayList<>();
-                List<Integer> obsoleteNewTypes = new ArrayList<>();
-                List<String> obsoleteNewFiles = new ArrayList<>();
-
-                long now = System.currentTimeMillis();
-                db.beginTransaction();
-                try {
-                    for (int i = 0; i < count; i++) {
-                        String key = keys[i];
-                        if (key == null) continue;
-                        OldEntry oldEntry = queryOldEntryLocked(db, key);
-                        if (oldEntry != null) {
-                            obsoleteOldEntries.add(oldEntry);
-                            obsoleteNewTypes.add(newTypes[i]);
-                            obsoleteNewFiles.add(newFileNames[i]);
-                        }
-                        ContentValues cv = new ContentValues();
-                        cv.put("k", key);
-                        cv.put("size", sizes[i]);
-                        cv.put("updated_at", now);
-                        cv.put("storage_type", newTypes[i]);
-                        if (newTypes[i] == TYPE_INLINE) {
-                            cv.put("v", inlinePayloads[i]);
-                            cv.putNull("file_name");
-                            inlinePayloads[i] = null;
-                        } else {
-                            cv.putNull("v");
-                            cv.put("file_name", newFileNames[i]);
-                        }
-                        db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-                    }
-                    db.setTransactionSuccessful();
-                } finally {
-                    db.endTransaction();
-                }
-
-                for (int i = 0; i < obsoleteOldEntries.size(); i++) {
-                    cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
-                }
+                commitBatchLocked(db, keys, newTypes, newFileNames, sizes, inlinePayloads);
             }
 
             return validCount;
@@ -866,84 +884,6 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         }
     }
 
-    /**
-     * Writes multiple key/value entries inside a single SQLite transaction.
-     * Massively accelerates local backup restores and bulk asset imports.
-     */
-    public void putBatch(List<BatchItem> items) throws IOException {
-        if (items == null || items.isEmpty()) return;
-
-        synchronized (writeLock) {
-            SQLiteDatabase db = getWritableDatabase();
-            List<OldEntry> obsoleteOldEntries = new ArrayList<>();
-            List<Integer> obsoleteNewTypes = new ArrayList<>();
-            List<String> obsoleteNewFiles = new ArrayList<>();
-
-            // Stage file-backed payloads atomically on disk before starting DB transaction
-            int count = items.size();
-            int[] newTypes = new int[count];
-            String[] newFileNames = new String[count];
-
-            for (int i = 0; i < count; i++) {
-                BatchItem item = items.get(i);
-                if (item == null || item.key == null || item.key.isEmpty()) continue;
-                byte[] safeData = item.data != null ? item.data : new byte[0];
-                String assetBase = extractDirectAssetBasename(item.key);
-                if (assetBase != null) {
-                    newTypes[i] = TYPE_ASSET;
-                    newFileNames[i] = assetBase;
-                    ensureDir(assetsDir);
-                    writeBytesAtomically(new File(assetsDir, assetBase), safeData, false);
-                } else if (safeData.length <= INLINE_THRESHOLD) {
-                    newTypes[i] = TYPE_INLINE;
-                    newFileNames[i] = null;
-                } else {
-                    newTypes[i] = TYPE_FILE;
-                    String blobName = blobFileNameForKey(item.key);
-                    newFileNames[i] = blobName;
-                    ensureDir(blobsDir);
-                    writeBytesAtomically(new File(blobsDir, blobName), safeData, isCriticalDatabaseKey(item.key));
-                }
-            }
-
-            long now = System.currentTimeMillis();
-            db.beginTransaction();
-            try {
-                for (int i = 0; i < count; i++) {
-                    BatchItem item = items.get(i);
-                    if (item == null || item.key == null || item.key.isEmpty()) continue;
-                    byte[] safeData = item.data != null ? item.data : new byte[0];
-                    OldEntry oldEntry = queryOldEntryLocked(db, item.key);
-                    if (oldEntry != null) {
-                        obsoleteOldEntries.add(oldEntry);
-                        obsoleteNewTypes.add(newTypes[i]);
-                        obsoleteNewFiles.add(newFileNames[i]);
-                    }
-                    ContentValues cv = new ContentValues();
-                    cv.put("k", item.key);
-                    cv.put("size", safeData.length);
-                    cv.put("updated_at", now);
-                    cv.put("storage_type", newTypes[i]);
-                    if (newTypes[i] == TYPE_INLINE) {
-                        cv.put("v", safeData);
-                        cv.putNull("file_name");
-                    } else {
-                        cv.putNull("v");
-                        cv.put("file_name", newFileNames[i]);
-                    }
-                    db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-                }
-                db.setTransactionSuccessful();
-            } finally {
-                db.endTransaction();
-            }
-
-            for (int i = 0; i < obsoleteOldEntries.size(); i++) {
-                cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
-            }
-        }
-    }
-
     public String openWriteStream(String key) throws IOException {
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("Key is empty");
@@ -977,18 +917,18 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         String key = handle.key;
         boolean durableSync = isCriticalDatabaseKey(key);
         long totalBytes;
-        synchronized (handle) {
-            try {
-                syncOutputStream(handle.out, durableSync);
-            } finally {
-                handle.out.close();
-            }
-            totalBytes = handle.totalBytes;
-        }
-
-        String assetBase = extractDirectAssetBasename(key);
-
         try {
+            synchronized (handle) {
+                try {
+                    syncOutputStream(handle.out, durableSync);
+                } finally {
+                    handle.out.close();
+                }
+                totalBytes = handle.totalBytes;
+            }
+
+            String assetBase = extractDirectAssetBasename(key);
+
             synchronized (writeLock) {
                 SQLiteDatabase db = getWritableDatabase();
                 OldEntry oldEntry = queryOldEntryLocked(db, key);
@@ -1013,12 +953,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
                     byte[] bytes = new byte[(int) totalBytes];
                     if (totalBytes > 0) {
                         try (FileInputStream fis = new FileInputStream(handle.tempFile)) {
-                            int offset = 0;
-                            while (offset < bytes.length) {
-                                int n = fis.read(bytes, offset, bytes.length - offset);
-                                if (n == -1) break;
-                                offset += n;
-                            }
+                            RisuLocalStorageServer.readFully(fis, bytes, 0, bytes.length);
                         }
                     }
                     handle.tempFile.delete();
@@ -1059,13 +994,25 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         }
     }
 
-    public ReadResult openRead(String key) {
+    public void abortAllWriteStreams() {
+        for (String id : new ArrayList<>(activeWrites.keySet())) {
+            abortWriteStream(id);
+        }
+    }
+
+    /**
+     * Opens a key for streaming read.
+     * Returns {@code null} ONLY when the key is genuinely absent from {@code kv_store}.
+     * Throws {@link IOException} if SQLite fails or an indexed backing file is missing/unreadable,
+     * so callers never mistake a transient storage error for an empty/new database.
+     */
+    public ReadResult openRead(String key) throws IOException {
         if (key == null || key.isEmpty()) return null;
-        SQLiteDatabase db = getReadableDatabase();
         Cursor c = null;
         try {
+            SQLiteDatabase db = getReadableDatabase();
             c = db.rawQuery(
-                "SELECT storage_type, file_name, size, CASE WHEN storage_type = 0 THEN v ELSE NULL END " +
+                "SELECT storage_type, file_name, CASE WHEN storage_type = 0 THEN v ELSE NULL END " +
                 "FROM kv_store WHERE k = ?",
                 new String[]{key}
             );
@@ -1074,28 +1021,35 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
             }
             int type = c.getInt(0);
             String fileName = c.isNull(1) ? null : c.getString(1);
-            long size = c.getLong(2);
 
             if (type == TYPE_INLINE) {
-                byte[] data = c.isNull(3) ? new byte[0] : c.getBlob(3);
+                byte[] data = c.isNull(2) ? new byte[0] : c.getBlob(2);
                 return new ReadResult(new ByteArrayInputStream(data), data.length);
-            } else if (type == TYPE_FILE && fileName != null) {
-                File f = new File(blobsDir, fileName);
-                if (f.exists() && f.isFile()) {
-                    return new ReadResult(new FileInputStream(f), f.length());
-                }
-                return null;
-            } else if (type == TYPE_ASSET && fileName != null) {
-                File f = new File(assetsDir, fileName);
-                if (f.exists() && f.isFile()) {
-                    return new ReadResult(new FileInputStream(f), f.length());
-                }
-                return null;
             }
-            return null;
-        } catch (Exception e) {
-            Log.e(TAG, "openRead failed for key: " + key, e);
-            return null;
+            File f = null;
+            if (type == TYPE_FILE && fileName != null) {
+                f = new File(blobsDir, fileName);
+            } else if (type == TYPE_ASSET && fileName != null) {
+                f = new File(assetsDir, fileName);
+            }
+            if (f == null || !f.isFile()) {
+                throw new IOException("Indexed backing file missing for key: " + key);
+            }
+            FileInputStream fis = new FileInputStream(f);
+            try {
+                // Measure exact inode length from the open FD (eliminates path-based TOCTOU mismatch)
+                long size = fis.getChannel().size();
+                return new ReadResult(fis, size);
+            } catch (IOException e) {
+                try { fis.close(); } catch (IOException ignored) {}
+                throw e;
+            }
+        } catch (IOException e) {
+            Log.e(TAG, "openRead I/O error for key: " + key, e);
+            throw e;
+        } catch (RuntimeException e) {
+            Log.e(TAG, "openRead SQLite error for key: " + key, e);
+            throw new IOException("SQLite read failed for key: " + key, e);
         } finally {
             if (c != null) c.close();
         }
@@ -1129,74 +1083,53 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
         if (prefix == null || prefix.isEmpty()) return null;
         int len = prefix.length();
         char last = prefix.charAt(len - 1);
-        if (last == Character.MAX_VALUE) {
+        // Avoid UTF-16 surrogate range (0xD800..0xDFFF) and char overflow so SQLite UTF-8 ordering stays exact
+        if (last >= 0xD7FF) {
             return null;
         }
         return prefix.substring(0, len - 1) + (char) (last + 1);
     }
 
+    private Cursor openPrefixCursor(SQLiteDatabase db, String columns, String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return db.rawQuery("SELECT " + columns + " FROM kv_store", null);
+        }
+        String upper = computePrefixUpperBound(prefix);
+        if (upper != null) {
+            return db.rawQuery(
+                "SELECT " + columns + " FROM kv_store WHERE k >= ? AND k < ?",
+                new String[]{prefix, upper}
+            );
+        }
+        return db.rawQuery("SELECT " + columns + " FROM kv_store WHERE k >= ?", new String[]{prefix});
+    }
+
     public List<String> listKeys(String prefix) {
         List<String> out = new ArrayList<>();
+        boolean needsPrefixCheck = prefix != null && !prefix.isEmpty() && computePrefixUpperBound(prefix) == null;
         SQLiteDatabase db = getReadableDatabase();
-        Cursor c = null;
-        try {
-            if (prefix == null || prefix.isEmpty()) {
-                c = db.rawQuery("SELECT k FROM kv_store", null);
-                while (c.moveToNext()) {
-                    out.add(c.getString(0));
-                }
-            } else {
-                String upper = computePrefixUpperBound(prefix);
-                if (upper != null) {
-                    c = db.rawQuery("SELECT k FROM kv_store WHERE k >= ? AND k < ?", new String[]{prefix, upper});
-                    while (c.moveToNext()) {
-                        out.add(c.getString(0));
-                    }
-                } else {
-                    c = db.rawQuery("SELECT k FROM kv_store WHERE k >= ?", new String[]{prefix});
-                    while (c.moveToNext()) {
-                        String k = c.getString(0);
-                        if (k != null && k.startsWith(prefix)) {
-                            out.add(k);
-                        }
-                    }
+        try (Cursor c = openPrefixCursor(db, "k", prefix)) {
+            while (c.moveToNext()) {
+                String k = c.getString(0);
+                if (!needsPrefixCheck || (k != null && k.startsWith(prefix))) {
+                    out.add(k);
                 }
             }
-        } finally {
-            if (c != null) c.close();
         }
         return out;
     }
 
     public List<KeySize> listKeysWithSizes(String prefix) {
         List<KeySize> out = new ArrayList<>();
+        boolean needsPrefixCheck = prefix != null && !prefix.isEmpty() && computePrefixUpperBound(prefix) == null;
         SQLiteDatabase db = getReadableDatabase();
-        Cursor c = null;
-        try {
-            if (prefix == null || prefix.isEmpty()) {
-                c = db.rawQuery("SELECT k, size FROM kv_store", null);
-                while (c.moveToNext()) {
-                    out.add(new KeySize(c.getString(0), c.getLong(1)));
-                }
-            } else {
-                String upper = computePrefixUpperBound(prefix);
-                if (upper != null) {
-                    c = db.rawQuery("SELECT k, size FROM kv_store WHERE k >= ? AND k < ?", new String[]{prefix, upper});
-                    while (c.moveToNext()) {
-                        out.add(new KeySize(c.getString(0), c.getLong(1)));
-                    }
-                } else {
-                    c = db.rawQuery("SELECT k, size FROM kv_store WHERE k >= ?", new String[]{prefix});
-                    while (c.moveToNext()) {
-                        String k = c.getString(0);
-                        if (k != null && k.startsWith(prefix)) {
-                            out.add(new KeySize(k, c.getLong(1)));
-                        }
-                    }
+        try (Cursor c = openPrefixCursor(db, "k, size", prefix)) {
+            while (c.moveToNext()) {
+                String k = c.getString(0);
+                if (!needsPrefixCheck || (k != null && k.startsWith(prefix))) {
+                    out.add(new KeySize(k, c.getLong(1)));
                 }
             }
-        } finally {
-            if (c != null) c.close();
         }
         return out;
     }
@@ -1207,18 +1140,7 @@ public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorag
             SQLiteDatabase db = getWritableDatabase();
             OldEntry oldEntry = queryOldEntryLocked(db, key);
             db.delete("kv_store", "k = ?", new String[]{key});
-            if (oldEntry != null && oldEntry.fileName != null) {
-                try {
-                    if (oldEntry.type == TYPE_FILE) {
-                        File f = new File(blobsDir, oldEntry.fileName);
-                        if (f.exists()) f.delete();
-                    } else if (oldEntry.type == TYPE_ASSET) {
-                        File f = new File(assetsDir, oldEntry.fileName);
-                        if (f.exists()) f.delete();
-                    }
-                } catch (Exception ignored) {
-                }
-            }
+            cleanupObsoleteFile(oldEntry, -1, null);
         }
     }
 }

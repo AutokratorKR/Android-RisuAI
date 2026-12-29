@@ -24,6 +24,7 @@ import { registerCBS, type matcherArg, type RegisterCallback } from '../cbs';
 import cssSelectorParser from 'postcss-selector-parser'
 import { applyHiddenImageTheme, hiddenImageSrc, hideCssImageUrls, hideStyleRuleImages, hideStyleSheetImages, isSpacerImage } from './hideImages'
 import { isRapidCBSReady, renderRapidCBS } from './rapidcbs'
+import { BoundedTwoLevelLruCache } from '../util/boundedLruCache'
 
 const markdownItOptions = {
     html: true,
@@ -773,13 +774,29 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     return data
 }
 
+const CLOSEST_MATCH_CACHE_MAX = isCapacitor ? 256 : 1024
+
+function cacheClosestMatch(key: string, val: { srcPaths: string[], ext: string } | null) {
+    if (closestMatchCache.has(key)) {
+        closestMatchCache.delete(key)
+    }
+    closestMatchCache.set(key, val)
+    if (closestMatchCache.size > CLOSEST_MATCH_CACHE_MAX) {
+        const oldest = closestMatchCache.keys().next().value
+        if (oldest !== undefined) closestMatchCache.delete(oldest)
+    }
+}
+
 function getClosestMatch(char: simpleCharacterArgument|character, name:string, assetPaths:AssetPaths){   
     if(!char.additionalAssets) return null
 
     const maxDiff = DBState.db.assetMaxDifference ?? 4
-    const cacheKey = `${maxDiff}|${name}`
+    const cacheKey = `${char.chaId ?? ''}|${maxDiff}|${name}`
     if (closestMatchCache.has(cacheKey)) {
-        return closestMatchCache.get(cacheKey) ?? null
+        const hit = closestMatchCache.get(cacheKey) ?? null
+        closestMatchCache.delete(cacheKey)
+        closestMatchCache.set(cacheKey, hit)
+        return hit
     }
 
     if (trimmedAssetsSource !== char.additionalAssets) {
@@ -822,7 +839,7 @@ function getClosestMatch(char: simpleCharacterArgument|character, name:string, a
     }
     
     if(closestDist > maxDiff){
-        closestMatchCache.set(cacheKey, null)
+        cacheClosestMatch(cacheKey, null)
         return null
     }
 
@@ -831,7 +848,7 @@ function getClosestMatch(char: simpleCharacterArgument|character, name:string, a
         ext: targetExt
     }
     assetPaths[closest] = result
-    closestMatchCache.set(cacheKey, result)
+    cacheClosestMatch(cacheKey, result)
     return result
 }
 
@@ -871,19 +888,35 @@ function trimmer(str:string){
 const BLOB_URL_CACHE_MAX = isCapacitor ? 64 : 256
 const blobUrlCache = new Map<string, string>()
 
+function getBlobUrlCache(id: string): string | undefined {
+    const hit = blobUrlCache.get(id)
+    if (hit !== undefined) {
+        blobUrlCache.delete(id)
+        blobUrlCache.set(id, hit)
+    }
+    return hit
+}
+
 function setBlobUrlCache(id: string, url: string) {
     if (blobUrlCache.has(id)) {
         blobUrlCache.delete(id)
     }
     blobUrlCache.set(id, url)
+    let evictedAny = false
     while (blobUrlCache.size > BLOB_URL_CACHE_MAX) {
         const oldestKey = blobUrlCache.keys().next().value
         if (oldestKey === undefined) break
         const oldestUrl = blobUrlCache.get(oldestKey)
         blobUrlCache.delete(oldestKey)
         if (oldestUrl) {
+            evictedAny = true
             try { URL.revokeObjectURL(oldestUrl) } catch {}
         }
+    }
+    if (evictedAny) {
+        // Drop cached HTML strings that may still embed a revoked blob: URL
+        markdownStageCache.clear()
+        trimMarkdownCache.clear()
     }
 }
 
@@ -900,7 +933,7 @@ async function parseInlayAssets(data:string){
             let postfix = inlayType !== 'inlay' ? `</div>\n\n` : ''
 
             const asset = await getInlayAssetBlob(id)
-            let url = blobUrlCache.get(id)
+            let url = getBlobUrlCache(id)
             if(!url && asset?.data){
                 url = URL.createObjectURL(asset.data)
                 setBlobUrlCache(id, url)
@@ -946,69 +979,25 @@ function parseThoughtsAndTools(data:string){
     })
 }
 
-/**
- * Bounded two-level LRU string cache keyed by (bucketKey, exactDataString).
- * Uses V8 native C++ string hashing directly on `exactDataString` — zero JS charCodeAt hash
- * loops over 500KB+ strings, zero concatenated-key allocations, and 100% collision-free!
- */
-class TwoLevelLRUCache {
-    private buckets = new Map<string, Map<string, string>>()
-    private order: [string, string, number][] = []
-    private totalChars = 0
-    private count = 0
-    constructor(
-        private maxEntries: number,
-        private maxChars: number,
-    ) {}
+const backPipelineCache = new BoundedTwoLevelLruCache<string>(
+    isCapacitor ? 8 : 24,
+    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    (v) => v.length
+)
+const markdownStageCache = new BoundedTwoLevelLruCache<string>(
+    isCapacitor ? 60 : 120,
+    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    (v) => v.length
+)
 
-    get(bucket: string, key: string): string | undefined {
-        const inner = this.buckets.get(bucket)
-        if (!inner) return undefined
-        return inner.get(key)
+function getColorSchemeCacheTag(): string {
+    const name = String(DBState.db?.colorSchemeName ?? '')
+    if (name === 'custom' && DBState.db?.colorScheme) {
+        const cs = DBState.db.colorScheme
+        return `custom:${cs.bgcolor}|${cs.darkbg}|${cs.borderc}|${cs.textcolor}|${cs.textcolor2}|${cs.type}`
     }
-
-    set(bucket: string, key: string, val: string): void {
-        if (val.length > this.maxChars / 2) return
-        let inner = this.buckets.get(bucket)
-        if (!inner) {
-            inner = new Map<string, string>()
-            this.buckets.set(bucket, inner)
-        }
-        const prev = inner.get(key)
-        if (prev !== undefined) {
-            this.totalChars -= prev.length
-            this.count--
-        }
-        inner.set(key, val)
-        this.totalChars += val.length
-        this.count++
-        this.order.push([bucket, key, val.length])
-        while (this.count > this.maxEntries || this.totalChars > this.maxChars) {
-            const oldest = this.order.shift()
-            if (!oldest) break
-            const [ob, ok, olen] = oldest
-            const oInner = this.buckets.get(ob)
-            if (!oInner) continue
-            const cur = oInner.get(ok)
-            if (cur !== undefined && cur.length === olen) {
-                oInner.delete(ok)
-                this.totalChars -= cur.length
-                this.count--
-                if (oInner.size === 0) this.buckets.delete(ob)
-            }
-        }
-    }
-
-    clear(): void {
-        this.buckets.clear()
-        this.order = []
-        this.totalChars = 0
-        this.count = 0
-    }
+    return name
 }
-
-const backPipelineCache = new TwoLevelLRUCache(isCapacitor ? 8 : 24, (isCapacitor ? 3 : 12) * 1024 * 1024)
-const markdownStageCache = new TwoLevelLRUCache(isCapacitor ? 60 : 120, (isCapacitor ? 3 : 12) * 1024 * 1024)
 
 export async function ParseMarkdown(
     data:string,
@@ -1043,7 +1032,7 @@ export async function ParseMarkdown(
     data = parseThoughtsAndTools(data)
 
     if (mode === 'back' && data && !data.includes('{{')) {
-        const backBucket = `${DBState.db?.hideAllImages ? 1 : 0}|${DBState.db?.returnCSSError ? 1 : 0}|${DBState.db?.colorSchemeName ?? ''}`
+        const backBucket = `${DBState.db?.hideAllImages ? 1 : 0}|${DBState.db?.returnCSSError ? 1 : 0}|${getColorSchemeCacheTag()}`
         const cachedBack = backPipelineCache.get(backBucket, data)
         if (cachedBack !== undefined) {
             return cachedBack
@@ -1109,7 +1098,11 @@ export async function parseOnboardingHTML(data:string, char:character){
     return trimMarkdown(data, onboardingPurifyConfig)
 }
 
-const trimMarkdownCache = new TwoLevelLRUCache(isCapacitor ? 60 : 120, (isCapacitor ? 3 : 12) * 1024 * 1024)
+const trimMarkdownCache = new BoundedTwoLevelLruCache<string>(
+    isCapacitor ? 60 : 120,
+    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    (v) => v.length
+)
 
 function getTrimCacheBucket(
     purifyConfig: typeof trimPurifyConfig,
@@ -1117,7 +1110,7 @@ function getTrimCacheBucket(
     hideAllImages: boolean,
 ): string {
     const cfgTag = purifyConfig === trimPurifyConfig ? '0' : (purifyConfig === onboardingPurifyConfig ? '1' : '2')
-    const schemeTag = themeImages ? String(DBState.db?.colorSchemeName ?? '') : ''
+    const schemeTag = themeImages ? getColorSchemeCacheTag() : ''
     const cssErrTag = DBState.db?.returnCSSError ? '1' : '0'
     return `${cfgTag}|${hideAllImages ? 1 : 0}|${themeImages ? 1 : 0}|${cssErrTag}|${schemeTag}`
 }
@@ -1178,8 +1171,12 @@ export function trimMarkdown(
     // Only real <risu-style> elements are decoded. A <risu-style> that survived
     // inside an attribute value is not an element, so it is left as inert text
     // and a <style> tag can never be restored into an attribute context.
+    let styleUsedCbs = false
     for(const el of Array.from(root.querySelectorAll('risu-style'))){
         const decoded = decodeStyleContent(el.textContent ?? '')
+        if (decoded.usedCbs) {
+            styleUsedCbs = true
+        }
         if(decoded.css === undefined){
             el.replaceWith(root.ownerDocument.createTextNode(decoded.fallback ?? ''))
             continue
@@ -1197,7 +1194,7 @@ export function trimMarkdown(
     }
 
     const outHtml = root.innerHTML
-    if (canCacheTrim) {
+    if (canCacheTrim && !styleUsedCbs) {
         trimMarkdownCache.set(trimBucket, data, outHtml)
     }
     return outHtml
@@ -1321,7 +1318,11 @@ const sharedCssSelectorParser = cssSelectorParser((root) => {
     })
 })
 
-const decodedStyleCache = new TwoLevelLRUCache(isCapacitor ? 12 : 32, (isCapacitor ? 3 : 12) * 1024 * 1024)
+const decodedStyleCache = new BoundedTwoLevelLruCache<string>(
+    isCapacitor ? 12 : 32,
+    (isCapacitor ? 3 : 12) * 1024 * 1024,
+    (v) => v.length
+)
 
 export function trimParserCaches(aggressive: boolean = false) {
     backPipelineCache.clear()
@@ -1340,7 +1341,7 @@ export function trimParserCaches(aggressive: boolean = false) {
 }
 
 const CONTAINER_AT_RULES = new Set([
-    'media', 'supports', 'document', '-moz-document', 'host', 'container', 'layer', 'scope', 'starting-style'
+    'media', 'supports', 'document', 'host', 'container'
 ])
 const PASSTHROUGH_BLOCK_AT_RULES = new Set([
     'keyframes', '-webkit-keyframes', '-moz-keyframes', '-o-keyframes',
@@ -1370,11 +1371,11 @@ const CSS_COMMENT_OR_STRING_RE = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|
 
 function stripCssComments(s: string): string {
     if (!s.includes('/*')) return s
-    // Single C++ regex pass: keeps quoted strings verbatim, strips /*...*/ comments.
-    const stripped = s.replace(CSS_COMMENT_OR_STRING_RE, (m) => (m.charCodeAt(0) === 47 ? '' : m))
+    // Replace /*...*/ with a single space (never empty string) so adjacent CSS tokens never paste together
+    // (e.g. `10px/*c*/20px` -> `10px 20px`, `screen/*c*/and` -> `screen and`).
+    const stripped = s.replace(CSS_COMMENT_OR_STRING_RE, (m) => (m.charCodeAt(0) === 47 ? ' ' : m))
     // If an unclosed /* comment survived outside strings, bail out cleanly so caller falls back.
     if (stripped.includes('/*')) {
-        // Verify whether remaining /* is safely inside quotes or truly unclosed
         let inQ = 0
         for (let i = 0; i < stripped.length; i++) {
             const c = stripped.charCodeAt(i)
@@ -1404,6 +1405,10 @@ function rewriteSingleSelectorFast(sel: string): string {
     let bracketDepth = 0
     while (i < len) {
         const c = trimmed.charCodeAt(i)
+        if (c === 92) { // backslash escape outside class name (e.g. #foo\.bar)
+            i += 2
+            continue
+        }
         if (c === 34 || c === 39) { // string literal
             const q = c
             i++
@@ -1453,8 +1458,8 @@ function rewriteSingleSelectorFast(sel: string): string {
 }
 
 function rewriteSelectorListFast(clean: string): string | null {
-    // Fast path: single simple selector without comma, parens, quotes, or brackets
-    if (!clean.includes(',') && !clean.includes('(') && !clean.includes('[') && !clean.includes('"') && !clean.includes("'")) {
+    // Fast path: single simple selector without comma, parens, quotes, brackets, or escapes
+    if (!clean.includes(',') && !clean.includes('(') && !clean.includes('[') && !clean.includes('"') && !clean.includes("'") && !clean.includes('\\')) {
         const rw = rewriteSingleSelectorFast(clean)
         return rw || null
     }
@@ -1465,6 +1470,10 @@ function rewriteSelectorListFast(clean: string): string | null {
     const len = clean.length
     for (let i = 0; i < len; i++) {
         const c = clean.charCodeAt(i)
+        if (c === 92) {
+            i++
+            continue
+        }
         if (c === 34 || c === 39) {
             const q = c
             i++
@@ -1505,6 +1514,14 @@ export function scopeCssFast(rawCssText: string): string | null {
     if (cssText.includes('/*')) {
         cssText = stripCssComments(cssText)
         if (!cssText && rawCssText.trim().length > 0) return null
+    }
+    // Check after comment stripping so `</st/*x*/yle>` cannot slip through
+    if (cssText.toLowerCase().includes('</style')) {
+        return null
+    }
+    // Bail out on unquoted url(...) containing quotes (e.g. inline SVG with apostrophes)
+    if (/url\(\s*[^"'\s)][^)]*["']/i.test(cssText)) {
+        return null
     }
     const len = cssText.length
     const out: string[] = []
@@ -1695,29 +1712,31 @@ function decodeStyleRule(rule:CssAtRuleAST){
  * On a CSS parse error the style is dropped and `fallback` holds the text that
  * takes its place.
  */
-function decodeStyleContent(hexText:string):{css?:string, fallback?:string}{
+function decodeStyleContent(hexText:string):{css?:string, fallback?:string, usedCbs?:boolean}{
+    let usedCbs = false
     try {
         let text = Buffer.from(hexText, 'hex').toString('utf-8')
         if (text.includes('{{')) {
+            usedCbs = true
             text = risuChatParser(text)
         }
         const hideAllImages = !!DBState.db?.hideAllImages
-        const cacheBucket = hideAllImages ? '1' : '0'
+        const returnCSSError = !!DBState.db?.returnCSSError
+        const cacheBucket = `${hideAllImages ? '1' : '0'}|${returnCSSError ? '1' : '0'}`
         const cachedCss = decodedStyleCache.get(cacheBucket, text)
         if (cachedCss !== undefined) {
-            return { css: cachedCss }
+            return { css: cachedCss, usedCbs }
         }
         // Fast single-pass O(n) scoper for large stylesheets (>= 4KB): ~30x faster than @adobe/css-tools
         if (
             text.length >= 4096 &&
             !hideAllImages &&
-            !DBState.db?.returnCSSError &&
-            !text.toLowerCase().includes('</style')
+            !returnCSSError
         ) {
             const fastCss = scopeCssFast(text)
             if (fastCss !== null) {
                 decodedStyleCache.set(cacheBucket, text, fastCss)
-                return { css: fastCss }
+                return { css: fastCss, usedCbs }
             }
         }
         const ast = css.parse(text)
@@ -1737,13 +1756,14 @@ function decodeStyleContent(hexText:string):{css?:string, fallback?:string}{
         })
         decodedStyleCache.set(cacheBucket, text, compiledCss)
         return {
-            css: compiledCss
+            css: compiledCss,
+            usedCbs
         }
     } catch (error) {
         if(DBState.db.returnCSSError){
-            return { fallback: `CSS ERROR: ${error}` }
+            return { fallback: `CSS ERROR: ${error}`, usedCbs }
         }
-        return { fallback: "" }
+        return { fallback: "", usedCbs }
     }
 }
 

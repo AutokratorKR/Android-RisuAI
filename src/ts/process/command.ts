@@ -4,6 +4,7 @@ import { selectedCharID } from "../stores.svelte";
 import { alertInput, alertMd, alertNormal, alertSelect } from "../alert";
 import { sayTTS } from "./tts";
 import { risuChatParser } from "../parser/parser.svelte";
+import { bumpChatVarRevision } from "../parser/chatVar.svelte";
 import { sendChat } from "./index.svelte";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
 import { runTrigger } from "./triggers";
@@ -191,6 +192,7 @@ async function processCommand(command:string, pipe:string):Promise<false | strin
 
             char.chats[char.chatPage] = chat
             db.characters[selectedChar] = char
+            bumpChatVarRevision()
             setDatabase(db)
             return ''
         }
@@ -204,6 +206,7 @@ async function processCommand(command:string, pipe:string):Promise<false | strin
 
             char.chats[char.chatPage] = chat
             db.characters[selectedChar] = char
+            bumpChatVarRevision()
             setDatabase(db)
             return ''
         }

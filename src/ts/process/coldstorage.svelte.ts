@@ -101,13 +101,32 @@ export async function getColdStorageItem(key:string, opts:{
         }
     }
     else if(!canUseOpfsWritable()){
+        if(forageStorage.isAccount){
+            return null
+        }
         try {
             const f = await forageStorage.getItem('coldstorage/' + key) as unknown as Uint8Array | null
-            if(!f){
-                return null
+            if(f){
+                const bytes = f instanceof Uint8Array ? f : new Uint8Array(f)
+                const text = new TextDecoder().decode(await decompress(bytes))
+                return JSON.parse(text)
             }
-            const text = new TextDecoder().decode(await decompress(new Uint8Array(f)))
-            return JSON.parse(text)
+            // Upgrade read-through fallback on Android: check legacy OPFS coldstorage_<key>.json and backfill into SQLite
+            if(isCapacitor && typeof navigator !== 'undefined' && navigator.storage?.getDirectory){
+                try {
+                    const opfs = await navigator.storage.getDirectory()
+                    const file = await opfs.getFileHandle('coldstorage_' + key + '.json')
+                    const d = await file?.getFile()
+                    if(d){
+                        const buf = new Uint8Array(await d.arrayBuffer())
+                        const text = new TextDecoder().decode(await decompress(buf))
+                        const parsed = JSON.parse(text)
+                        void forageStorage.setItem('coldstorage/' + key, buf).catch(() => {})
+                        return parsed
+                    }
+                } catch {}
+            }
+            return null
         } catch (error) {
             return null
         }

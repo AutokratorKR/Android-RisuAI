@@ -157,12 +157,39 @@
             return;
         }
 
-        if (textLines.length > 3000) {
-            wrappedRows = [];
+        const innerW = Math.max(24, viewportWidth - padL - padR);
+
+        // For large messages (> 15KB or > 400 lines), compute wrapped row counts in pure math
+        // instead of creating thousands of mirror DOM nodes OR clipping long texts!
+        if ((value ?? '').length > 15000 || textLines.length > 400) {
+            mirrorEl.style.width = 'auto';
+            mirrorEl.style.whiteSpace = 'pre';
+            mirrorEl.innerHTML = '<span>0123456789</span><span>가나다라마바사아자차</span>';
+            const s0 = mirrorEl.children[0] as HTMLElement | undefined;
+            const s1 = mirrorEl.children[1] as HTMLElement | undefined;
+            const asciiW = s0 ? Math.max(2, s0.getBoundingClientRect().width / 10) : fontSize * 0.6;
+            const cjkW = s1 ? Math.max(2, s1.getBoundingClientRect().width / 10) : fontSize;
+            mirrorEl.innerHTML = '';
+
+            const safeW = Math.max(asciiW * 4, innerW - 2);
+            const rows = new Array<number>(textLines.length);
+            for (let i = 0; i < textLines.length; i++) {
+                const s = textLines[i];
+                if (s.length === 0 || s.length * cjkW <= safeW) {
+                    rows[i] = 1;
+                    continue;
+                }
+                let w = 0;
+                for (let j = 0; j < s.length; j++) {
+                    const c = s.charCodeAt(j);
+                    w += c === 9 ? asciiW * 4 : c > 0x2e7f ? cjkW : asciiW;
+                }
+                rows[i] = Math.max(1, Math.ceil(w / safeW));
+            }
+            wrappedRows = rows;
             return;
         }
 
-        const innerW = Math.max(24, viewportWidth - padL - padR);
         mirrorEl.style.width = `${innerW}px`;
         mirrorEl.style.whiteSpace = 'pre-wrap';
 

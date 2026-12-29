@@ -2,6 +2,7 @@
     import { onDestroy } from "svelte";
     import { CheckIcon, CopyIcon, DownloadIcon, EraserIcon, Maximize2Icon, XIcon } from "@lucide/svelte";
     import { openFullscreenEditor } from "src/ts/gui/fullscreenEditorStore.svelte";
+    import { copyTextToClipboard } from "src/ts/gui/clipboard";
     import { exportSingleRegex } from "src/ts/process/scripts";
     import { language } from "src/lang";
     import { ReloadGUIPointer } from "src/ts/stores.svelte";
@@ -83,6 +84,7 @@ interface Props {
 
     let open = $state(false)
     let copiedIn = $state(false)
+    let copiedInTimer: ReturnType<typeof setTimeout> | null = null
     let guiReloadTimer: ReturnType<typeof setTimeout> | null = null
     let guiReloadPending = false
 
@@ -108,27 +110,23 @@ interface Props {
     }
 
     onDestroy(() => {
+        if (copiedInTimer) {
+            clearTimeout(copiedInTimer)
+            copiedInTimer = null
+        }
         flushGuiReload()
     })
     async function copyRegexIn() {
         const text = value.in ?? ''
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text)
-            } else {
-                const ta = document.createElement('textarea')
-                ta.value = text
-                ta.style.position = 'fixed'
-                ta.style.opacity = '0'
-                document.body.appendChild(ta)
-                ta.focus()
-                ta.select()
-                document.execCommand('copy')
-                document.body.removeChild(ta)
-            }
+        const res = await copyTextToClipboard(text, value.comment || 'Regex IN')
+        if (res.ok) {
             copiedIn = true
-            setTimeout(() => { copiedIn = false }, 1500)
-        } catch {}
+            if (copiedInTimer) clearTimeout(copiedInTimer)
+            copiedInTimer = setTimeout(() => {
+                copiedIn = false
+                copiedInTimer = null
+            }, 1500)
+        }
     }
     async function clearRegexIn() {
         if (!value.in) return

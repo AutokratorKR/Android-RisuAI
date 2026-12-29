@@ -18,7 +18,7 @@ android {
         applicationId "org.androidrisuai.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 202612260
+        versionCode 202612261
         versionName "2026.12.242"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {

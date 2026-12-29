@@ -12,6 +12,7 @@
         XIcon,
     } from '@lucide/svelte';
     import { closeFullscreenEditor, fullscreenEditorStore } from 'src/ts/gui/fullscreenEditorStore.svelte';
+    import { replaceRegexMatchAt } from 'src/ts/gui/textReplace';
     import { alertConfirm } from 'src/ts/alert';
 
     const FONT_SIZE_KEY = 'risu_fs_editor_font_size';
@@ -325,8 +326,9 @@
             .replace(/>/g, '&gt;');
     }
 
+    const BACKDROP_MAX_CHARS = 100_000;
     let backdropHtml = $derived.by(() => {
-        if (!showFind || !searchQuery || matches.length === 0) return '';
+        if (!showFind || !searchQuery || matches.length === 0 || draft.length > BACKDROP_MAX_CHARS) return '';
         let out = '';
         let last = 0;
         const limit = Math.min(matches.length, 2000);
@@ -375,14 +377,8 @@
 
     function scrollToLineIndex(lineIdx: number) {
         if (!scrollContainerEl) return;
-        let visualRowsAbove = 0;
-        if (wordWrap && wrappedRows.length === lines.length) {
-            for (let i = 0; i < lineIdx && i < wrappedRows.length; i++) {
-                visualRowsAbove += wrappedRows[i];
-            }
-        } else {
-            visualRowsAbove = lineIdx;
-        }
+        const safeIdx = Math.max(0, Math.min(lineIdx, lines.length));
+        const visualRowsAbove = rowPrefixSums[safeIdx] ?? safeIdx;
         const topPx = visualRowsAbove * lineHeightPx;
         const targetTop = Math.max(0, topPx - Math.floor(scrollContainerEl.clientHeight / 3));
         scrollContainerEl.scrollTop = targetTop;
@@ -421,7 +417,15 @@
     function replaceCurrent() {
         if (matches.length === 0 || currentMatchIdx < 0) return;
         const m = matches[currentMatchIdx];
-        draft = draft.slice(0, m.start) + replaceQuery + draft.slice(m.end);
+        if (useRegex) {
+            try {
+                draft = replaceRegexMatchAt(draft, searchQuery, caseSensitive, m.start, m.end, replaceQuery);
+            } catch {
+                return;
+            }
+        } else {
+            draft = draft.slice(0, m.start) + replaceQuery + draft.slice(m.end);
+        }
         scheduleMeasureLayout();
         tick().then(() => {
             if (matches.length > 0) {
@@ -432,14 +436,23 @@
 
     function replaceAll() {
         if (matches.length === 0) return;
-        let out = '';
-        let last = 0;
-        for (const m of matches) {
-            out += draft.slice(last, m.start) + replaceQuery;
-            last = m.end;
+        if (useRegex) {
+            try {
+                const re = new RegExp(searchQuery, caseSensitive ? 'g' : 'gi');
+                draft = draft.replace(re, replaceQuery);
+            } catch {
+                return;
+            }
+        } else {
+            let out = '';
+            let last = 0;
+            for (const m of matches) {
+                out += draft.slice(last, m.start) + replaceQuery;
+                last = m.end;
+            }
+            out += draft.slice(last);
+            draft = out;
         }
-        out += draft.slice(last);
-        draft = out;
         scheduleMeasureLayout();
     }
 
@@ -520,6 +533,7 @@
     }
 
     let resizeObserver: ResizeObserver | null = null;
+    let initialMeasureTimer: ReturnType<typeof setTimeout> | null = null;
 
     onMount(() => {
         if (typeof ResizeObserver !== 'undefined') {
@@ -541,11 +555,15 @@
             if (codeViewportEl) resizeObserver.observe(codeViewportEl);
         }
         scheduleMeasureLayout();
-        setTimeout(() => scheduleMeasureLayout(), 120);
+        initialMeasureTimer = setTimeout(() => {
+            initialMeasureTimer = null;
+            scheduleMeasureLayout();
+        }, 120);
         window.addEventListener('keydown', handleGlobalKeydown);
     });
 
     onDestroy(() => {
+        if (initialMeasureTimer) clearTimeout(initialMeasureTimer);
         if (measureDebounceTimer) clearTimeout(measureDebounceTimer);
         if (measureRaf) cancelAnimationFrame(measureRaf);
         resizeObserver?.disconnect();
@@ -845,7 +863,7 @@
                     </div>
 
                     <!-- Search Match Highlight Layer (physically inside same scrolled box — zero drift!) -->
-                    {#if showFind && searchQuery && matches.length > 0}
+                    {#if backdropHtml}
                         <div
                             class="fs-editor-layer fs-backdrop pointer-events-none absolute inset-0 z-[5] overflow-hidden py-2.5 px-3"
                             class:fs-wrap={wordWrap}

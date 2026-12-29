@@ -1,4 +1,5 @@
 import { parseChatML } from "../parser/chatML";
+import { bumpChatVarRevision } from "../parser/chatVar.svelte";
 import { risuChatParser } from "../parser/parser.svelte";
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type Chat, type character } from "../storage/database.svelte";
 import { tokenize } from "../tokenizer";
@@ -1252,6 +1253,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
         currentChat.scriptstate = chat.scriptstate
         currentCharacter.chats[currentCharacter.chatPage].scriptstate = chat.scriptstate
         db.characters[selectedCharId].chats[currentCharacter.chatPage].scriptstate = chat.scriptstate
+        bumpChatVarRevision()
         return true
     }
     

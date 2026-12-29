@@ -1,11 +1,14 @@
 package org.androidrisuai.app;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.ActionMode;
 import android.view.Menu;
@@ -38,7 +41,12 @@ public class RisuWebView extends CapacitorWebView {
         void launchProcessText(Intent intent, boolean readOnly, Runnable fallbackToWebView);
     }
 
+    private static final long PROCESS_TEXT_CACHE_TTL_MS = 60_000L;
+
     private ProcessTextLauncher processTextLauncher;
+    private List<ResolveInfo> cachedResolveInfos;
+    private Map<String, ResolveInfo> cachedLabelMap;
+    private long cachedResolveInfosAtMs = 0L;
 
     public RisuWebView(Context context) {
         super(context, null);
@@ -50,6 +58,54 @@ public class RisuWebView extends CapacitorWebView {
 
     public void setProcessTextLauncher(ProcessTextLauncher launcher) {
         this.processTextLauncher = launcher;
+    }
+
+    private boolean isHostActivityDead() {
+        Context ctx = getContext();
+        while (ctx instanceof ContextWrapper) {
+            if (ctx instanceof Activity) {
+                Activity act = (Activity) ctx;
+                return act.isFinishing() || act.isDestroyed();
+            }
+            ctx = ((ContextWrapper) ctx).getBaseContext();
+        }
+        return false;
+    }
+
+    private void ensureProcessTextAppsLoaded() {
+        long now = SystemClock.elapsedRealtime();
+        if (cachedResolveInfos != null && (now - cachedResolveInfosAtMs) < PROCESS_TEXT_CACHE_TTL_MS) {
+            return;
+        }
+        PackageManager pm = getContext() != null ? getContext().getPackageManager() : null;
+        if (pm == null) {
+            cachedResolveInfos = Collections.emptyList();
+            cachedLabelMap = Collections.emptyMap();
+            cachedResolveInfosAtMs = now;
+            return;
+        }
+        Intent queryIntent = new Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain");
+        List<ResolveInfo> infos = pm.queryIntentActivities(queryIntent, 0);
+        if (infos == null || infos.isEmpty()) {
+            cachedResolveInfos = Collections.emptyList();
+            cachedLabelMap = Collections.emptyMap();
+            cachedResolveInfosAtMs = now;
+            return;
+        }
+        cachedResolveInfos = infos;
+        Map<String, ResolveInfo> map = new HashMap<>();
+        for (ResolveInfo info : infos) {
+            if (info == null || info.activityInfo == null) continue;
+            CharSequence label = info.loadLabel(pm);
+            if (label != null) {
+                String key = label.toString().trim();
+                if (!key.isEmpty() && !map.containsKey(key)) {
+                    map.put(key, info);
+                }
+            }
+        }
+        cachedLabelMap = map;
+        cachedResolveInfosAtMs = now;
     }
 
     @Override
@@ -100,8 +156,7 @@ public class RisuWebView extends CapacitorWebView {
 
     private final class ProcessTextActionModeCallback extends ActionMode.Callback2 {
         private final ActionMode.Callback delegate;
-        private List<ResolveInfo> cachedResolveInfos;
-        private Map<String, ResolveInfo> cachedLabelMap;
+        private boolean modeDestroyed = false;
 
         ProcessTextActionModeCallback(ActionMode.Callback delegate) {
             this.delegate = delegate;
@@ -109,6 +164,7 @@ public class RisuWebView extends CapacitorWebView {
 
         @Override
         public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            modeDestroyed = false;
             boolean created = delegate.onCreateActionMode(mode, menu);
             if (created) {
                 hookProcessTextMenuItems(mode, menu);
@@ -135,6 +191,7 @@ public class RisuWebView extends CapacitorWebView {
 
         @Override
         public void onDestroyActionMode(ActionMode mode) {
+            modeDestroyed = true;
             delegate.onDestroyActionMode(mode);
         }
 
@@ -163,38 +220,6 @@ public class RisuWebView extends CapacitorWebView {
                     });
                 }
             }
-        }
-
-        private void ensureProcessTextAppsLoaded() {
-            if (cachedResolveInfos != null) {
-                return;
-            }
-            PackageManager pm = getContext() != null ? getContext().getPackageManager() : null;
-            if (pm == null) {
-                cachedResolveInfos = Collections.emptyList();
-                cachedLabelMap = Collections.emptyMap();
-                return;
-            }
-            Intent queryIntent = new Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain");
-            List<ResolveInfo> infos = pm.queryIntentActivities(queryIntent, 0);
-            if (infos == null || infos.isEmpty()) {
-                cachedResolveInfos = Collections.emptyList();
-                cachedLabelMap = Collections.emptyMap();
-                return;
-            }
-            cachedResolveInfos = infos;
-            Map<String, ResolveInfo> map = new HashMap<>();
-            for (ResolveInfo info : infos) {
-                if (info == null || info.activityInfo == null) continue;
-                CharSequence label = info.loadLabel(pm);
-                if (label != null) {
-                    String key = label.toString().trim();
-                    if (!key.isEmpty() && !map.containsKey(key)) {
-                        map.put(key, info);
-                    }
-                }
-            }
-            cachedLabelMap = map;
         }
 
         private Intent resolveProcessTextIntent(MenuItem item) {
@@ -245,14 +270,21 @@ public class RisuWebView extends CapacitorWebView {
         }
 
         private void handleProcessTextClick(ActionMode mode, MenuItem item, Intent baseIntent) {
-            Runnable fallback = () -> delegate.onActionItemClicked(mode, item);
+            Runnable fallback = () -> {
+                if (!modeDestroyed && !isHostActivityDead()) {
+                    delegate.onActionItemClicked(mode, item);
+                }
+            };
             ProcessTextLauncher launcher = processTextLauncher;
-            if (launcher == null) {
+            if (launcher == null || modeDestroyed || isHostActivityDead()) {
                 fallback.run();
                 return;
             }
             try {
                 RisuWebView.this.evaluateJavascript(ProcessTextHelper.GET_SELECTION_PAYLOAD_JS, rawValue -> {
+                    if (modeDestroyed || isHostActivityDead()) {
+                        return;
+                    }
                     String decoded = ProcessTextHelper.decodeJsStringResult(rawValue);
                     ProcessTextHelper.SelectionPayload payload = ProcessTextHelper.parseSelectionPayload(decoded);
                     String fullText = payload != null ? ProcessTextHelper.prepareDirectProcessText(payload.text) : null;

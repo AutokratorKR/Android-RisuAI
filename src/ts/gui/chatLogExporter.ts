@@ -11,6 +11,10 @@ import { getInlayAsset } from '../process/files/inlays';
 import { getModuleAssets, getModuleRegexScripts, getModuleTriggers } from '../process/modules';
 import { getUserIcon, getUserName } from '../util';
 import { getRisuNativePlugin, uint8ToBase64 } from '../capacitorBridge';
+import { copyTextToClipboard, type CopyClipboardResult } from './clipboard';
+
+export { copyTextToClipboard };
+export type { CopyClipboardResult };
 
 export interface LogExportMessageItem {
     index: number; // -1 for first message, 0..N-1 for chat messages
@@ -120,11 +124,6 @@ export interface LogExportOptions {
     imageWidthPx?: number;
     pixelRatio?: number;
     onProgress?: (percent: number, label: string) => void;
-}
-
-export interface CopyClipboardResult {
-    ok: boolean;
-    reason?: string;
 }
 
 export interface HtmlPreviewResult {
@@ -1178,6 +1177,19 @@ function buildImgExtraCss(style: AssetDisplayStyle, isBakedOnCanvas: boolean): s
     return parts.join(';');
 }
 
+function fingerprintDataUrl(s: string | null | undefined): string {
+    if (!s) return '0';
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    const len = s.length;
+    for (let i = 0; i < len; i++) {
+        const c = s.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x85ebca6b);
+    }
+    return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 /**
  * Composites background + foreground character sprite(s) + overlay layers + CSS display transforms
  * (filter, flip, crop/aspect-ratio, opacity, scene lighting) into ONE compact JPEG.
@@ -1220,14 +1232,15 @@ async function renderAssetSlotToDataUrl(
         containerStyle.objectFit,
         containerStyle.objectPosition,
         containerStyle.sceneFx,
-        fgItems.map((f) => [f.dataUrl.length, f.dataUrl.slice(0, 32), f.style.filter, f.style.flipX, f.style.flipY, f.style.opacity]),
+        fgItems.map((f) => [fingerprintDataUrl(f.dataUrl), f.style.filter, f.style.flipX, f.style.flipY, f.style.opacity]),
     ]);
-    const cacheKey = `slot:${opts.maxWidth}:${opts.quality}:${effectiveBg?.length ?? 0}:${effectiveBg?.slice(0, 32) ?? ''}:${styleSig}`;
+    const cacheKey = `slot:${opts.maxWidth}:${opts.quality}:${fingerprintDataUrl(effectiveBg)}:${styleSig}`;
     const hit = compressedCache.get(cacheKey);
     if (hit) {
         return { src: hit, extraCss: buildImgExtraCss(mergedPrimaryStyle, true) };
     }
 
+    let canvas: HTMLCanvasElement | null = null;
     try {
         const bgImg = effectiveBg ? await loadHtmlImage(effectiveBg) : null;
         const fgImgs: { img: HTMLImageElement; style: AssetDisplayStyle }[] = [];
@@ -1272,7 +1285,7 @@ async function renderAssetSlotToDataUrl(
             }
         }
 
-        const canvas = document.createElement('canvas');
+        canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d');
@@ -1347,6 +1360,11 @@ async function renderAssetSlotToDataUrl(
     } catch {
         const fallback = fgItems[0]?.dataUrl || effectiveBg!;
         return { src: fallback, extraCss: buildImgExtraCss(mergedPrimaryStyle, false) };
+    } finally {
+        if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
     }
 }
 
@@ -1356,21 +1374,16 @@ async function compressImageDataUrl(
     compressedCache: Map<string, string>
 ): Promise<string> {
     if (!dataUrl || typeof document === 'undefined') return dataUrl;
-    const key = `${opts.squareSize ?? opts.maxWidth}:${opts.quality}:${opts.bgFill ?? '#fff'}:${dataUrl.length}:${dataUrl.slice(0, 64)}:${dataUrl.slice(-24)}`;
+    const key = `${opts.squareSize ?? opts.maxWidth}:${opts.quality}:${opts.bgFill ?? '#fff'}:${fingerprintDataUrl(dataUrl)}`;
     const hit = compressedCache.get(key);
     if (hit) return hit;
 
+    let canvas: HTMLCanvasElement | null = null;
     try {
-        const img = await new Promise<HTMLImageElement | null>((resolve) => {
-            const el = new Image();
-            const timer = setTimeout(() => resolve(null), 4000);
-            el.onload = () => { clearTimeout(timer); resolve(el); };
-            el.onerror = () => { clearTimeout(timer); resolve(null); };
-            el.src = dataUrl;
-        });
+        const img = await loadHtmlImage(dataUrl);
         if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return dataUrl;
 
-        const canvas = document.createElement('canvas');
+        canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
         if (!ctx) return dataUrl;
         ctx.imageSmoothingEnabled = true;
@@ -1405,6 +1418,11 @@ async function compressImageDataUrl(
         return result;
     } catch {
         return dataUrl;
+    } finally {
+        if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
     }
 }
 
@@ -2164,59 +2182,20 @@ export async function buildHtmlLogPreview(options: LogExportOptions): Promise<Ht
     };
 }
 
-export async function copyTextToClipboard(text: string, label = 'RisuAI Log'): Promise<CopyClipboardResult> {
-    const plugin = getRisuNativePlugin();
-    if (plugin) {
-        try {
-            const res = await plugin.copyTextToClipboard({ text, label });
-            return { ok: !!res?.ok, reason: res?.reason };
-        } catch (err) {
-            console.error('[chatLogExporter] native copyTextToClipboard failed:', err);
-            return { ok: false, reason: 'failed' };
-        }
-    }
-
-    try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            await navigator.clipboard.writeText(text);
-            return { ok: true };
-        }
-    } catch {}
-
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-99999px';
-        ta.style.top = '0';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        let ok = false;
-        try {
-            ok = document.execCommand('copy');
-        } finally {
-            document.body.removeChild(ta);
-        }
-        return { ok };
-    } catch {
-        return { ok: false, reason: 'failed' };
-    }
-}
-
 /**
- * Gently re-encodes ONLY large (> 24KB) embedded data:image URIs directly from the original
+ * Gently re-encodes embedded data:image URIs above `minUriLength` directly from the original
  * high-resolution URIs (avoiding multi-generation JPEG degradation and protecting the bot header thumbnail)
  * ONLY when Android Binder physically rejects the full-quality copy.
  */
 async function recompressHtmlImagesFromOriginal(
     originalHtml: string,
-    step: { maxWidth: number; quality: number },
+    step: { maxWidth: number; quality: number; minUriLength?: number },
     bgFill: string
 ): Promise<string> {
     if (!originalHtml || typeof document === 'undefined') return originalHtml;
+    const minLen = step.minUriLength ?? 24000;
     const uris = Array.from(new Set(originalHtml.match(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g) || []))
-        .filter((u) => u.length > 24000);
+        .filter((u) => u.length > minLen);
     if (uris.length === 0) return originalHtml;
 
     const stepCache = new Map<string, string>();
@@ -2331,10 +2310,11 @@ export async function exportLogAsText(options: LogExportOptions, mode: 'copy' | 
 
 export async function exportLogAsHtml(
     options: LogExportOptions,
-    mode: 'copy' | 'save'
+    mode: 'copy' | 'save',
+    precomputedPreview?: HtmlPreviewResult | null
 ): Promise<{ charCount: number; sizeKb: number; imageCount: number }> {
     const base = sanitizeFileName(options.char?.name || options.chatName || 'risu_log');
-    const preview = await buildHtmlLogPreview(options);
+    const preview = precomputedPreview ?? (await buildHtmlLogPreview(options));
     if (!preview.inlineHtml) throw new Error('추출할 메시지 내용이 없습니다.');
 
     if (mode === 'save') {
@@ -2355,12 +2335,12 @@ export async function exportLogAsHtml(
     //    directly from the original high-res images (never multi-generation JPEG, never blurry 180px)
     if (!res.ok && (res.reason === 'too_large' || res.reason === 'truncated')) {
         const gentleSteps = [
-            { maxWidth: 800, quality: 0.78 },
-            { maxWidth: 720, quality: 0.74 },
-            { maxWidth: 640, quality: 0.70 },
-            { maxWidth: 560, quality: 0.65 },
-            { maxWidth: 480, quality: 0.60 },
-            { maxWidth: 420, quality: 0.56 },
+            { maxWidth: 800, quality: 0.78, minUriLength: 24000 },
+            { maxWidth: 720, quality: 0.74, minUriLength: 20000 },
+            { maxWidth: 640, quality: 0.70, minUriLength: 16000 },
+            { maxWidth: 560, quality: 0.65, minUriLength: 12000 },
+            { maxWidth: 480, quality: 0.60, minUriLength: 8000 },
+            { maxWidth: 420, quality: 0.56, minUriLength: 4000 },
         ];
         for (let i = 0; i < gentleSteps.length; i++) {
             const step = gentleSteps[i];
@@ -2490,7 +2470,13 @@ export async function exportLogAsPng(
             cacheBust: false,
             skipFonts: true,
         });
-        const pngBytes = await canvasToPngBytes(canvas);
+        let pngBytes: Uint8Array;
+        try {
+            pngBytes = await canvasToPngBytes(canvas);
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
 
         if (mode === 'copy') {
             const plugin = getRisuNativePlugin();

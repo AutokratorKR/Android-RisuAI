@@ -7,7 +7,7 @@ import { v4 } from "uuid"
 import { convertExternalLorebook } from "./lorebook.svelte"
 import { compressImage } from '../media'
 import { decodeRPack, encodeRPack } from "../rpack/rpack_js"
-import { DBState, HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer, selIdState } from "../stores.svelte"
+import { DBState, HideIconStore, moduleBackgroundEmbedding, ReloadChatPointer, ReloadGUIPointer, selIdState } from "../stores.svelte"
 import {get} from "svelte/store"
 import { convertCharacterToModule, convertModuleToCharacter } from "../interchangeability"
 import { exportCharacterCard, importCharacterProcess } from "../characterCards"
@@ -383,6 +383,9 @@ async function importSingleModuleFile(f: File): Promise<{ ok: boolean, name?: st
     if(lowerName.endsWith('.risum')){
         try {
             const module = await readModule(f)
+            if(!module){
+                return { ok: false, skipped: true }
+            }
             DBState.db.modules.push(module)
             return { ok: true, name: module.name || f.name }
         } catch (error) {
@@ -776,11 +779,15 @@ export function moduleUpdate(){
     }
     HideIconStore.set(getCurrentCharacter()?.hideChatIcon || moduleHideIcon)
 
+    if(charChanged){
+        ReloadChatPointer.set({})
+    }
+
     if(lastModuleIds !== ids){
         lastModuleIds = ids
         // Only trigger global GUI reload + script cache wipe when modules change on the SAME character
         // (e.g., user toggled a module). Switching characters already mounts fresh Chat/BackgroundDom
-        // views, and processScriptCache keys already include active script hashes!
+        // views, and processScriptCache keys already include charId + active script hashes!
         if(!charChanged){
             ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
         }

@@ -103,6 +103,9 @@ public final class AssetRangeHelper {
         private long remaining;
 
         public BoundedFileInputStream(File file, long start, long length) throws IOException {
+            if (start < 0) {
+                throw new IllegalArgumentException("Negative start offset: " + start);
+            }
             this.raf = new RandomAccessFile(file, "r");
             try {
                 if (start > 0) {
@@ -125,11 +128,26 @@ public final class AssetRangeHelper {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) return 0;
             if (remaining <= 0) return -1;
             int toRead = (int) Math.min(len, remaining);
             int n = raf.read(b, off, toRead);
             if (n > 0) remaining -= n;
             return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (n <= 0 || remaining <= 0) return 0L;
+            long toSkip = Math.min(n, remaining);
+            long cur = raf.getFilePointer();
+            long fileLen = raf.length();
+            long maxSkip = Math.max(0L, Math.min(toSkip, fileLen - cur));
+            if (maxSkip > 0) {
+                raf.seek(cur + maxSkip);
+                remaining -= maxSkip;
+            }
+            return maxSkip;
         }
 
         @Override

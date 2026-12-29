@@ -277,7 +277,10 @@ export class RisuSaveEncoder {
             name: 'pluginStorage'
         });
         const context = this.makeCharacterContext(data);
-        for( const character of data.characters ?? []) {
+        // Snapshot character array references so yields during startup static compression
+        // cannot skip characters if the live reactive array is reordered.
+        const charactersSnapshot = [...(data.characters ?? [])];
+        for( const character of charactersSnapshot) {
             await this.encodeCharacter(character, context, 'all', skipRemoteSavingOnCharacters, staticCompression);
             if(this.compressStaticBlocks){
                 await new Promise<void>((r) => setTimeout(r, 0));

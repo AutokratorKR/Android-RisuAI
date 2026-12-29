@@ -1,6 +1,7 @@
 import { asBuffer } from 'src/ts/util';
-import { getChatVar, getChatVarRevision, getGlobalChatVar, setChatVar } from "../parser/chatVar.svelte";
+import { bumpChatVarRevision, getChatVar, getChatVarRevision, getGlobalChatVar, setChatVar } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
+import { BoundedTwoLevelLruCache } from "../util/boundedLruCache";
 import { LuaEngine, LuaFactory } from "wasmoon";
 import wasmoonWasmUrl from "wasmoon/dist/glue.wasm?url";
 import { getCurrentCharacter, getCurrentChat, getDatabase, type Chat, type character, type groupChat, type Message, type triggerscript } from "../storage/database.svelte";
@@ -46,11 +47,11 @@ interface LuaScriptingEngineState extends BasicScriptingEngineState {
 type ScriptingEngineState = LuaScriptingEngineState;
 
 // Each wasmoon LuaEngine allocates its own native WebAssembly linear memory (several MB each).
-// Keep at most 3 engines warm on Android to prevent WASM native OOM when switching across many Lua bots/modules.
-const MAX_CACHED_LUA_ENGINES = isCapacitor ? 3 : 12
+// Keep up to 6 engines warm on Android (enough for a single bot's full lifecycle across editInput/
+// editRequest/editOutput/editDisplay/input/output without self-thrashing, while capping WASM RAM).
+const MAX_CACHED_LUA_ENGINES = isCapacitor ? 6 : 12
 let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
-let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
 
 const LUA_CODE_HASH_CACHE_MAX = isCapacitor ? 16 : 32
 const luaCodeHashCache = new Map<string, string>()
@@ -80,25 +81,20 @@ function hashLuaScriptKey(mode: string, code: string): string {
     return `${mode}\0${hashLuaCodeOnly(code)}`
 }
 
-// Pure editDisplay output cache: eliminates 30+ redundant serialized WASM Lua executions
-// when switching back to a heavy Lua bot while preserving 100% live reactivity when any
-// chat variable, message, or trigger changes (and never caching calls that mutate vars).
+// Pure editDisplay output cache: eliminates redundant serialized WASM Lua executions
+// while preserving live reactivity when chat vars, messages, reload pointers, or user name change.
 type LuaDisplayCacheEntry = {
     res: string
     lastMsgRef: string | undefined
 }
-const LUA_DISPLAY_CACHE_MAX_ENTRIES = isCapacitor ? 100 : 300
-const LUA_DISPLAY_CACHE_MAX_CHARS = isCapacitor ? 3 * 1024 * 1024 : 16 * 1024 * 1024
-let luaDisplayCache = new Map<string, Map<string, LuaDisplayCacheEntry>>()
-let luaDisplayCacheOrder: [string, string, number][] = []
-let luaDisplayCacheCount = 0
-let luaDisplayCacheChars = 0
+const luaDisplayCache = new BoundedTwoLevelLruCache<LuaDisplayCacheEntry>(
+    isCapacitor ? 100 : 300,
+    (isCapacitor ? 3 : 16) * 1024 * 1024,
+    (entry) => entry.res.length
+)
 
 export function resetLuaDisplayCache() {
-    luaDisplayCache = new Map()
-    luaDisplayCacheOrder = []
-    luaDisplayCacheCount = 0
-    luaDisplayCacheChars = 0
+    luaDisplayCache.clear()
 }
 
 /**
@@ -107,14 +103,14 @@ export function resetLuaDisplayCache() {
 export function trimLuaMemory(aggressive: boolean = false) {
     resetLuaDisplayCache()
     luaCodeHashCache.clear()
-    const keepCount = aggressive ? 0 : 1
+    const keepCount = aggressive ? 0 : 2
     while (ScriptingEngines.size > keepCount) {
         const oldestKey = ScriptingEngines.keys().next().value
         if (oldestKey === undefined) break
         const evicted = ScriptingEngines.get(oldestKey)
         ScriptingEngines.delete(oldestKey)
         if (evicted) {
-            void evicted.mutex.runExclusive(() => {
+            void evicted.mutex.runExclusive(async () => {
                 try {
                     evicted.engine?.global.close()
                 } catch {}
@@ -126,43 +122,13 @@ export function trimLuaMemory(aggressive: boolean = false) {
 }
 
 function getLuaDisplayCache(bucket: string, input: string, lastMsgRef: string | undefined): string | undefined {
-    const inner = luaDisplayCache.get(bucket)
-    if (!inner) return undefined
-    const entry = inner.get(input)
+    const entry = luaDisplayCache.get(bucket, input)
     if (!entry || entry.lastMsgRef !== lastMsgRef) return undefined
     return entry.res
 }
 
 function setLuaDisplayCache(bucket: string, input: string, res: string, lastMsgRef: string | undefined) {
-    if (res.length > LUA_DISPLAY_CACHE_MAX_CHARS / 2) return
-    let inner = luaDisplayCache.get(bucket)
-    if (!inner) {
-        inner = new Map<string, LuaDisplayCacheEntry>()
-        luaDisplayCache.set(bucket, inner)
-    }
-    const prev = inner.get(input)
-    if (prev !== undefined) {
-        luaDisplayCacheChars -= prev.res.length
-        luaDisplayCacheCount--
-    }
-    inner.set(input, { res, lastMsgRef })
-    luaDisplayCacheChars += res.length
-    luaDisplayCacheCount++
-    luaDisplayCacheOrder.push([bucket, input, res.length])
-    while (luaDisplayCacheCount > LUA_DISPLAY_CACHE_MAX_ENTRIES || luaDisplayCacheChars > LUA_DISPLAY_CACHE_MAX_CHARS) {
-        const oldest = luaDisplayCacheOrder.shift()
-        if (!oldest) break
-        const [ob, ok, olen] = oldest
-        const oInner = luaDisplayCache.get(ob)
-        if (!oInner) continue
-        const cur = oInner.get(ok)
-        if (cur !== undefined && cur.res.length === olen) {
-            oInner.delete(ok)
-            luaDisplayCacheChars -= cur.res.length
-            luaDisplayCacheCount--
-            if (oInner.size === 0) luaDisplayCache.delete(ob)
-        }
-    }
+    luaDisplayCache.set(bucket, input, { res, lastMsgRef })
 }
 
 export async function runScripted(code:string, arg:{
@@ -197,9 +163,26 @@ export async function runScripted(code:string, arg:{
         const msgLen = msgs?.length ?? 0
         const lastMsg = msgLen > 0 ? msgs[msgLen - 1] : undefined
         lastMsgRef = lastMsg?.data
+        const metaIndex = typeof (meta as { index?: unknown })?.index === 'number'
+            ? (meta as { index: number }).index
+            : -1
         let reloadPtr = 0
+        let chatReloadPtr = 0
         try { reloadPtr = get(ReloadGUIPointer) ?? 0 } catch {}
-        displayCacheBucket = `${char?.chaId ?? ''}|${chat?.id ?? ''}|${msgLen}|${lastMsg?.role ?? ''}|${getChatVarRevision()}|${reloadPtr}|${hashLuaCodeOnly(code)}|${JSON.stringify(meta)}`
+        try {
+            if (metaIndex >= 0) {
+                chatReloadPtr = get(ReloadChatPointer)?.[metaIndex] ?? 0
+            }
+        } catch {}
+        // Lightweight chat-wide length checksum catches edits to earlier messages (i < msgLen - 1)
+        let msgSum = 0
+        if (msgs) {
+            for (let i = 0; i < msgLen; i++) {
+                const m = msgs[i]
+                msgSum = (Math.imul(msgSum, 31) + (m?.data?.length ?? 0) + (m?.role === 'user' ? 1 : 2)) | 0
+            }
+        }
+        displayCacheBucket = `${char?.chaId ?? ''}|${chat?.id ?? ''}|${msgLen}|${msgSum}|${lastMsg?.role ?? ''}|${getChatVarRevision()}|${reloadPtr}|${chatReloadPtr}|${getUserName()}|${hashLuaCodeOnly(code)}|${JSON.stringify(meta)}`
         const cachedRes = getLuaDisplayCache(displayCacheBucket, data as string, lastMsgRef)
         if (cachedRes !== undefined) {
             return { stopSending: false, chat, res: cachedRes }
@@ -413,6 +396,8 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('cbs', (value) => {
+                // CBS expressions may read/write vars, call random/time, etc. — never cache editDisplay result
+                ScriptingEngineState.displayMutated = true
                 return risuChatParser(value, { chara: getCurrentCharacter() })
             })
             
@@ -440,6 +425,7 @@ export async function runScripted(code:string, arg:{
                     original.data = data
                     return original
                 })
+                bumpChatVarRevision()
             })
 
             declareAPI('logMain', (value:string) => {
@@ -450,6 +436,7 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
+                bumpChatVarRevision()
                 ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
             })
 
@@ -457,6 +444,7 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
+                bumpChatVarRevision()
                 ReloadChatPointer.update((v) => {
                     v[index] = (v[index] ?? 0) + 1
                     return v
@@ -1308,8 +1296,7 @@ export async function runScripted(code:string, arg:{
 }
 
 async function makeLuaFactory(){
-    const useBundledWasm = typeof window !== 'undefined' && Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.())
-    const _luaFactory = new LuaFactory(useBundledWasm ? wasmoonWasmUrl : undefined)
+    const _luaFactory = new LuaFactory(isCapacitor ? wasmoonWasmUrl : undefined)
     async function mountFile(name:string){
         let code = ''
         for(let i = 0; i < 3; i++){
@@ -1361,43 +1348,30 @@ async function getOrCreateEngineState(
         ScriptingEngines.set(cacheKey, engineState);
         return engineState;
     }
-    
-    let pendingCreation = pendingEngineCreations.get(cacheKey);
-    if (pendingCreation) {
-        return pendingCreation;
-    }
-    
-    const creationPromise = (() => {
-        const engineState: ScriptingEngineState = {
-            mutex: new Mutex(),
-            type: type,
-        };
-        ScriptingEngines.set(cacheKey, engineState);
 
-        while (ScriptingEngines.size > MAX_CACHED_LUA_ENGINES) {
-            const oldestKey = ScriptingEngines.keys().next().value;
-            if (oldestKey === undefined || oldestKey === cacheKey) break;
-            const evicted = ScriptingEngines.get(oldestKey);
-            ScriptingEngines.delete(oldestKey);
-            if (evicted) {
-                void evicted.mutex.runExclusive(() => {
-                    try {
-                        evicted.engine?.global.close();
-                    } catch {}
-                    evicted.engine = undefined;
-                    evicted.code = undefined;
-                });
-            }
+    const created: ScriptingEngineState = {
+        mutex: new Mutex(),
+        type: type,
+    };
+    ScriptingEngines.set(cacheKey, created);
+
+    while (ScriptingEngines.size > MAX_CACHED_LUA_ENGINES) {
+        const oldestKey = ScriptingEngines.keys().next().value;
+        if (oldestKey === undefined || oldestKey === cacheKey) break;
+        const evicted = ScriptingEngines.get(oldestKey);
+        ScriptingEngines.delete(oldestKey);
+        if (evicted) {
+            void evicted.mutex.runExclusive(async () => {
+                try {
+                    evicted.engine?.global.close();
+                } catch {}
+                evicted.engine = undefined;
+                evicted.code = undefined;
+            });
         }
+    }
 
-        pendingEngineCreations.delete(cacheKey);
-
-        return Promise.resolve(engineState);
-    })();
-    
-    pendingEngineCreations.set(cacheKey, creationPromise);
-    
-    return creationPromise;
+    return created;
 }
 
 function luaCodeWrapper(code:string){

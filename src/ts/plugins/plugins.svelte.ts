@@ -4,7 +4,8 @@ import { getCurrentCharacter, getDatabase, setDatabase, setDatabaseLite } from "
 import { alertConfirm, alertError, alertPluginConfirm } from "../alert";
 import { selectSingleFile, sleep } from "../util";
 import type { OpenAIChat } from "../process/index.svelte";
-import { fetchNative, globalFetch, markDbChanged, readImage, saveAsset, toGetter } from "../globalApi.svelte";
+import { fetchNative, globalFetch, markCharactersForSave, markDbChanged, readImage, saveAsset, toGetter } from "../globalApi.svelte";
+import { bumpChatVarRevision } from "../parser/chatVar.svelte";
 import { isCapacitor } from "../platform";
 import { DBState, hotReloading, pluginAlertModalStore, selectedCharID } from "../stores.svelte";
 import type { ScriptMode } from "../process/scripts";
@@ -532,7 +533,12 @@ export const getV2PluginAPIs = () => {
             const charid = get(selectedCharID)
             db.characters[charid] = char
             setDatabaseLite(db)
-            markDbChanged(char?.chaId)
+            if (char?.chaId) {
+                markCharactersForSave([char.chaId])
+            } else {
+                markDbChanged()
+            }
+            bumpChatVarRevision()
         },
         addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string, noRetry?: boolean }>, options?: PluginV2ProviderOptions) => {
             let provs = get(customProviderStore)
@@ -782,7 +788,15 @@ export const getV2PluginAPIs = () => {
                 }
             }
             DBState.db = db;
-            markDbChanged(undefined, { fullReload: Array.isArray(newDb?.characters) });
+            markDbChanged(undefined, {
+                fullReload: Array.isArray(newDb?.characters),
+                botPreset: 'botPresets' in newDb || 'botPresetsId' in newDb,
+                modules: 'modules' in newDb,
+                loadouts: 'loadouts' in newDb,
+                plugins: 'plugins' in newDb,
+                pluginCustomStorage: 'pluginCustomStorage' in newDb,
+            });
+            bumpChatVarRevision();
         },
         setDatabase: async (newDb: any) => {
             const db = getDatabase();
@@ -815,7 +829,15 @@ export const getV2PluginAPIs = () => {
                 }
             }
             setDatabase(db);
-            markDbChanged(undefined, { fullReload: Array.isArray(newDb?.characters) });
+            markDbChanged(undefined, {
+                fullReload: Array.isArray(newDb?.characters),
+                botPreset: 'botPresets' in newDb || 'botPresetsId' in newDb,
+                modules: 'modules' in newDb,
+                loadouts: 'loadouts' in newDb,
+                plugins: 'plugins' in newDb,
+                pluginCustomStorage: 'pluginCustomStorage' in newDb,
+            });
+            bumpChatVarRevision();
         },
         SafeFunction: new Proxy(Function, {
             construct(target, args) {

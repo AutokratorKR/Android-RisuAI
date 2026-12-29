@@ -54,8 +54,13 @@ export function longPressSortable(node: HTMLElement, params: LongPressSortablePa
     let sortable: Sortable | null = null;
     let current = params;
     let startNextNode: Node | null = null;
+    let isDragging = false;
 
     const destroySortable = () => {
+        if (isDragging) {
+            isDragging = false;
+            current.onDragStateChange?.(false);
+        }
         if (sortable) {
             try {
                 sortable.destroy();
@@ -88,6 +93,7 @@ export function longPressSortable(node: HTMLElement, params: LongPressSortablePa
             fallbackClass: 'risu-reorder-fallback',
             onStart: (evt) => {
                 startNextNode = evt.item.nextSibling;
+                isDragging = true;
                 current.onDragStateChange?.(true);
                 try {
                     navigator.vibrate?.(15);
@@ -95,6 +101,7 @@ export function longPressSortable(node: HTMLElement, params: LongPressSortablePa
             },
             onEnd: (evt) => {
                 lastDragEndedAt = Date.now();
+                isDragging = false;
                 current.onDragStateChange?.(false);
 
                 // Reset any in-flight SortableJS inline transforms and restore DOM order

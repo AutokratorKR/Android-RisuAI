@@ -123,11 +123,12 @@
                     popUpEditorStore.open = true
 
                     //lazy wait
-                    while(popUpEditorStore.open){
+                    while(!destroyed && popUpEditorStore.open){
                         await sleep(100)
                     }
+                    if (destroyed) return
 
-                    localValue = popUpEditorStore.value
+                    applyProgrammaticValue(popUpEditorStore.value)
                     flushLocalValue(true)
                 }
             }}
@@ -141,12 +142,25 @@
                     popUpEditorStore.language = popupLanguage
                     popUpEditorStore.open = true
 
+                    if (popupCheckInterval) {
+                        clearInterval(popupCheckInterval)
+                    }
                     //lazy wait
-                    const checkInterval = setInterval(() => {
+                    popupCheckInterval = setInterval(() => {
+                        if(destroyed){
+                            if (popupCheckInterval) {
+                                clearInterval(popupCheckInterval)
+                                popupCheckInterval = null
+                            }
+                            return
+                        }
                         if(!popUpEditorStore.open){
-                            localValue = popUpEditorStore.value
+                            if (popupCheckInterval) {
+                                clearInterval(popupCheckInterval)
+                                popupCheckInterval = null
+                            }
+                            applyProgrammaticValue(popUpEditorStore.value)
                             flushLocalValue(true)
-                            clearInterval(checkInterval)
                         }
                     }, 100)
                 }
@@ -250,6 +264,7 @@
 <script lang="ts">
     import { CheckIcon, CopyIcon, EraserIcon, Maximize2Icon } from '@lucide/svelte';
     import { alertConfirm } from 'src/ts/alert';
+    import { copyTextToClipboard } from 'src/ts/gui/clipboard';
     import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
     import { textAreaSize, textAreaTextSize } from 'src/ts/gui/guisize'
     import { highlighter, getNewHighlightId, removeHighlight, AllCBS } from 'src/ts/gui/highlight'
@@ -303,6 +318,8 @@
     let copied = $state(false);
     let copyTimer: ReturnType<typeof setTimeout> | null = null;
     let commitTimer: ReturnType<typeof setTimeout> | null = null;
+    let popupCheckInterval: ReturnType<typeof setInterval> | null = null;
+    let destroyed = false;
     // Unproxied local draft keeps typing/pasting/backspacing on 100KB–350KB regex OUT fields at 60 FPS
     // without triggering reactive DBState deep-snapshots on every keystroke.
     // svelte-ignore state_referenced_locally
@@ -313,6 +330,23 @@
 
     let useNativeTextarea = $derived(!highlight || $disableHighlight || (localValue?.length ?? 0) > HIGHLIGHT_MAX_CHARS);
     let enableSpellcheck = $derived(!highlight && popupLanguage === 'markdown' && (localValue?.length ?? 0) <= 6000);
+
+    function applyProgrammaticValue(nextValue: string) {
+        if (commitTimer) {
+            clearTimeout(commitTimer);
+            commitTimer = null;
+        }
+        const safe = nextValue ?? '';
+        localValue = safe;
+        lastCommittedValue = safe;
+        value = safe;
+        if (textareaDom && textareaDom.value !== safe) {
+            textareaDom.value = safe;
+        }
+        if (inputDom && inputDom.textContent !== safe) {
+            inputDom.textContent = safe;
+        }
+    }
 
     function flushLocalValue(fireOnInput: boolean) {
         if (commitTimer) {
@@ -370,27 +404,15 @@
         e.stopPropagation();
         flushLocalValue(false);
         const text = localValue ?? '';
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text);
-            } else {
-                const ta = document.createElement('textarea');
-                ta.value = text;
-                ta.style.position = 'fixed';
-                ta.style.opacity = '0';
-                document.body.appendChild(ta);
-                ta.focus();
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            }
+        const res = await copyTextToClipboard(text, editorTitle || placeholder || 'RisuAI');
+        if (res.ok && !destroyed) {
             copied = true;
             if (copyTimer) clearTimeout(copyTimer);
             copyTimer = setTimeout(() => {
                 copied = false;
                 copyTimer = null;
             }, 1500);
-        } catch {}
+        }
     }
 
     async function clearFieldValue(e: MouseEvent) {
@@ -398,10 +420,8 @@
         e.stopPropagation();
         if (!localValue) return;
         const ok = await alertConfirm('이 입력란의 내용을 모두 지울까요?');
-        if (!ok) return;
-        localValue = '';
-        lastCommittedValue = '';
-        value = '';
+        if (!ok || destroyed) return;
+        applyProgrammaticValue('');
         notifyTextChanged();
     }
 
@@ -414,9 +434,8 @@
             value: localValue ?? '',
             language: popupLanguage,
             onApply: (nextValue: string) => {
-                localValue = nextValue;
-                lastCommittedValue = nextValue;
-                value = nextValue;
+                if (destroyed) return;
+                applyProgrammaticValue(nextValue);
                 notifyTextChanged();
             }
         });
@@ -535,10 +554,15 @@
     })
 
     onDestroy(() => {
+        destroyed = true
         document.removeEventListener('visibilitychange', onVisibilityFlush)
         flushLocalValue(false)
         if (highlightTimer) clearTimeout(highlightTimer)
         if (copyTimer) clearTimeout(copyTimer)
+        if (popupCheckInterval) {
+            clearInterval(popupCheckInterval)
+            popupCheckInterval = null
+        }
         removeHighlight(highlightId)
     })
 
@@ -616,6 +640,12 @@
             }
             localValue = external
             lastCommittedValue = external
+            if (textareaDom && textareaDom.value !== external) {
+                textareaDom.value = external
+            }
+            if (inputDom && inputDom.textContent !== external) {
+                inputDom.textContent = external
+            }
         }
     });
 

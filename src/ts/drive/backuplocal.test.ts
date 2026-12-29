@@ -17,6 +17,7 @@ vi.mock('../alert', () => ({
 vi.mock('../globalApi.svelte', () => ({
     forageStorage: { setItem: vi.fn(), isAccount: false },
     requiresFullEncoderReload: { state: false },
+    setSaveDbPaused: vi.fn(),
 }))
 vi.mock('../storage/risuSave', () => ({ decodeRisuSave: vi.fn() }))
 vi.mock('../storage/saveKV', () => ({ saveKV: { load: vi.fn() } }))

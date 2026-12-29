@@ -1,5 +1,6 @@
 <script lang="ts">
 
+    import { onDestroy } from "svelte";
     import Check from "src/lib/UI/GUI/CheckInput.svelte";
     import { language } from "src/lang";
     import Help from "src/lib/Others/Help.svelte";
@@ -83,11 +84,31 @@
 
     let { goPromptTemplate = () => {} }: Props = $props();
 
+    let tokenizeTimer: ReturnType<typeof setTimeout> | null = null
     async function loadTokenize(){
         tokens.mainPrompt = await tokenizeAccurate(DBState.db.mainPrompt, true)
         tokens.jailbreak = await tokenizeAccurate(DBState.db.jailbreak, true)
         tokens.globalNote = await tokenizeAccurate(DBState.db.globalNote, true)
     }
+
+    $effect(() => {
+        if (submenu !== 0 || DBState.db.promptTemplate) return
+        void DBState.db.mainPrompt
+        void DBState.db.jailbreak
+        void DBState.db.globalNote
+        if (tokenizeTimer) clearTimeout(tokenizeTimer)
+        tokenizeTimer = setTimeout(() => {
+            tokenizeTimer = null
+            void loadTokenize()
+        }, 400)
+    })
+
+    onDestroy(() => {
+        if (tokenizeTimer) {
+            clearTimeout(tokenizeTimer)
+            tokenizeTimer = null
+        }
+    })
 
     $effect.pre(() => {
         if(DBState.db.aiModel === 'textgen_webui' || DBState.db.subModel === 'mancer'){
@@ -116,7 +137,6 @@
 
     let usesOllamaLocal = $derived(DBState.db.aiModel === 'ollama-hosted' || DBState.db.subModel === 'ollama-hosted')
     let usesOllamaCloud = $derived(DBState.db.aiModel === 'ollama-cloud' || DBState.db.subModel === 'ollama-cloud')
-    let ollamaRefreshKey = $state(0)
 </script>
 <h2 class="mb-2 text-2xl font-bold mt-2">{language.chatBot}</h2>
 
@@ -545,13 +565,20 @@
                 const img = new Image()
                 //@ts-expect-error Uint8Array buffer type (ArrayBufferLike) is incompatible with BlobPart's ArrayBuffer
                 const blob = new Blob([sel.data], {type: "image/png"})
-                img.src = URL.createObjectURL(blob)
-                await img.decode()
-                canvas.width = 48
-                canvas.height = 48
-                ctx.drawImage(img, 0, 0, 48, 48)
-                const data = canvas.toDataURL('image/jpeg', 0.7)
-                DBState.db.botPresets[DBState.db.botPresetsId].image = data
+                const objUrl = URL.createObjectURL(blob)
+                try {
+                    img.src = objUrl
+                    await img.decode()
+                    canvas.width = 48
+                    canvas.height = 48
+                    ctx?.drawImage(img, 0, 0, 48, 48)
+                    const data = canvas.toDataURL('image/jpeg', 0.7)
+                    DBState.db.botPresets[DBState.db.botPresetsId].image = data
+                } finally {
+                    URL.revokeObjectURL(objUrl)
+                    canvas.width = 0
+                    canvas.height = 0
+                }
             }}>
                 <UploadIcon />
             </button>

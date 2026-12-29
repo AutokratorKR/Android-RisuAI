@@ -200,6 +200,86 @@ public class AssetRangeAndLocalServerTest {
                 assertArrayEquals(body, store.get(k));
             }
         }
+
+        // 6. Concurrent Keep-Alive sockets must NOT stall behind an idle Keep-Alive socket (regression test for core=1 pool stall)
+        try (java.net.Socket idleSock = new java.net.Socket("127.0.0.1", port)) {
+            idleSock.setSoTimeout(5000);
+            OutputStream ios = idleSock.getOutputStream();
+            InputStream iis = idleSock.getInputStream();
+            String pingReq = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                + "\r\nX-Risu-Token: " + token + "\r\nConnection: keep-alive\r\n\r\n";
+            ios.write(pingReq.getBytes(StandardCharsets.US_ASCII));
+            ios.flush();
+            assertTrue(readResponseHeadAndBody(iis).startsWith("HTTP/1.1 200 "));
+
+            // While idleSock remains open and idle on the server, a 2nd concurrent socket must complete in < 2s (not 15s!)
+            long t0 = System.currentTimeMillis();
+            try (java.net.Socket secondSock = new java.net.Socket("127.0.0.1", port)) {
+                secondSock.setSoTimeout(3000);
+                OutputStream sos2 = secondSock.getOutputStream();
+                InputStream sis2 = secondSock.getInputStream();
+                String closePing = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nX-Risu-Token: " + token + "\r\nConnection: close\r\n\r\n";
+                sos2.write(closePing.getBytes(StandardCharsets.US_ASCII));
+                sos2.flush();
+                assertTrue(readResponseHeadAndBody(sis2).startsWith("HTTP/1.1 200 "));
+            }
+            long elapsed = System.currentTimeMillis() - t0;
+            assertTrue("Concurrent socket stalled for " + elapsed + "ms", elapsed < 2000L);
+        }
+
+        // 7. Chunked POST /kv-batch over Keep-Alive drains trailing 0\r\n\r\n cleanly so next request succeeds
+        try (java.net.Socket chunkSock = new java.net.Socket("127.0.0.1", port)) {
+            chunkSock.setSoTimeout(5000);
+            OutputStream cos = chunkSock.getOutputStream();
+            InputStream cis = chunkSock.getInputStream();
+            ByteArrayOutputStream cb = new ByteArrayOutputStream();
+            writeU32LE(cb, 1);
+            byte[] ck = "assets/chunked_ka.bin".getBytes(StandardCharsets.UTF_8);
+            byte[] cd = new byte[] { 42, 43, 44 };
+            writeU32LE(cb, ck.length); cb.write(ck);
+            writeU32LE(cb, cd.length); cb.write(cd);
+            byte[] chunkBody = cb.toByteArray();
+
+            String chunkReq = "POST /kv-batch HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                + "\r\nX-Risu-Token: " + token
+                + "\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                + Integer.toHexString(chunkBody.length) + "\r\n";
+            cos.write(chunkReq.getBytes(StandardCharsets.US_ASCII));
+            cos.write(chunkBody);
+            cos.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            cos.flush();
+            assertTrue(readResponseHeadAndBody(cis).startsWith("HTTP/1.1 200 "));
+            assertArrayEquals(cd, store.get("assets/chunked_ka.bin"));
+
+            // Second request on the SAME socket proves framing stayed aligned!
+            String followUp = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                + "\r\nX-Risu-Token: " + token + "\r\nConnection: close\r\n\r\n";
+            cos.write(followUp.getBytes(StandardCharsets.US_ASCII));
+            cos.flush();
+            assertTrue(readResponseHeadAndBody(cis).startsWith("HTTP/1.1 200 "));
+        }
+    }
+
+    @Test
+    public void originValidationAndCodecHelper_handleEdgeCases() {
+        assertEquals("https://localhost", RisuLocalStorageServer.resolveAllowedOrigin("https://localhost"));
+        assertEquals("http://localhost:5173", RisuLocalStorageServer.resolveAllowedOrigin("http://localhost:5173"));
+        assertEquals("capacitor://localhost", RisuLocalStorageServer.resolveAllowedOrigin("capacitor://localhost"));
+        // Reject spoofed userinfo / newline header injection
+        assertEquals("https://localhost", RisuLocalStorageServer.resolveAllowedOrigin("http://localhost:80@evil.com"));
+        assertEquals("https://localhost", RisuLocalStorageServer.resolveAllowedOrigin("http://localhost:80\nX-Evil: 1"));
+
+        // Surrogate-safe truncation must never leave a dangling high surrogate
+        String emojiStr = "ab\uD83D\uDE00cd"; // length 6, surrogate pair at indices 2,3
+        assertEquals("ab", RisuCodecAndMimeHelper.safeTruncateSurrogate(emojiStr, 3));
+        assertEquals("ab\uD83D\uDE00", RisuCodecAndMimeHelper.safeTruncateSurrogate(emojiStr, 4));
+
+        // Magic sniffing for FLAC and WebM
+        byte[] flacHead = new byte[] { 0x66, 0x4C, 0x61, 0x43, 0, 0, 0, 0, 0, 0, 0, 0 };
+        assertEquals("audio/flac", RisuCodecAndMimeHelper.detectMimeFromBytesAndName(flacHead, 12, "sound.bin"));
+        byte[] webmHead = new byte[] { 0x1A, 0x45, (byte) 0xDF, (byte) 0xA3, 0, 0, 0, 0, 0, 0, 0, 0 };
+        assertEquals("video/webm", RisuCodecAndMimeHelper.detectMimeFromBytesAndName(webmHead, 12, "clip.bin"));
     }
 
     private static String readResponseHeadAndBody(InputStream in) throws IOException {

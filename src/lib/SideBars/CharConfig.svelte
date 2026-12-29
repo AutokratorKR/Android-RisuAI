@@ -217,6 +217,7 @@
 
     function startAssetRowDrag(index: number, e: PointerEvent) {
         if (e.button !== 0 && e.pointerType === 'mouse') return
+        if (assetSearch.trim()) return
         const ch = DBState.db.characters[$selectedCharID]
         if (!ch || ch.type !== 'character' || !ch.additionalAssets || ch.additionalAssets.length <= 1) return
 
@@ -1058,6 +1059,7 @@
                                     <div class="flex flex-col items-stretch gap-1.5 w-full">
                                         <div class="flex items-center justify-between gap-2 w-full">
                                             <div class="flex items-center gap-1.5 min-w-0">
+                                                {#if !assetSearch.trim() && ((DBState.db.characters[$selectedCharID] as character).additionalAssets?.length ?? 0) > 1}
                                                 <button
                                                     type="button"
                                                     class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 cursor-grab active:cursor-grabbing shrink-0 select-none"
@@ -1069,6 +1071,7 @@
                                                 >
                                                     <GripVerticalIcon size={16} />
                                                 </button>
+                                                {/if}
                                                 {#if thumbSrc && DBState.db.useAdditionalAssetsPreview}
                                                     {#if ext === 'mp4'}
                                                     <!-- svelte-ignore a11y_media_has_caption -->

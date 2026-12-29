@@ -1,7 +1,7 @@
 import { BaseDirectory, readFile, readDir, writeFile } from "@tauri-apps/plugin-fs";
 import localforage from "localforage";
 import { alertError, alertNormal, alertStore, alertWait, alertMd, alertConfirm } from "../alert";
-import { LocalWriter, forageStorage, requiresFullEncoderReload } from "../globalApi.svelte";
+import { LocalWriter, forageStorage, requiresFullEncoderReload, setSaveDbPaused } from "../globalApi.svelte";
 import { isTauri } from "src/ts/platform"
 import { decodeRisuSave, encodeRisuSave } from "../storage/risuSave";
 import { saveKV } from "../storage/saveKV";
@@ -19,6 +19,38 @@ function getBasename(data:string){
     const splited = data.replace(baseNameRegex, '/').split('/')
     const lasts = splited[splited.length-1]
     return lasts
+}
+
+function formatSkippedAssetsSuffix(
+    missingAssets: string[],
+    assetMap: Map<string, { charName: string; assetName: string }>
+): string {
+    if (missingAssets.length === 0) return ''
+    const skippedItems = missingAssets.map((key) => {
+        const assetInfo = assetMap.get(key)
+        return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`
+    }).join(', ')
+    return `\n(Skipping... ${skippedItems})`
+}
+
+async function writeCapacitorBackupAssetBatches(
+    writer: LocalWriter,
+    assetKeys: string[],
+    assetMap: Map<string, { charName: string; assetName: string }>,
+    missingAssets: string[],
+    label: string
+) {
+    const BATCH_SIZE = 40
+    const total = assetKeys.length
+    for (let i = 0; i < total; i += BATCH_SIZE) {
+        const batch = assetKeys.slice(i, i + BATCH_SIZE)
+        const doneCount = Math.min(i + batch.length, total)
+        alertWait(`${label} (${doneCount} / ${total})${formatSkippedAssetsSuffix(missingAssets, assetMap)}`)
+        const res = await writer.writeBackupKeysBatch(batch)
+        if (res.missingKeys.length > 0) {
+            missingAssets.push(...res.missingKeys)
+        }
+    }
 }
 
 export async function SaveLocalBackup(){
@@ -79,127 +111,98 @@ export async function SaveLocalBackup(){
     }
     const missingAssets: string[] = []
 
-    if(isTauri){
-        const assets = await readDir('assets', {baseDir: BaseDirectory.AppData})
-        let i = 0;
-        for(let asset of assets){
-            i += 1;
-            let message = `Saving local Backup... (${i} / ${assets.length})`
-            if (missingAssets.length > 0) {
-                const skippedItems = missingAssets.map(key => {
-                    const assetInfo = assetMap.get(key);
-                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
-                }).join(', ');
-                message += `\n(Skipping... ${skippedItems})`;
-            }
-            alertWait(message)
+    try {
+        if(isTauri){
+            const assets = await readDir('assets', {baseDir: BaseDirectory.AppData})
+            let i = 0;
+            for(let asset of assets){
+                i += 1;
+                alertWait(`Saving local Backup... (${i} / ${assets.length})${formatSkippedAssetsSuffix(missingAssets, assetMap)}`)
 
-            const key = asset.name
-            if(!key || asset.isDirectory){
-                continue
-            }
-            const data = await readFile('assets/' + asset.name, {baseDir: BaseDirectory.AppData})
-            if (data) {
-                await writer.writeBackup(key, data)
-            } else {
-                missingAssets.push(key)
-            }
-        }
-    }
-    else if (!forageStorage.isAccount && forageStorage.isCapacitorSqlite && writer.canUseNativeBackupBatch()) {
-        // Ultra-fast zero-copy native Android backup export: streams all assets (including non-png) straight from native disk to MediaStore
-        const assetKeys = (await forageStorage.keysWithPrefix('assets/'))
-            .filter((k) => !!k && k.startsWith('assets/'))
-        const BATCH_SIZE = 40
-        const total = assetKeys.length
-        for (let i = 0; i < total; i += BATCH_SIZE) {
-            const batch = assetKeys.slice(i, i + BATCH_SIZE)
-            const doneCount = Math.min(i + batch.length, total)
-            let message = `Saving local Backup... (${doneCount} / ${total})`
-            if (missingAssets.length > 0) {
-                const skippedItems = missingAssets.map(key => {
-                    const assetInfo = assetMap.get(key);
-                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
-                }).join(', ');
-                message += `\n(Skipping... ${skippedItems})`;
-            }
-            alertWait(message)
-            const res = await writer.writeBackupKeysBatch(batch)
-            if (res.missingKeys.length > 0) {
-                missingAssets.push(...res.missingKeys)
-            }
-        }
-    }
-    else{
-        const keys = await forageStorage.keys()
-
-        for(let i=0;i<keys.length;i++){
-            const key = keys[i]
-            let message = `Saving local Backup... (${i + 1} / ${keys.length})`
-            if (missingAssets.length > 0) {
-                const skippedItems = missingAssets.map(key => {
-                    const assetInfo = assetMap.get(key);
-                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
-                }).join(', ');
-                message += `\n(Skipping... ${skippedItems})`;
-            }
-            alertWait(message)
-
-            if(!key || !key.startsWith('assets/')){
-                continue
-            }
-            let data: Uint8Array | undefined;
-            let isCached = false;
-            if(forageStorage.isAccount && key.startsWith('assets/')){
-                if(DBState.db.skipSavingAssetsOnWebSync){
+                const key = asset.name
+                if(!key || asset.isDirectory){
                     continue
                 }
-
-                const cached = await localforage.getItem(key) as ArrayBuffer;
-                if(cached) {
-                    isCached = true;
-                    data = new Uint8Array(cached);
+                const data = await readFile('assets/' + asset.name, {baseDir: BaseDirectory.AppData})
+                if (data) {
+                    await writer.writeBackup(key, data)
+                } else {
+                    missingAssets.push(key)
                 }
             }
-            
-            if (!data) {
-                data = await forageStorage.getItem(key) as unknown as Uint8Array
-            }
+        }
+        else if (!forageStorage.isAccount && forageStorage.isCapacitorSqlite && writer.canUseNativeBackupBatch()) {
+            // Ultra-fast zero-copy native Android backup export: streams all assets straight from native disk to MediaStore
+            const assetKeys = (await forageStorage.keysWithPrefix('assets/'))
+                .filter((k) => !!k && k.startsWith('assets/'))
+            await writeCapacitorBackupAssetBatches(writer, assetKeys, assetMap, missingAssets, 'Saving local Backup...')
+        }
+        else{
+            const keys = await forageStorage.keys()
 
-            if (data) {
-                await writer.writeBackup(key, data)
-            } else {
-                missingAssets.push(key)
-            }
-            if(forageStorage.isAccount && !isCached){
-                await sleep(1000)
+            for(let i=0;i<keys.length;i++){
+                const key = keys[i]
+                alertWait(`Saving local Backup... (${i + 1} / ${keys.length})${formatSkippedAssetsSuffix(missingAssets, assetMap)}`)
+
+                if(!key || !key.startsWith('assets/')){
+                    continue
+                }
+                let data: Uint8Array | undefined;
+                let isCached = false;
+                if(forageStorage.isAccount && key.startsWith('assets/')){
+                    if(DBState.db.skipSavingAssetsOnWebSync){
+                        continue
+                    }
+
+                    const cached = await localforage.getItem(key) as ArrayBuffer;
+                    if(cached) {
+                        isCached = true;
+                        data = new Uint8Array(cached);
+                    }
+                }
+                
+                if (!data) {
+                    data = await forageStorage.getItem(key) as unknown as Uint8Array
+                }
+
+                if (data) {
+                    await writer.writeBackup(key, data)
+                } else {
+                    missingAssets.push(key)
+                }
+                if(forageStorage.isAccount && !isCached){
+                    await sleep(1000)
+                }
             }
         }
+
+        for(let i=0;i<coldStoragePayloads.payloads.length;i++){
+            const payload = coldStoragePayloads.payloads[i]
+            let message = `Saving local Backup Cold data... (${i + 1} / ${coldStoragePayloads.payloads.length})`
+            alertWait(message)
+            await writer.writeBackup(payload.backupName, payload.encoded)
+        }
+
+        const dbWithoutAccount = { ...db, account: undefined }
+        let dbData = await encodeRisuSave(dbWithoutAccount, { compression: true, kv: saveKV })
+
+        const shouldEncryptBackup = location.origin.endsWith('risuai.xyz') && (forageStorage.isAccount || (db.encryptLocalBackup ?? true))
+        if(shouldEncryptBackup){
+            const time = Date.now()
+            const key = (await (await fetch(`https://sv.risuai.xyz/cryptokey?key=${time}`)).json()).key
+            const encrypted = await encryptBuffer(dbData, key)
+            await writer.writeBackup('encryption.risudat', new TextEncoder().encode(JSON.stringify({ time, type: 'account' })))
+            dbData = new Uint8Array(encrypted)
+        }
+
+        alertWait(`Saving local Backup... (Saving database)`) 
+
+        await writer.writeBackup('database.risudat', dbData)
+        await writer.close()
+    } catch (err) {
+        await writer.abort(err instanceof Error ? err.message : String(err))
+        throw err
     }
-
-    for(let i=0;i<coldStoragePayloads.payloads.length;i++){
-        const payload = coldStoragePayloads.payloads[i]
-        let message = `Saving local Backup Cold data... (${i + 1} / ${coldStoragePayloads.payloads.length})`
-        alertWait(message)
-        await writer.writeBackup(payload.backupName, payload.encoded)
-    }
-
-    const dbWithoutAccount = { ...db, account: undefined }
-    let dbData = await encodeRisuSave(dbWithoutAccount, { compression: true, kv: saveKV })
-
-    const shouldEncryptBackup = location.origin.endsWith('risuai.xyz') && (forageStorage.isAccount || (db.encryptLocalBackup ?? true))
-    if(shouldEncryptBackup){
-        const time = Date.now()
-        const key = (await (await fetch(`https://sv.risuai.xyz/cryptokey?key=${time}`)).json()).key
-        const encrypted = await encryptBuffer(dbData, key)
-        await writer.writeBackup('encryption.risudat', new TextEncoder().encode(JSON.stringify({ time, type: 'account' })))
-        dbData = new Uint8Array(encrypted)
-    }
-
-    alertWait(`Saving local Backup... (Saving database)`) 
-
-    await writer.writeBackup('database.risudat', dbData)
-    await writer.close()
 
     if (missingAssets.length > 0) {
         let message = 'Backup Successful, but the following assets were missing and skipped:\n\n'
@@ -352,25 +355,7 @@ export async function SavePartialLocalBackup(){
     }
     else if (!forageStorage.isAccount && forageStorage.isCapacitorSqlite && writer.canUseNativeBackupBatch()) {
         const assetKeys = Array.from(assetMap.keys()).filter((k) => !!k && k.startsWith('assets/'))
-        const BATCH_SIZE = 40
-        const total = assetKeys.length
-        for (let i = 0; i < total; i += BATCH_SIZE) {
-            const batch = assetKeys.slice(i, i + BATCH_SIZE)
-            const doneCount = Math.min(i + batch.length, total)
-            let message = `Saving partial local backup... (${doneCount} / ${total})`
-            if (missingAssets.length > 0) {
-                const skippedItems = missingAssets.map(key => {
-                    const assetInfo = assetMap.get(key);
-                    return assetInfo ? `'${assetInfo.assetName}' from ${assetInfo.charName}` : `'${key}'`;
-                }).join(', ');
-                message += `\n(Skipping... ${skippedItems})`;
-            }
-            alertWait(message)
-            const res = await writer.writeBackupKeysBatch(batch)
-            if (res.missingKeys.length > 0) {
-                missingAssets.push(...res.missingKeys)
-            }
-        }
+        await writeCapacitorBackupAssetBatches(writer, assetKeys, assetMap, missingAssets, 'Saving partial local backup...')
     }
     else{
         const assetKeys = Array.from(assetMap.keys())
@@ -416,20 +401,25 @@ export async function SavePartialLocalBackup(){
         }
     }
 
-    for(let i=0;i<coldStoragePayloads.payloads.length;i++){
-        const payload = coldStoragePayloads.payloads[i]
-        let message = `Saving partial local Backup Cold data... (${i + 1} / ${coldStoragePayloads.payloads.length})`
-        alertWait(message)
-        await writer.writeBackup(payload.backupName, payload.encoded)
+    try {
+        for(let i=0;i<coldStoragePayloads.payloads.length;i++){
+            const payload = coldStoragePayloads.payloads[i]
+            let message = `Saving partial local Backup Cold data... (${i + 1} / ${coldStoragePayloads.payloads.length})`
+            alertWait(message)
+            await writer.writeBackup(payload.backupName, payload.encoded)
+        }
+
+        const dbWithoutAccount = { ...db, account: undefined }
+        const dbData = await encodeRisuSave(dbWithoutAccount, { compression: true, kv: saveKV })
+
+        alertWait(`Saving partial local backup... (Saving database)`) 
+
+        await writer.writeBackup('database.risudat', dbData)
+        await writer.close()
+    } catch (err) {
+        await writer.abort(err instanceof Error ? err.message : String(err))
+        throw err
     }
-
-    const dbWithoutAccount = { ...db, account: undefined }
-    const dbData = await encodeRisuSave(dbWithoutAccount, { compression: true, kv: saveKV })
-
-    alertWait(`Saving partial local backup... (Saving database)`) 
-
-    await writer.writeBackup('database.risudat', dbData)
-    await writer.close()
 
     if (missingAssets.length > 0) {
         let message = 'Partial backup successful, but the following profile images were missing and skipped:\n\n'
@@ -483,8 +473,9 @@ export async function LoadLocalBackup(file: File){
             }
             let nextCap = Math.max(buf.length, 256 * 1024);
             while (nextCap < needed) {
-                nextCap = Math.min(nextCap * 2, needed + 512 * 1024);
-                if (nextCap < needed) nextCap = needed;
+                // True amortized O(N) doubling (capped at +16 MB per step for huge media assets)
+                const stepCap = nextCap < 16 * 1024 * 1024 ? nextCap * 2 : nextCap + 16 * 1024 * 1024;
+                nextCap = Math.max(needed, stepCap);
             }
             const next = new Uint8Array(nextCap);
             if (avail > 0) {
@@ -553,6 +544,9 @@ export async function LoadLocalBackup(file: File){
             const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
             while (bufStart + 4 <= bufEnd) {
                 const nameLength = view.getUint32(bufStart, true);
+                if (nameLength === 0 || nameLength > 4096) {
+                    throw new Error(`Invalid backup entry name length: ${nameLength}`);
+                }
 
                 if (bufStart + 4 + nameLength > bufEnd) {
                     break;
@@ -733,27 +727,38 @@ export async function LoadLocalBackup(file: File){
             return
         }
 
-        setDatabaseLite(dbData);
-        saveKV.load(kvData);
-        requiresFullEncoderReload.state = true;
-        if (isTauri) {
-            await writeFile('database/database.bin', db, { baseDir: BaseDirectory.AppData });
-            await relaunch();
-            alertStore.set({
-                type: "wait",
-                msg: "Success, Refreshing your app."
-            });
-        } else {
-            await forageStorage.setItem('database/database.bin', db);
-            location.search = '';
-            alertStore.set({
-                type: "wait",
-                msg: "Success, Refreshing your app."
-            });
+        // Pause background saveDb() and pagehide flush while atomically committing the restored database
+        // so saveKV.load()/setDatabaseLite() cannot trigger a competing write over database/database.bin.
+        setSaveDbPaused(true);
+        try {
+            requiresFullEncoderReload.state = true;
+            if (isTauri) {
+                await writeFile('database/database.bin', db, { baseDir: BaseDirectory.AppData });
+                setDatabaseLite(dbData);
+                saveKV.load(kvData);
+                await relaunch();
+                alertStore.set({
+                    type: "wait",
+                    msg: "Success, Refreshing your app."
+                });
+            } else {
+                await forageStorage.setItem('database/database.bin', db);
+                setDatabaseLite(dbData);
+                saveKV.load(kvData);
+                location.search = '';
+                alertStore.set({
+                    type: "wait",
+                    msg: "Success, Refreshing your app."
+                });
+            }
+        } catch (commitErr) {
+            setSaveDbPaused(false);
+            throw commitErr;
         }
 
         alertNormal('Success');
     } catch (error) {
+        setSaveDbPaused(false);
         console.error(error);
         alertError('Failed, Is file corrupted?')
     }

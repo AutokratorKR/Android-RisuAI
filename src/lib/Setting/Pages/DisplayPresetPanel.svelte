@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onMount } from 'svelte';
+    import { onDestroy, onMount } from 'svelte';
     import {
         CopyIcon,
         DownloadIcon,
@@ -15,7 +15,7 @@
     import { DBState, ReloadGUIPointer } from 'src/ts/stores.svelte';
     import { alertConfirm, alertError } from 'src/ts/alert';
     import { language } from 'src/lang';
-    import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
+    import { fullscreenEditorStore, openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
     import { updateTextThemeAndCSS } from 'src/ts/gui/colorscheme';
     import {
         addCssPreset,
@@ -53,9 +53,21 @@
         try { localStorage.setItem(THEME_ONLY_KEY, next ? '1' : '0'); } catch {}
     }
 
+    function handleKeydown(e: KeyboardEvent) {
+        if (e.key === 'Escape' && openModal !== 'none' && !fullscreenEditorStore.open) {
+            e.preventDefault();
+            openModal = 'none';
+        }
+    }
+
     onMount(() => {
         ensureThemePresetsInitialized();
         ensureCssPresetsInitialized();
+        window.addEventListener('keydown', handleKeydown);
+    });
+
+    onDestroy(() => {
+        window.removeEventListener('keydown', handleKeydown);
     });
 
     let activeThemeName = $derived(
@@ -212,7 +224,7 @@
                                 }
                                 const ok = await alertConfirm(`${language.removeConfirm}${preset.name}`);
                                 if (ok) {
-                                    deleteThemePreset(i);
+                                    deleteThemePreset(i, switchThemeOnly);
                                 }
                             }}
                         >
@@ -323,6 +335,9 @@
                                         DBState.db.cssPresets[targetIdx].css = nextCss;
                                         if (targetIdx === (DBState.db.cssPresetsId ?? 0)) {
                                             DBState.db.customCSS = nextCss;
+                                            if (Array.isArray(DBState.db.themePresets) && DBState.db.themePresets[DBState.db.themePresetsId ?? 0]) {
+                                                saveCurrentToActiveThemePreset();
+                                            }
                                             updateTextThemeAndCSS();
                                             $ReloadGUIPointer += 1;
                                         }

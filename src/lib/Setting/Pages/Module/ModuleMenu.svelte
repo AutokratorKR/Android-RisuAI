@@ -203,6 +203,7 @@
 
     function startAssetRowDrag(index: number, e: PointerEvent) {
         if (e.button !== 0 && e.pointerType === 'mouse') return
+        if (assetSearch.trim()) return
         if (!currentModule.assets || currentModule.assets.length <= 1) return
 
         const handleEl = e.currentTarget as HTMLElement
@@ -682,7 +683,7 @@
                             <div class="flex flex-col items-stretch gap-1.5 w-full">
                                 <div class="flex items-center justify-between gap-2 w-full">
                                     <div class="flex items-center gap-1.5 min-w-0">
-                                        {#if currentModule.assets.length > 1}
+                                        {#if !assetSearch.trim() && currentModule.assets.length > 1}
                                             <button
                                                 type="button"
                                                 class="p-1.5 rounded bg-darkbg/80 border border-darkborderc text-textcolor2 hover:text-blue-400 hover:border-blue-500 cursor-grab active:cursor-grabbing shrink-0 select-none"

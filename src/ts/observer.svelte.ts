@@ -1,21 +1,19 @@
-import { sleep } from "./util";
 import { globalFetch } from "./globalApi.svelte";
 
 let bgmElement:HTMLAudioElement|null = null;
-const observedNodes = new WeakSet<HTMLElement>();
+let bgmCurrentSrc = '';
+const observedCodeNodes = new WeakSet<HTMLElement>();
+const handledCtrlAttr = new WeakMap<HTMLElement, string>();
 
 function nodeObserve(node:HTMLElement){
-    if(observedNodes.has(node)){
-        return
-    }
     const hlLang = node.getAttribute('x-hl-lang');
     const ctrlName = node.getAttribute('risu-ctrl');
     if(!hlLang && !ctrlName){
         return
     }
-    observedNodes.add(node);
 
-    if(hlLang){
+    if(hlLang && !observedCodeNodes.has(node)){
+        observedCodeNodes.add(node);
         node.addEventListener('contextmenu', (e)=>{
             e.preventDefault()
 
@@ -32,7 +30,7 @@ function nodeObserve(node:HTMLElement){
             copyOption.textContent = 'Copy'
             copyOption.setAttribute('class', 'px-4 py-2 text-sm text-gray-300 hover:bg-gray-700 cursor-pointer')
             copyOption.addEventListener('click', ()=>{
-                navigator.clipboard.writeText(node.textContent)
+                navigator.clipboard.writeText(node.textContent ?? '')
                 menu.remove()
             })
 
@@ -63,23 +61,48 @@ function nodeObserve(node:HTMLElement){
         })
     }
 
-    if(ctrlName){
+    if(ctrlName && handledCtrlAttr.get(node) !== ctrlName){
         const split = ctrlName.split('___');
-
         switch(split[0]){
             case 'bgm':{
-                const volume = split[1] === 'auto' ? 0.5 : parseFloat(split[1]);
-                if(!bgmElement){
-                    bgmElement = new Audio(split[2]);
-                    bgmElement.volume = volume
-                    bgmElement.addEventListener('ended', ()=>{
-                        bgmElement.remove();
-                        bgmElement = null;
-                    })
-                    bgmElement.play();
+                const src = split[2] ?? '';
+                if (!src) {
+                    handledCtrlAttr.set(node, ctrlName);
+                    break;
                 }
+                const volume = split[1] === 'auto' ? 0.5 : parseFloat(split[1]);
+                const safeVol = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.5;
+                if (bgmElement && bgmCurrentSrc === src) {
+                    bgmElement.volume = safeVol;
+                    handledCtrlAttr.set(node, ctrlName);
+                    break;
+                }
+                if (bgmElement) {
+                    try {
+                        bgmElement.pause();
+                        bgmElement.remove();
+                    } catch {}
+                    bgmElement = null;
+                    bgmCurrentSrc = '';
+                }
+                const audio = new Audio(src);
+                audio.volume = safeVol;
+                bgmElement = audio;
+                bgmCurrentSrc = src;
+                handledCtrlAttr.set(node, ctrlName);
+                audio.addEventListener('ended', ()=>{
+                    audio.remove();
+                    if (bgmElement === audio) {
+                        bgmElement = null;
+                        bgmCurrentSrc = '';
+                    }
+                });
+                void audio.play().catch(() => {});
                 break
             }
+            default:
+                handledCtrlAttr.set(node, ctrlName);
+                break
         }
     }
 }
@@ -110,7 +133,14 @@ export async function startObserveDom(){
         observeSubtree(document.body);
         const observer = new MutationObserver((mutations) => {
             for (let i = 0; i < mutations.length; i++) {
-                const added = mutations[i].addedNodes;
+                const m = mutations[i];
+                if (m.type === 'attributes') {
+                    if (m.target instanceof HTMLElement) {
+                        nodeObserve(m.target);
+                    }
+                    continue;
+                }
+                const added = m.addedNodes;
                 for (let j = 0; j < added.length; j++) {
                     const node = added[j];
                     if (node instanceof HTMLElement) {
@@ -119,7 +149,12 @@ export async function startObserveDom(){
                 }
             }
         });
-        observer.observe(document.body, { childList: true, subtree: true });
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['x-hl-lang', 'risu-ctrl'],
+        });
     };
 
     if (document.body) {

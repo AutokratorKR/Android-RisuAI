@@ -345,11 +345,17 @@
         msgDisplay = risuChatParser(message, {chara: name, chatID: idx, rmVar: true, visualize: true, cbsConditions: getCbsCondition()})
     }
 
+    let statusMessageTimer: ReturnType<typeof setTimeout> | null = null
     const setStatusMessage = (message:string, timeout:number = 0)=>{
+        if (statusMessageTimer) {
+            clearTimeout(statusMessageTimer)
+            statusMessageTimer = null
+        }
         statusMessage = message
         if(timeout === 0) return
-        setTimeout(() => {
+        statusMessageTimer = setTimeout(() => {
             statusMessage = ''
+            statusMessageTimer = null
         }, timeout)
     }
 
@@ -419,6 +425,10 @@
 
     onDestroy(()=>{
         unsubscribers.forEach(u => u())
+        if (statusMessageTimer) {
+            clearTimeout(statusMessageTimer)
+            statusMessageTimer = null
+        }
         releaseEditScrollLock?.()
         releaseEditScrollLock = null
     })
@@ -446,9 +456,9 @@
         if (
             s.startsWith('https://') ||
             s.startsWith('http://') ||
-            s.startsWith('/api/asset/') ||
+            s.startsWith('blob:') ||
             s.startsWith('data:image/') ||
-            s.startsWith('/')
+            (s.startsWith('/') && !s.startsWith('//'))
         ) {
             return s
         }

@@ -22,11 +22,12 @@
     import { DBState, ReloadGUIPointer } from 'src/ts/stores.svelte';
     import type { character, groupChat, Message } from 'src/ts/storage/database.svelte';
     import { closeDynamicChatEditor, dynamicChatEditorStore } from 'src/ts/gui/dynamicChatEditorStore.svelte';
-    import { openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
-    import { openChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
+    import { fullscreenEditorStore, openFullscreenEditor } from 'src/ts/gui/fullscreenEditorStore.svelte';
+    import { chatLogExportStore, openChatLogExportModal } from 'src/ts/gui/chatLogExportStore.svelte';
     import { alertConfirm, alertNormal } from 'src/ts/alert';
     import { markDbChanged } from 'src/ts/globalApi.svelte';
     import type { LogExportMessageItem } from 'src/ts/gui/chatLogExporter';
+    import { replaceRegexMatchAt } from 'src/ts/gui/textReplace';
     import LineNumberTextArea, { type TextMatchRange } from './LineNumberTextArea.svelte';
 
     const FONT_SIZE_KEY = 'risu_dce_font_size';
@@ -127,9 +128,9 @@
         }, 2800);
     }
 
-    // Component refs for scrolling & focusing search hits
-    let cardEls = $state<Record<string, HTMLDivElement | null>>({});
-    let editorRefs = $state<Record<string, any>>({});
+    // Non-reactive component/DOM ref maps for scrolling & focusing search hits
+    const cardEls: Record<string, HTMLDivElement | null> = {};
+    const editorRefs: Record<string, any> = {};
     let searchInputEl: HTMLInputElement | null = $state(null);
 
     function adjustFontSize(delta: number) {
@@ -298,17 +299,22 @@
         if (!msg) return;
 
         pushUndoSnapshot();
-        const rawMatched = msg.data.slice(hit.start, hit.end);
-        let replacement = replaceQuery;
         if (useRegex) {
             try {
-                const singleRe = new RegExp(searchQuery, caseSensitive ? '' : 'i');
-                replacement = rawMatched.replace(singleRe, replaceQuery);
+                msg.data = replaceRegexMatchAt(
+                    msg.data,
+                    searchQuery,
+                    caseSensitive,
+                    hit.start,
+                    hit.end,
+                    replaceQuery
+                );
             } catch {
                 return;
             }
+        } else {
+            msg.data = msg.data.slice(0, hit.start) + replaceQuery + msg.data.slice(hit.end);
         }
-        msg.data = msg.data.slice(0, hit.start) + replacement + msg.data.slice(hit.end);
         dirty = true;
         showStatusToast(`#${hit.msgIndex + 1} 메시지에서 1건 바꿈`);
         tick().then(() => {
@@ -321,6 +327,7 @@
     function replaceAllMatches() {
         if (!searchQuery || globalSearchResult.all.length === 0) return;
         const totalCount = globalSearchResult.all.length;
+        const byUidCounts = globalSearchResult.byUid;
         pushUndoSnapshot();
 
         let replacedMsgs = 0;
@@ -333,20 +340,13 @@
 
             if (useRegex) {
                 try {
+                    const localHits = byUidCounts[msg.uid]?.length ?? 0;
+                    if (localHits === 0) continue;
                     const re = new RegExp(searchQuery, caseSensitive ? 'g' : 'gi');
-                    let localHits = 0;
-                    const nextText = text.replace(re, (...args) => {
-                        localHits++;
-                        // Support $1, $&, etc. via single-match replace
-                        const matchStr = args[0] as string;
-                        const singleRe = new RegExp(searchQuery, caseSensitive ? '' : 'i');
-                        return matchStr.replace(singleRe, replaceQuery);
-                    });
-                    if (localHits > 0) {
-                        msg.data = nextText;
-                        replacedMsgs++;
-                        replacedHits += localHits;
-                    }
+                    const nextText = text.replace(re, replaceQuery);
+                    msg.data = nextText;
+                    replacedMsgs++;
+                    replacedHits += localHits;
                 } catch {
                     return;
                 }
@@ -440,7 +440,7 @@
         openFullscreenEditor({
             title: `#${idx + 1} (${msg.role === 'user' ? '유저' : '봇'}) 메시지`,
             value: msg.data,
-            onSave: (val) => {
+            onApply: (val) => {
                 if (val !== msg.data) {
                     pushUndoSnapshot();
                     msg.data = val;
@@ -485,7 +485,7 @@
 
         targetChat.message = finalMessages;
 
-        if (includeFirstMsgEdit && targetChar.type !== 'group' && firstMessageText !== initialFirstMessage) {
+        if (targetChar.type !== 'group' && firstMessageText !== initialFirstMessage) {
             const fmIdx = targetChat.fmIndex ?? -1;
             if (fmIdx === -1) {
                 targetChar.firstMessage = firstMessageText;
@@ -501,8 +501,12 @@
         closeDynamicChatEditor();
     }
 
+    let hasUnsavedChanges = $derived(
+        dirty || (targetChar?.type !== 'group' && firstMessageText !== initialFirstMessage)
+    );
+
     async function requestClose() {
-        if (dirty || (includeFirstMsgEdit && firstMessageText !== initialFirstMessage)) {
+        if (hasUnsavedChanges) {
             const discard = await alertConfirm('저장하지 않은 변경 사항이 있습니다. 저장하지 않고 닫을까요?');
             if (!discard) return;
         }
@@ -527,6 +531,7 @@
     }
 
     function handleKeydown(e: KeyboardEvent) {
+        if (fullscreenEditorStore.open || chatLogExportStore.open) return;
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
             e.preventDefault();
             showFindBar = true;
@@ -565,7 +570,7 @@
             <span class="shrink-0 text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-[#cbd5e1]">
                 {draftMessages.length}개
             </span>
-            {#if dirty}
+            {#if hasUnsavedChanges}
                 <span class="shrink-0 text-[11px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/30">
                     수정됨
                 </span>

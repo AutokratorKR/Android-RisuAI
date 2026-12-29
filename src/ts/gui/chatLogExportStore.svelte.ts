@@ -36,4 +36,9 @@ export function openChatLogExportModal(params: {
 
 export function closeChatLogExportModal() {
     chatLogExportStore.open = false;
+    chatLogExportStore.char = null;
+    chatLogExportStore.chatName = '';
+    chatLogExportStore.firstMessage = '';
+    chatLogExportStore.messages = [];
+    chatLogExportStore.initialSelectedIndices = [];
 }

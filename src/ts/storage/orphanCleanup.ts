@@ -1,4 +1,4 @@
-import { BaseDirectory, readDir, readFile, remove, stat } from "@tauri-apps/plugin-fs"
+import { BaseDirectory, readDir, remove, stat } from "@tauri-apps/plugin-fs"
 import { forageStorage, getBasename, getUncleanables } from "../globalApi.svelte"
 import { isCapacitor, isTauri, isNodeServer } from "../platform"
 import { deleteCapacitorCachedAsset } from "../capacitorBridge"
@@ -12,6 +12,10 @@ import {
     pluginStorage,
     removeColdStorageItems,
 } from "../process/coldstorage.svelte"
+import { getPluginStorageIndexPointer } from "../process/coldstorageData"
+import { getRemoteSaveCleanupAction } from "./remoteSaveCleanup"
+import { saveKV } from "./saveKV"
+import { sharedTextDecoder, sharedTextEncoder } from "./binaryUtils"
 
 export const AUTO_CLEAN_ORPHANS_KEY = "risu_auto_clean_orphans"
 
@@ -89,7 +93,7 @@ function getValueByteLength(val: unknown): number {
     if (typeof val === "string") return val.length
     if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(val)) return val.byteLength
     try {
-        return new TextEncoder().encode(JSON.stringify(val)).byteLength
+        return sharedTextEncoder.encode(JSON.stringify(val)).byteLength
     } catch {
         return 0
     }
@@ -127,7 +131,7 @@ const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::([^}]+)\}\}/gi
 
 function extractInlayIdsFromText(text: unknown, target: Set<string>) {
     if (typeof text !== "string" || text.length === 0) return
-    if (!text.includes("inlay")) return
+    if (!text.toLowerCase().includes("inlay")) return
     INLAY_REF_RE.lastIndex = 0
     let match: RegExpExecArray | null
     while ((match = INLAY_REF_RE.exec(text)) !== null) {
@@ -136,35 +140,124 @@ function extractInlayIdsFromText(text: unknown, target: Set<string>) {
     }
 }
 
-function scanObjectForInlays(obj: unknown, target: Set<string>, depth = 0) {
-    if (!obj || depth > 8) return
+function scanObjectForRefs(
+    obj: unknown,
+    assetTargets: Set<string> | null,
+    inlayTargets: Set<string> | null,
+    depth = 0
+) {
+    if (!obj || depth > 10) return
     if (typeof obj === "string") {
-        extractInlayIdsFromText(obj, target)
+        if (assetTargets && (obj.includes("assets/") || obj.includes("assets\\"))) {
+            for (const ref of extractAssetRefsFromText(obj)) {
+                const bn = getBasename(ref)
+                if (bn) assetTargets.add(bn)
+            }
+        }
+        if (inlayTargets) {
+            extractInlayIdsFromText(obj, inlayTargets)
+        }
         return
     }
     if (Array.isArray(obj)) {
         for (let i = 0; i < obj.length; i++) {
-            scanObjectForInlays(obj[i], target, depth + 1)
+            scanObjectForRefs(obj[i], assetTargets, inlayTargets, depth + 1)
         }
         return
     }
     if (typeof obj === "object") {
         for (const val of Object.values(obj as Record<string, unknown>)) {
             if (typeof val === "string") {
-                extractInlayIdsFromText(val, target)
+                scanObjectForRefs(val, assetTargets, inlayTargets, depth + 1)
             } else if (val && typeof val === "object") {
-                scanObjectForInlays(val, target, depth + 1)
+                scanObjectForRefs(val, assetTargets, inlayTargets, depth + 1)
             }
         }
     }
 }
 
-async function buildComprehensiveReferencedAssets(db: Database): Promise<{
+async function resolveCharactersOnce(db: Database): Promise<{
+    chars: (character | groupChat)[]
+    coldLoadFailed: boolean
+}> {
+    const chars: (character | groupChat)[] = []
+    let coldLoadFailed = false
+    if (!Array.isArray(db.characters)) {
+        return { chars, coldLoadFailed: true }
+    }
+    for (let cha of db.characters) {
+        if (!cha) continue
+        if (cha.coldstorage) {
+            try {
+                const coldData = await getColdStorageItem(cha.coldstorage)
+                if (coldData?.character && coldData.character.chaId === cha.chaId) {
+                    cha = coldData.character
+                } else {
+                    coldLoadFailed = true
+                }
+            } catch {
+                coldLoadFailed = true
+            }
+        }
+        chars.push(cha)
+    }
+    return { chars, coldLoadFailed }
+}
+
+async function scanPluginStorageForRefs(
+    db: Database,
+    assetRefs: Set<string>,
+    inlayRefs: Set<string>
+): Promise<{ ok: boolean }> {
+    try {
+        await pluginStorage.load()
+    } catch {
+        // Proceed to verify index directly below; fail closed if pointer is unreadable
+    }
+
+    if (db.pluginCustomStorage && typeof db.pluginCustomStorage === "object") {
+        scanObjectForRefs(db.pluginCustomStorage, assetRefs, inlayRefs)
+    }
+
+    const indexPointer = getPluginStorageIndexPointer(db)
+    if (!indexPointer) {
+        return { ok: true }
+    }
+
+    try {
+        const indexData = await getColdStorageItem(indexPointer) as { entries?: { v?: unknown; l?: string }[] } | null
+        if (!indexData || typeof indexData !== "object" || !Array.isArray(indexData.entries)) {
+            return { ok: false }
+        }
+        for (const entry of indexData.entries) {
+            if (!entry || typeof entry !== "object") continue
+            if ("v" in entry && entry.v !== undefined) {
+                scanObjectForRefs(entry.v, assetRefs, inlayRefs)
+            }
+            if (typeof entry.l === "string" && entry.l.length > 0) {
+                const largeVal = await getColdStorageItem(entry.l)
+                if (largeVal === null || largeVal === undefined) {
+                    return { ok: false }
+                }
+                scanObjectForRefs(largeVal, assetRefs, inlayRefs)
+            }
+        }
+        return { ok: true }
+    } catch {
+        return { ok: false }
+    }
+}
+
+async function buildComprehensiveReferencedAssets(
+    db: Database,
+    resolvedChars: (character | groupChat)[],
+    initialColdFailed: boolean
+): Promise<{
     refs: Set<string>
     coldLoadFailed: boolean
 }> {
     const refs = new Set<string>()
-    let coldLoadFailed = false
+    let coldLoadFailed = initialColdFailed
 
     const add = (v: unknown) => {
         if (typeof v !== "string" || !v) return
@@ -172,7 +265,7 @@ async function buildComprehensiveReferencedAssets(db: Database): Promise<{
         if (bn) refs.add(bn)
     }
 
-    // 1. Upstream RisuAI uncleanables (covers standard fields + coldstorage characters)
+    // 1. Upstream RisuAI uncleanables (fail-closed if it throws)
     try {
         const base = await getUncleanables(db, "basename")
         for (const bn of base) {
@@ -180,52 +273,44 @@ async function buildComprehensiveReferencedAssets(db: Database): Promise<{
         }
     } catch (e) {
         console.error("[OrphanCleanup] getUncleanables failed:", e)
+        coldLoadFailed = true
     }
 
-    // 2. PocketRisu extended reference walker (settings sounds, image-gen refs, legacy persona image, GPT-SoVITS, pluginCustomStorage)
+    // 2. Extended reference walker (themePresets, botPresets, image-gen refs, GPT-SoVITS, personas, modules, folders, saveKV)
     const anyDb = db as unknown as Record<string, any>
     add(anyDb.customBackground)
     add(anyDb.userIcon)
-    add(anyDb.messageSound)
-    add(anyDb.translateSound)
-    if (Array.isArray(anyDb.customSounds)) {
-        for (const s of anyDb.customSounds) add(s?.path)
-    }
     add(anyDb.NAIImgConfig?.character_image)
     add(anyDb.NAIImgConfig?.image)
     add(anyDb.wavespeedImage?.reference_image)
 
-    if (Array.isArray(db.characters)) {
-        for (let cha of db.characters) {
-            if (!cha) continue
-            if (cha.coldstorage) {
-                try {
-                    const coldData = await getColdStorageItem(cha.coldstorage)
-                    if (coldData?.character && coldData.character.chaId === cha.chaId) {
-                        cha = coldData.character
-                    } else {
-                        coldLoadFailed = true
-                    }
-                } catch {
-                    coldLoadFailed = true
-                }
-            }
-            const anyCha = cha as unknown as Record<string, any>
-            add(anyCha.image)
-            if (Array.isArray(anyCha.emotionImages)) {
-                for (const em of anyCha.emotionImages) add(em?.[1])
-            }
-            if (Array.isArray(anyCha.additionalAssets)) {
-                for (const em of anyCha.additionalAssets) add(em?.[1])
-            }
-            if (anyCha.vits?.files) {
-                for (const k of Object.keys(anyCha.vits.files)) add(anyCha.vits.files[k])
-            }
-            if (Array.isArray(anyCha.ccAssets)) {
-                for (const a of anyCha.ccAssets) add(a?.uri)
-            }
-            add(anyCha.gptSoVitsConfig?.ref_audio_data?.assetId)
+    if (Array.isArray(db.themePresets)) {
+        for (const preset of db.themePresets) {
+            add(preset?.customBackground)
         }
+    }
+    if (Array.isArray(db.botPresets)) {
+        for (const preset of db.botPresets) {
+            add((preset as any)?.image)
+        }
+    }
+
+    for (const cha of resolvedChars) {
+        const anyCha = cha as unknown as Record<string, any>
+        add(anyCha.image)
+        if (Array.isArray(anyCha.emotionImages)) {
+            for (const em of anyCha.emotionImages) add(em?.[1])
+        }
+        if (Array.isArray(anyCha.additionalAssets)) {
+            for (const em of anyCha.additionalAssets) add(em?.[1])
+        }
+        if (anyCha.vits?.files) {
+            for (const k of Object.keys(anyCha.vits.files)) add(anyCha.vits.files[k])
+        }
+        if (Array.isArray(anyCha.ccAssets)) {
+            for (const a of anyCha.ccAssets) add(a?.uri)
+        }
+        add(anyCha.gptSoVitsConfig?.ref_audio_data?.assetId)
     }
 
     if (Array.isArray(db.modules)) {
@@ -243,7 +328,6 @@ async function buildComprehensiveReferencedAssets(db: Database): Promise<{
             if (!p) continue
             const anyP = p as unknown as Record<string, any>
             add(anyP.icon)
-            add(anyP.image)
             if (Array.isArray(p.embeddedModule?.assets)) {
                 for (const a of p.embeddedModule.assets) add(a?.[1])
             }
@@ -253,47 +337,80 @@ async function buildComprehensiveReferencedAssets(db: Database): Promise<{
 
     if (Array.isArray(db.characterOrder)) {
         for (const item of db.characterOrder) {
-            if (item && typeof item === "object" && "imgFile" in item) {
-                add((item as { imgFile?: string }).imgFile)
+            if (item && typeof item === "object") {
+                const anyItem = item as Record<string, any>
+                add(anyItem.imgFile)
+                add(anyItem.img)
             }
         }
     }
 
-    if (db.pluginCustomStorage && typeof db.pluginCustomStorage === "object") {
-        for (const value of Object.values(db.pluginCustomStorage)) {
-            for (const ref of extractAssetRefsFromText(value)) add(ref)
+    for (const ns of saveKV.namespaces()) {
+        const encoded = saveKV.encodeNamespace(ns)
+        if (encoded) {
+            scanObjectForRefs(encoded, refs, null)
         }
     }
 
     return { refs, coldLoadFailed }
 }
 
-async function buildReferencedInlays(db: Database): Promise<{
+async function buildReferencedInlays(
+    db: Database,
+    resolvedChars: (character | groupChat)[],
+    initialColdFailed: boolean
+): Promise<{
     refs: Set<string>
     coldLoadFailed: boolean
 }> {
     const refs = new Set<string>()
-    let coldLoadFailed = false
+    let coldLoadFailed = initialColdFailed
 
-    const scanChar = async (cha: character | groupChat) => {
-        if (!cha) return
-        let targetCha: any = cha
-        if (cha.coldstorage) {
-            try {
-                const coldData = await getColdStorageItem(cha.coldstorage)
-                if (coldData?.character) {
-                    targetCha = coldData.character
-                } else {
-                    coldLoadFailed = true
-                }
-            } catch {
-                coldLoadFailed = true
-            }
+    // Scan root-level prompts, lorebooks, personas, modules, global chat variables, and saveKV
+    extractInlayIdsFromText(db.personaPrompt, refs)
+    extractInlayIdsFromText(db.mainPrompt, refs)
+    extractInlayIdsFromText(db.jailbreak, refs)
+    extractInlayIdsFromText(db.globalNote, refs)
+    extractInlayIdsFromText((db as any).additionalPrompt, refs)
+    if (db.globalChatVariables) scanObjectForRefs(db.globalChatVariables, null, refs)
+    if ((db as any).loreBook) scanObjectForRefs((db as any).loreBook, null, refs)
+    if (Array.isArray(db.personas)) {
+        for (const p of db.personas) {
+            if (!p) continue
+            extractInlayIdsFromText(p.personaPrompt, refs)
+            extractInlayIdsFromText((p as any).note, refs)
+            if (p.embeddedModule) scanObjectForRefs(p.embeddedModule, null, refs)
         }
+    }
+    if (Array.isArray(db.modules)) {
+        for (const m of db.modules) {
+            if (!m) continue
+            if (m.lorebook) scanObjectForRefs(m.lorebook, null, refs)
+            if (m.regex) scanObjectForRefs(m.regex, null, refs)
+            extractInlayIdsFromText(m.backgroundEmbedding, refs)
+        }
+    }
+    for (const ns of saveKV.namespaces()) {
+        const encoded = saveKV.encodeNamespace(ns)
+        if (encoded) extractInlayIdsFromText(encoded, refs)
+    }
 
+    for (const cha of resolvedChars) {
+        const targetCha: any = cha
         extractInlayIdsFromText(targetCha.firstMessage, refs)
         extractInlayIdsFromText(targetCha.desc, refs)
         extractInlayIdsFromText(targetCha.creatorNotes, refs)
+        extractInlayIdsFromText(targetCha.notes, refs)
+        extractInlayIdsFromText(targetCha.systemPrompt, refs)
+        extractInlayIdsFromText(targetCha.postHistoryInstructions, refs)
+        extractInlayIdsFromText(targetCha.personality, refs)
+        extractInlayIdsFromText(targetCha.scenario, refs)
+        extractInlayIdsFromText(targetCha.exampleMessage, refs)
+        extractInlayIdsFromText(targetCha.backgroundHTML, refs)
+        extractInlayIdsFromText(targetCha.replaceGlobalNote, refs)
+        extractInlayIdsFromText(targetCha.additionalText, refs)
+        extractInlayIdsFromText(targetCha.depth_prompt?.prompt, refs)
+        if (targetCha.scriptstate) scanObjectForRefs(targetCha.scriptstate, null, refs)
         if (Array.isArray(targetCha.alternateGreetings)) {
             for (const g of targetCha.alternateGreetings) extractInlayIdsFromText(g, refs)
         }
@@ -305,11 +422,14 @@ async function buildReferencedInlays(db: Database): Promise<{
         for (const chat of chats) {
             if (!chat) continue
             extractInlayIdsFromText(chat.note, refs)
+            extractInlayIdsFromText(chat.supaMemoryData, refs)
+            extractInlayIdsFromText(chat.lastMemory, refs)
+            if (chat.scriptstate) scanObjectForRefs(chat.scriptstate, null, refs)
             if (Array.isArray(chat.localLore)) {
                 for (const l of chat.localLore) extractInlayIdsFromText(l?.content, refs)
             }
-            if (chat.hypaV2Data) scanObjectForInlays(chat.hypaV2Data, refs)
-            if (chat.hypaV3Data) scanObjectForInlays(chat.hypaV3Data, refs)
+            if (chat.hypaV2Data) scanObjectForRefs(chat.hypaV2Data, null, refs)
+            if (chat.hypaV3Data) scanObjectForRefs(chat.hypaV3Data, null, refs)
 
             const messages = Array.isArray(chat.message) ? chat.message : []
             const firstMsg = messages[0]
@@ -318,7 +438,7 @@ async function buildReferencedInlays(db: Database): Promise<{
                 try {
                     const coldChat = await getColdStorageItem(coldKey)
                     if (coldChat) {
-                        scanObjectForInlays(coldChat, refs)
+                        scanObjectForRefs(coldChat, null, refs)
                     } else {
                         coldLoadFailed = true
                     }
@@ -329,28 +449,9 @@ async function buildReferencedInlays(db: Database): Promise<{
                 for (const m of messages) {
                     if (!m) continue
                     extractInlayIdsFromText(m.data, refs)
-                    if (m.generationInfo) scanObjectForInlays(m.generationInfo, refs)
+                    if (m.generationInfo) scanObjectForRefs(m.generationInfo, null, refs)
+                    if (m.promptInfo) scanObjectForRefs(m.promptInfo, null, refs)
                 }
-            }
-        }
-    }
-
-    if (Array.isArray(db.characters)) {
-        for (const cha of db.characters) {
-            await scanChar(cha)
-        }
-    }
-
-    extractInlayIdsFromText(db.personaPrompt, refs)
-    if (Array.isArray(db.personas)) {
-        for (const p of db.personas) {
-            extractInlayIdsFromText(p?.personaPrompt, refs)
-        }
-    }
-    if (Array.isArray(db.modules)) {
-        for (const m of db.modules) {
-            if (Array.isArray(m?.lorebook)) {
-                for (const l of m.lorebook) extractInlayIdsFromText(l?.content, refs)
             }
         }
     }
@@ -425,15 +526,26 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
         hasValidCharacters ? db.characters.map((c) => c?.chaId).filter(Boolean) as string[] : []
     )
 
-    // 1. Collect referenced assets
+    // 1. Resolve cold characters ONCE and collect referenced assets, inlays, and pluginStorage refs
+    const { chars: resolvedChars, coldLoadFailed: charColdFailed } = hasValidCharacters
+        ? await resolveCharactersOnce(db)
+        : { chars: [] as (character | groupChat)[], coldLoadFailed: true }
+
     const { refs: referencedAssets, coldLoadFailed: assetColdFailed } = hasValidCharacters
-        ? await buildComprehensiveReferencedAssets(db)
+        ? await buildComprehensiveReferencedAssets(db, resolvedChars, charColdFailed)
         : { refs: new Set<string>(), coldLoadFailed: true }
+
+    const { refs: referencedInlays, coldLoadFailed: inlayColdFailed } = hasValidCharacters
+        ? await buildReferencedInlays(db, resolvedChars, charColdFailed)
+        : { refs: new Set<string>(), coldLoadFailed: true }
+
+    const pluginScan = hasValidCharacters
+        ? await scanPluginStorageForRefs(db, referencedAssets, referencedInlays)
+        : { ok: false }
 
     // 2. Scan primary storage (Tauri FS or forageStorage)
     const allAssetItems: { key: string; bytes: number }[] = []
     const allRemoteItems: { key: string; bytes: number }[] = []
-    const allArchiveItems: { key: string; bytes: number }[] = []
     const sqliteSizeMap = new Map<string, number>()
 
     if (isTauri) {
@@ -503,10 +615,6 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
                     allRemoteItems.push({ key, bytes: size })
                     summary.remotesCount++
                     summary.remotesBytes += size
-                } else if (key.startsWith("archive/") || key.startsWith("archive-meta/")) {
-                    allArchiveItems.push({ key, bytes: size })
-                    summary.otherCount++
-                    summary.otherBytes += size
                 } else if (key.startsWith("coldstorage/")) {
                     // handled below via listColdStorageItems
                 } else {
@@ -517,41 +625,27 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
         } else {
             const keys = await forageStorage.keys()
             for (const key of keys) {
-                let size = 0
-                try {
-                    const val = await forageStorage.getItem(key)
-                    size = getValueByteLength(val)
-                } catch {}
-
                 if (key === "database/database.bin") {
-                    summary.dbBytes += size
+                    try { summary.dbBytes += getValueByteLength(await forageStorage.getItem(key)) } catch {}
                 } else if (key.startsWith("database/dbbackup-")) {
                     summary.backupsCount++
-                    summary.backupsBytes += size
                 } else if (key.startsWith("assets/")) {
-                    allAssetItems.push({ key, bytes: size })
+                    allAssetItems.push({ key, bytes: 0 })
                     summary.assetsCount++
-                    summary.assetsBytes += size
                 } else if (key.startsWith("remotes/")) {
-                    allRemoteItems.push({ key, bytes: size })
+                    allRemoteItems.push({ key, bytes: 0 })
                     summary.remotesCount++
-                    summary.remotesBytes += size
-                } else if (key.startsWith("archive/") || key.startsWith("archive-meta/")) {
-                    allArchiveItems.push({ key, bytes: size })
-                    summary.otherCount++
-                    summary.otherBytes += size
                 } else if (key.startsWith("coldstorage/")) {
                     // handled below via listColdStorageItems
                 } else {
                     summary.otherCount++
-                    summary.otherBytes += size
                 }
             }
         }
     }
 
-    // Safety guard matching PocketRisu: refuse to mark assets as orphan if DB decode/walk looks empty/broken
-    let assetSafe = hasValidCharacters && !assetColdFailed
+    // Fail-closed safety guard: never delete assets/inlays/cold data if DB, cold storage, or pluginStorage index failed to load
+    let assetSafe = hasValidCharacters && !assetColdFailed && pluginScan.ok
     let assetReason: string | undefined
     if (!hasValidCharacters) {
         assetSafe = false
@@ -559,6 +653,9 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
     } else if (assetColdFailed) {
         assetSafe = false
         assetReason = "일부 콜드 스토리지 캐릭터를 불러오지 못해 에셋 삭제를 중단했습니다."
+    } else if (!pluginScan.ok) {
+        assetSafe = false
+        assetReason = "플러그인 스토리지 인덱스를 검증할 수 없어 안전을 위해 에셋 삭제를 차단했습니다."
     } else if (
         referencedAssets.size === 0 &&
         allAssetItems.length > 0 &&
@@ -577,20 +674,16 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
         }
     }
 
-    // 3. Scan Inlay Media (PocketRisu InlayImageGallery orphan detection)
-    let inlaySafe = hasValidCharacters
+    // 3. Scan Inlay Media
+    let inlaySafe = hasValidCharacters && !inlayColdFailed && pluginScan.ok
     let inlayReason: string | undefined
+    if (!inlaySafe) {
+        inlayReason = !pluginScan.ok
+            ? "플러그인 스토리지 인덱스를 검증할 수 없어 인레이 정리를 건너뜁니다."
+            : "일부 콜드 스토리지 데이터를 불러오지 못해 인레이 정리를 건너뜁니다."
+    }
     try {
         const allInlays = await listInlayAssets()
-        const { refs: referencedInlays, coldLoadFailed: inlayColdFailed } = hasValidCharacters
-            ? await buildReferencedInlays(db)
-            : { refs: new Set<string>(), coldLoadFailed: true }
-
-        if (inlayColdFailed) {
-            inlaySafe = false
-            inlayReason = "일부 콜드 스토리지 데이터를 불러오지 못해 인레이 정리를 건너뜁니다."
-        }
-
         for (const [id, asset] of allInlays) {
             const size = getInlayByteLength(asset)
             summary.inlayCount++
@@ -605,21 +698,45 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
         inlayReason = "인레이 스토리지 검사 중 오류가 발생했습니다."
     }
 
-    // 4. Scan Orphan Data: Remotes
-    const dataSafe = hasValidCharacters
+    // 4. Scan Orphan Data: Remotes (strictly honors upstream 7-day .meta grace period)
+    const dataSafe = hasValidCharacters && !assetColdFailed && !inlayColdFailed && pluginScan.ok
     let dataReason: string | undefined
     if (!dataSafe) {
-        dataReason = "데이터베이스 캐릭터 목록을 읽을 수 없습니다."
+        dataReason = !pluginScan.ok
+            ? "플러그인 스토리지 인덱스를 검증할 수 없어 데이터 정리를 차단했습니다."
+            : "콜드 스토리지 또는 캐릭터 목록 검증에 실패해 데이터 정리를 차단했습니다."
     } else {
         const remoteKeySet = new Set(allRemoteItems.map((it) => it.key))
         const orphanedBaseKeys = new Set<string>()
+        const now = Date.now()
 
         for (const item of allRemoteItems) {
             if (item.key.endsWith(".meta")) continue
             const base = getBasename(item.key)
-            if (!base.endsWith(".local.bin")) continue
-            const chaId = base.slice(0, -".local.bin".length)
-            if (!activeCharIds.has(chaId)) {
+            const metaKey = item.key + ".meta"
+            const hasMeta = remoteKeySet.has(metaKey)
+            let metaLastUsed: unknown = undefined
+            if (hasMeta && !isTauri) {
+                try {
+                    const rawMeta = await forageStorage.getItem(metaKey) as unknown as Uint8Array | null
+                    if (rawMeta) {
+                        const parsed = JSON.parse(sharedTextDecoder.decode(rawMeta))
+                        metaLastUsed = parsed?.lastUsed
+                    }
+                } catch {}
+            }
+            const action = getRemoteSaveCleanupAction({
+                fileName: base,
+                activeCharacterIds: activeCharIds,
+                hasMeta,
+                metaLastUsed,
+                now,
+            })
+            if (action === "create-meta" && !isTauri && !forageStorage.isAccount) {
+                try {
+                    await forageStorage.setItem(metaKey, sharedTextEncoder.encode(JSON.stringify({ lastUsed: now })))
+                } catch {}
+            } else if (action === "delete") {
                 orphanRemotes.push(item)
                 orphanedBaseKeys.add(item.key)
             }
@@ -655,16 +772,6 @@ export async function scanStorageAndOrphans(): Promise<OrphanScanResult> {
             }
         } catch (e) {
             console.warn("[OrphanCleanup] Cold storage scan skipped:", e)
-        }
-    }
-
-    // 6. Scan Orphan Data: Archive rows (if migrated/leftover)
-    if (dataSafe) {
-        for (const item of allArchiveItems) {
-            const bn = getBasename(item.key).replace(/\.meta$/, "")
-            if (!activeCharIds.has(bn)) {
-                orphanArchive.push(item)
-            }
         }
     }
 
@@ -724,21 +831,34 @@ export async function purgeOrphanMedia(
     let freedBytes = 0
     const errors: string[] = []
 
-    if (includeAssets && scan.orphanMedia.safe) {
-        for (const item of scan.orphanMedia.assets) {
-            try {
-                if (isTauri) {
-                    await remove(item.key, { baseDir: BaseDirectory.AppData })
-                } else {
-                    await forageStorage.removeItem(item.key)
-                    if (isCapacitor) {
-                        await deleteCapacitorCachedAsset(item.key)
-                    }
+    if (includeAssets && scan.orphanMedia.safe && scan.orphanMedia.assets.length > 0) {
+        // Re-verify live references right before deleting to prevent TOCTOU deletion of newly imported assets
+        const db = getDatabase()
+        const { chars, coldLoadFailed } = await resolveCharactersOnce(db)
+        const liveAssets = await buildComprehensiveReferencedAssets(db, chars, coldLoadFailed)
+        const liveInlays = new Set<string>()
+        const livePlugin = await scanPluginStorageForRefs(db, liveAssets.refs, liveInlays)
+        if (liveAssets.coldLoadFailed || !livePlugin.ok) {
+            errors.push("삭제 직전 재검증 실패로 고아 에셋 삭제를 중단했습니다.")
+        } else {
+            for (const item of scan.orphanMedia.assets) {
+                if (liveAssets.refs.has(getBasename(item.key))) {
+                    continue
                 }
-                deletedAssets++
-                freedBytes += item.bytes
-            } catch (e) {
-                errors.push(`${item.key}: ${e}`)
+                try {
+                    if (isTauri) {
+                        await remove(item.key, { baseDir: BaseDirectory.AppData })
+                    } else {
+                        await forageStorage.removeItem(item.key)
+                        if (isCapacitor && !forageStorage.isCapacitorSqlite) {
+                            await deleteCapacitorCachedAsset(item.key)
+                        }
+                    }
+                    deletedAssets++
+                    freedBytes += item.bytes
+                } catch (e) {
+                    errors.push(`${item.key}: ${e}`)
+                }
             }
         }
     }

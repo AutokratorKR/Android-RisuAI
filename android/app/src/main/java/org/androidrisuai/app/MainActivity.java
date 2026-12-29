@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.view.Window;
@@ -45,8 +46,7 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -54,12 +54,14 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends BridgeActivity {
 
     private static final String TAG = "RisuMainActivity";
     private static final int SYSTEM_BAR_BG = Color.parseColor("#18191c");
-    private static long lastRendererRecoveryAt = 0L;
+    private static final AtomicInteger activeActivityCount = new AtomicInteger(0);
+    private static volatile long lastRendererRecoveryAt = 0L;
     private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor();
     private ValueCallback<Uri[]> pendingFilePathCallback;
     private ActivityResultLauncher<Intent> externalFileChooserLauncher;
@@ -71,41 +73,13 @@ public class MainActivity extends BridgeActivity {
     private int lastPadRight = -1;
     private int lastPadBottom = -1;
 
-    private static String decodeHexToUtf8(String hex) {
-        if (hex == null || (hex.length() % 2) != 0) return null;
-        int len = hex.length();
-        byte[] out = new byte[len / 2];
-        for (int i = 0; i < len; i += 2) {
-            int hi = Character.digit(hex.charAt(i), 16);
-            int lo = Character.digit(hex.charAt(i + 1), 16);
-            if (hi == -1 || lo == -1) return null;
-            out[i / 2] = (byte) ((hi << 4) + lo);
+    private void runOnLifecycleExecutor(Runnable task) {
+        if (!lifecycleExecutor.isShutdown()) {
+            try {
+                lifecycleExecutor.execute(task);
+            } catch (RuntimeException ignored) {
+            }
         }
-        return new String(out, StandardCharsets.UTF_8);
-    }
-
-    private static String detectMimeFromBytesAndName(byte[] head, int read, String name) {
-        if (read >= 12) {
-            if ((head[0] & 0xFF) == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47) return "image/png";
-            if ((head[0] & 0xFF) == 0xFF && (head[1] & 0xFF) == 0xD8 && (head[2] & 0xFF) == 0xFF) return "image/jpeg";
-            if (head[0] == 0x47 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x38) return "image/gif";
-            if (head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46
-                && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50) return "image/webp";
-            if (head[4] == 0x66 && head[5] == 0x74 && head[6] == 0x79 && head[7] == 0x70
-                && head[8] == 0x61 && head[9] == 0x76 && head[10] == 0x69) return "image/avif";
-        }
-        String lower = name != null ? name.toLowerCase() : "";
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-        if (lower.endsWith(".webp")) return "image/webp";
-        if (lower.endsWith(".gif")) return "image/gif";
-        if (lower.endsWith(".avif")) return "image/avif";
-        if (lower.endsWith(".svg")) return "image/svg+xml";
-        if (lower.endsWith(".mp3")) return "audio/mpeg";
-        if (lower.endsWith(".wav")) return "audio/wav";
-        if (lower.endsWith(".ogg")) return "audio/ogg";
-        if (lower.endsWith(".mp4")) return "video/mp4";
-        if (lower.endsWith(".webm")) return "video/webm";
-        return "image/png";
     }
 
     private static String detectAssetMime(File file) {
@@ -115,7 +89,7 @@ public class MainActivity extends BridgeActivity {
             read = fis.read(head);
         } catch (Exception ignored) {
         }
-        return detectMimeFromBytesAndName(head, read, file.getName());
+        return RisuCodecAndMimeHelper.detectMimeFromBytesAndName(head, read, file.getName());
     }
 
     private static void deleteDirQuietly(File dir) {
@@ -180,14 +154,22 @@ public class MainActivity extends BridgeActivity {
         }
 
         // Single-open fast path for full asset reads: sniff 12-byte magic header and stream from the same fd
-        BufferedInputStream bis = new BufferedInputStream(new FileInputStream(assetFile), 65536);
+        FileInputStream fis = new FileInputStream(assetFile);
+        long exactSize;
+        try {
+            exactSize = fis.getChannel().size();
+        } catch (IOException e) {
+            try { fis.close(); } catch (IOException ignored) {}
+            throw e;
+        }
+        BufferedInputStream bis = new BufferedInputStream(fis, 65536);
         try {
             bis.mark(16);
             byte[] head = new byte[12];
             int read = bis.read(head);
             bis.reset();
-            String mime = detectMimeFromBytesAndName(head, read, assetFile.getName());
-            boolean isLargeOrMedia = fileSize > (2L * 1024L * 1024L)
+            String mime = RisuCodecAndMimeHelper.detectMimeFromBytesAndName(head, read, assetFile.getName());
+            boolean isLargeOrMedia = exactSize > (2L * 1024L * 1024L)
                 || mime.startsWith("video/")
                 || mime.startsWith("audio/");
 
@@ -196,7 +178,7 @@ public class MainActivity extends BridgeActivity {
             headers.put("Accept-Ranges", "bytes");
             // Never duplicate huge >2 MB files or video/audio into WebView's HTTP disk/RAM cache
             headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
-            headers.put("Content-Length", String.valueOf(fileSize));
+            headers.put("Content-Length", String.valueOf(exactSize));
             return new WebResourceResponse(
                 mime,
                 null,
@@ -213,6 +195,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        activeActivityCount.incrementAndGet();
         // Disable Chromium WebView remote debugging overhead on release builds
         WebView.setWebContentsDebuggingEnabled(
             (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -360,7 +343,7 @@ public class MainActivity extends BridgeActivity {
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
             // Clean up any legacy thumbnail disk cache from older builds in the background
-            lifecycleExecutor.execute(() -> deleteDirQuietly(new File(getCacheDir(), "risu_thumbs")));
+            runOnLifecycleExecutor(() -> deleteDirQuietly(new File(getCacheDir(), "risu_thumbs")));
 
             // Enable two-finger pinch-to-zoom without floating +/- buttons
             settings.setSupportZoom(true);
@@ -390,24 +373,38 @@ public class MainActivity extends BridgeActivity {
 
                     if (isLocalHost && path != null && path.startsWith("/__risu_sqlite__/get/")) {
                         String hex = path.substring("/__risu_sqlite__/get/".length());
-                        int q = hex.indexOf('?');
-                        if (q >= 0) hex = hex.substring(0, q);
-                        String decodedKey = decodeHexToUtf8(hex);
+                        String decodedKey = RisuCodecAndMimeHelper.decodeHexToUtf8(hex);
+                        String originHeader = getHeaderIgnoreCase(request.getRequestHeaders(), "Origin");
                         Map<String, String> headers = new HashMap<>();
                         headers.put("Cache-Control", "no-store, no-cache, must-revalidate");
                         headers.put("Pragma", "no-cache");
-                        headers.put("Access-Control-Allow-Origin", "*");
+                        // Strictly restrict CORS on raw SQLite reads to local WebView origins (no wildcard *)
+                        headers.put("Access-Control-Allow-Origin", RisuLocalStorageServer.resolveAllowedOrigin(originHeader));
                         if (decodedKey != null && !decodedKey.isEmpty()) {
-                            RisuSqliteStore.ReadResult res = sqliteStore.openRead(decodedKey);
-                            if (res != null && res.stream != null) {
-                                headers.put("Content-Length", String.valueOf(res.size));
+                            try {
+                                RisuSqliteStore.ReadResult res = sqliteStore.openRead(decodedKey);
+                                if (res != null && res.stream != null) {
+                                    headers.put("Content-Length", String.valueOf(res.size));
+                                    return new WebResourceResponse(
+                                        "application/octet-stream",
+                                        null,
+                                        200,
+                                        "OK",
+                                        headers,
+                                        res.stream
+                                    );
+                                }
+                            } catch (IOException readErr) {
+                                // Return 500 on I/O or SQLite read failure so bootstrap.ts NEVER mistakes
+                                // a transient error for a missing database (404) and wipes user data.
+                                Log.e(TAG, "SQLite read failed for " + decodedKey, readErr);
                                 return new WebResourceResponse(
-                                    "application/octet-stream",
-                                    null,
-                                    200,
-                                    "OK",
+                                    "text/plain",
+                                    "utf-8",
+                                    500,
+                                    "Internal Server Error",
                                     headers,
-                                    res.stream
+                                    new ByteArrayInputStream(new byte[0])
                                 );
                             }
                         }
@@ -421,16 +418,13 @@ public class MainActivity extends BridgeActivity {
                         );
                     }
 
-                    if (path != null && path.startsWith("/api/asset/")) {
+                    if (isLocalHost && path != null && path.startsWith("/api/asset/")) {
                         String hex = path.substring("/api/asset/".length());
-                        int q = hex.indexOf('?');
-                        if (q >= 0) hex = hex.substring(0, q);
-                        String decoded = decodeHexToUtf8(hex);
+                        String decoded = RisuCodecAndMimeHelper.decodeHexToUtf8(hex);
                         if (decoded != null && !decoded.isEmpty()) {
                             String norm = decoded.replace("\\", "/");
-                            int slash = norm.lastIndexOf('/');
-                            String base = (slash >= 0) ? norm.substring(slash + 1) : norm;
-                            if (!base.isEmpty() && !base.equals(".") && !base.equals("..")) {
+                            String base = RisuCodecAndMimeHelper.extractSafeBasename(norm);
+                            if (base != null) {
                                 File assetFile = new File(assetCacheDir, base);
                                 if (assetFile.exists() && assetFile.isFile()) {
                                     try {
@@ -439,35 +433,40 @@ public class MainActivity extends BridgeActivity {
                                     }
                                 }
                             }
-                            // Fallback to SQLite store for any non-standard asset key path
-                            RisuSqliteStore.ReadResult res = sqliteStore.openRead(norm);
-                            if (res != null && res.stream != null) {
+                            // Fallback to SQLite store strictly scoped to assets/* keys (never expose database/*)
+                            if (norm.startsWith("assets/")) {
                                 try {
-                                    BufferedInputStream bis = new BufferedInputStream(res.stream, 16384);
-                                    bis.mark(16);
-                                    byte[] head = new byte[12];
-                                    int read = bis.read(head);
-                                    bis.reset();
-                                    String mime = detectMimeFromBytesAndName(head, read, norm);
-                                    boolean isLargeOrMedia = res.size > (2L * 1024L * 1024L)
-                                        || mime.startsWith("video/")
-                                        || mime.startsWith("audio/");
-                                    Map<String, String> headers = new HashMap<>();
-                                    headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
-                                    headers.put("Access-Control-Allow-Origin", "*");
-                                    if (res.size >= 0) {
-                                        headers.put("Content-Length", String.valueOf(res.size));
+                                    RisuSqliteStore.ReadResult res = sqliteStore.openRead(norm);
+                                    if (res != null && res.stream != null) {
+                                        try {
+                                            BufferedInputStream bis = new BufferedInputStream(res.stream, 16384);
+                                            bis.mark(16);
+                                            byte[] head = new byte[12];
+                                            int read = bis.read(head);
+                                            bis.reset();
+                                            String mime = RisuCodecAndMimeHelper.detectMimeFromBytesAndName(head, read, norm);
+                                            boolean isLargeOrMedia = res.size > (2L * 1024L * 1024L)
+                                                || mime.startsWith("video/")
+                                                || mime.startsWith("audio/");
+                                            Map<String, String> headers = new HashMap<>();
+                                            headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
+                                            headers.put("Access-Control-Allow-Origin", "*");
+                                            if (res.size >= 0) {
+                                                headers.put("Content-Length", String.valueOf(res.size));
+                                            }
+                                            return new WebResourceResponse(
+                                                mime,
+                                                null,
+                                                200,
+                                                "OK",
+                                                headers,
+                                                bis
+                                            );
+                                        } catch (Exception ignored) {
+                                            try { res.stream.close(); } catch (Exception ignoreClose) {}
+                                        }
                                     }
-                                    return new WebResourceResponse(
-                                        mime,
-                                        null,
-                                        200,
-                                        "OK",
-                                        headers,
-                                        bis
-                                    );
-                                } catch (Exception ignored) {
-                                    try { res.stream.close(); } catch (Exception ignoreClose) {}
+                                } catch (IOException ignored) {
                                 }
                             }
                         }
@@ -501,11 +500,12 @@ public class MainActivity extends BridgeActivity {
                         && detail != null
                         && detail.didCrash();
                     Log.e(TAG, "WebView render process gone (didCrash=" + didCrash + "); recovering cleanly");
-                    lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
-                    long now = System.currentTimeMillis();
+                    runOnLifecycleExecutor(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
+                    long now = SystemClock.elapsedRealtime();
                     if (!isFinishing() && !isDestroyed() && (now - lastRendererRecoveryAt > 4000L)) {
                         lastRendererRecoveryAt = now;
                         runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
                             Toast.makeText(
                                 MainActivity.this,
                                 "메모리 부족으로 화면을 안전하게 복구합니다...",
@@ -513,8 +513,10 @@ public class MainActivity extends BridgeActivity {
                             ).show();
                             recreate();
                         });
+                        return true;
                     }
-                    return true;
+                    // Repeated crash within cooldown: return false so the OS restarts cleanly instead of freezing blank
+                    return false;
                 }
             });
 
@@ -591,7 +593,8 @@ public class MainActivity extends BridgeActivity {
                             "파일 탐색기를 열 수 없습니다: " + e.getMessage(),
                             Toast.LENGTH_SHORT
                         ).show();
-                        return false;
+                        // Contract: returning true because filePathCallback was already invoked above
+                        return true;
                     }
                 }
             });
@@ -678,19 +681,20 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    @Override
-    public void onTrimMemory(int level) {
-        super.onTrimMemory(level);
+    private void dispatchMemoryTrim(int level) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
             || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
+            runOnLifecycleExecutor(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
             WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
             if (webView != null && !isFinishing() && !isDestroyed()) {
                 webView.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('risu:trim-memory',{detail:{level:" + level + "}}));",
                     null
                 );
-                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                // TRIM_MEMORY_UI_HIDDEN is 20 (> RUNNING_CRITICAL=15)! Never wipe WebView cache on simple app switch.
+                boolean isCriticalMemoryPressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                    || level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE;
+                if (isCriticalMemoryPressure) {
                     try {
                         webView.clearCache(false);
                     } catch (Exception ignored) {
@@ -701,21 +705,30 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        dispatchMemoryTrim(level);
+    }
+
+    @Override
     public void onLowMemory() {
         super.onLowMemory();
-        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+        dispatchMemoryTrim(ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
     }
 
     @Override
     public void onStop() {
         super.onStop();
         // Flush SQLite WAL frames cleanly when the app goes to background
-        lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).checkpointPassive());
+        runOnLifecycleExecutor(() -> RisuSqliteStore.getInstance(MainActivity.this).checkpointPassive());
     }
 
     @Override
     public void onDestroy() {
-        RisuNativePlugin.stopLocalServer();
+        if (activeActivityCount.decrementAndGet() <= 0) {
+            activeActivityCount.set(0);
+            RisuNativePlugin.stopLocalServer();
+        }
         lifecycleExecutor.shutdown();
         super.onDestroy();
     }

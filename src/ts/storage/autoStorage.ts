@@ -4,6 +4,7 @@ import { isCapacitor, isNodeServer } from "src/ts/platform"
 import { NodeStorage } from "./nodeStorage"
 import { OpfsStorage } from "./opfsStorage"
 import { CapacitorSqliteStorage } from "./capacitorSqliteStorage"
+import { sharedTextEncoder } from "./binaryUtils"
 import { getRisuNativePlugin } from "../capacitorBridge"
 import { LoadingStatusState } from "../stores.svelte"
 import { alertError, alertInput, alertSelect, alertStore } from "../alert"
@@ -252,34 +253,88 @@ export class AutoStorage{
             return new Uint8Array(await raw.arrayBuffer())
         }
         if (typeof raw === "string") {
-            return new TextEncoder().encode(raw)
+            return sharedTextEncoder.encode(raw)
         }
-        return new TextEncoder().encode(JSON.stringify(raw))
+        return sharedTextEncoder.encode(JSON.stringify(raw))
     }
 
     /**
-     * Zero-loss automatic migration from legacy WebView IndexedDB (localforage)
+     * One-time upgrade safety pass: migrates any legacy OPFS `coldstorage_<uuid>.json` files
+     * written by older Android WebView builds into native SQLite `coldstorage/<uuid>` keys.
+     */
+    private async migrateOpfsColdStorageToSqlite(sqlite: CapacitorSqliteStorage): Promise<void> {
+        const OPFS_COLD_FLAG = "risu_opfs_cold_migrated_v1"
+        if (localStorage.getItem(OPFS_COLD_FLAG) === "true") {
+            return
+        }
+        try {
+            if (!navigator?.storage?.getDirectory) {
+                localStorage.setItem(OPFS_COLD_FLAG, "true")
+                return
+            }
+            const opfs = await navigator.storage.getDirectory() as any
+            if (typeof opfs?.entries !== "function") {
+                localStorage.setItem(OPFS_COLD_FLAG, "true")
+                return
+            }
+            const toMigrate: { fileName: string; key: string }[] = []
+            for await (const [name, handle] of opfs.entries()) {
+                if (handle?.kind === "file" && typeof name === "string" && name.startsWith("coldstorage_") && name.endsWith(".json")) {
+                    const uuid = name.slice("coldstorage_".length, -".json".length)
+                    if (uuid) {
+                        toMigrate.push({ fileName: name, key: "coldstorage/" + uuid })
+                    }
+                }
+            }
+            for (const item of toMigrate) {
+                if (await sqlite.hasItem(item.key)) continue
+                const fh = await opfs.getFileHandle(item.fileName)
+                const file = await fh.getFile()
+                const bytes = new Uint8Array(await file.arrayBuffer())
+                if (bytes.byteLength > 0) {
+                    await sqlite.setItem(item.key, bytes)
+                }
+            }
+            localStorage.setItem(OPFS_COLD_FLAG, "true")
+        } catch (err) {
+            console.warn("[CapacitorSqlite] OPFS coldstorage migration skipped:", err)
+        }
+    }
+
+    /**
+     * Zero-loss automatic migration from legacy WebView IndexedDB (localforage) or OPFS
      * into Android Native SQLite WAL storage.
-     * Legacy IndexedDB is NEVER cleared unless every key writes cleanly AND
-     * database/database.bin passes byte-length verification.
+     * Legacy storage is NEVER cleared unless every key writes cleanly AND
+     * database/database.bin passes byte-length & header verification.
      */
     private async migrateForageToSqlite(sqlite: CapacitorSqliteStorage): Promise<boolean> {
         const MIGRATED_FLAG = "risu_sqlite_migrated_v1"
+        let wroteMainDb = false
         try {
             if (localStorage.getItem(MIGRATED_FLAG) === "true") {
+                await this.migrateOpfsColdStorageToSqlite(sqlite)
                 return true
             }
 
             // If SQLite already holds a live database.bin (e.g., localStorage cleared),
             // never overwrite newer SQLite data with stale IndexedDB data.
             if (await sqlite.hasItem("database/database.bin")) {
+                await this.migrateOpfsColdStorageToSqlite(sqlite)
                 localStorage.setItem(MIGRATED_FLAG, "true")
                 return true
             }
 
+            const useLegacyOpfs = localStorage.getItem("opfs_flag!") === "able"
+                && !!window.navigator?.storage?.getDirectory
+                && typeof FileSystemFileHandle !== "undefined"
+                && typeof FileSystemFileHandle.prototype?.createWritable === "function"
             const legacyForage = localforage.createInstance({ name: "risuai" })
-            const legacyKeys = await legacyForage.keys()
+            const legacySource: { keys: () => Promise<string[]>; getItem: (k: string) => Promise<unknown> } = useLegacyOpfs
+                ? new OpfsStorage()
+                : legacyForage
+            const legacyKeys = await legacySource.keys()
             if (!legacyKeys || legacyKeys.length === 0) {
+                await this.migrateOpfsColdStorageToSqlite(sqlite)
                 localStorage.setItem(MIGRATED_FLAG, "true")
                 return true
             }
@@ -320,12 +375,13 @@ export class AutoStorage{
                 if (idx === 0 || idx === total - 1 || idx % 5 === 0) {
                     LoadingStatusState.text = `SQLite DB 최적화 마이그레이션 중... (${idx + 1}/${total})`
                 }
-                const raw = await legacyForage.getItem(key)
+                const raw = await legacySource.getItem(key)
                 const bytes = await this.toMigrationBytes(raw)
                 if (!bytes) continue
                 if (key === "database/database.bin") {
                     expectedDbBytes = bytes.byteLength
                     expectedDbHeader = bytes.slice(0, Math.min(16, bytes.byteLength))
+                    wroteMainDb = true
                 }
                 await sqlite.setItem(key, bytes)
             }
@@ -347,14 +403,17 @@ export class AutoStorage{
                 }
             }
 
+            await this.migrateOpfsColdStorageToSqlite(sqlite)
             localStorage.setItem(MIGRATED_FLAG, "true")
             LoadingStatusState.text = "SQLite DB 마이그레이션 완료! 정리 중..."
 
             // Reclaim duplicate IndexedDB space after verified migration
-            try {
-                await legacyForage.clear()
-            } catch (cleanErr) {
-                console.warn("[CapacitorSqlite] legacy localforage clear warning:", cleanErr)
+            if (!useLegacyOpfs) {
+                try {
+                    await legacyForage.clear()
+                } catch (cleanErr) {
+                    console.warn("[CapacitorSqlite] legacy localforage clear warning:", cleanErr)
+                }
             }
             try {
                 const blockCache = localforage.createInstance({ name: "risuSaveCache" })
@@ -363,7 +422,13 @@ export class AutoStorage{
 
             return true
         } catch (err) {
-            console.error("[CapacitorSqlite] Migration failed; keeping legacy IndexedDB intact:", err)
+            if (wroteMainDb) {
+                // Remove unverified database.bin so next boot doesn't falsely assume SQLite migration succeeded
+                try {
+                    await sqlite.removeItem("database/database.bin")
+                } catch {}
+            }
+            console.error("[CapacitorSqlite] Migration failed; keeping legacy storage intact:", err)
             return false
         }
     }

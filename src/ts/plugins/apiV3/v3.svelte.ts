@@ -21,6 +21,7 @@ import { PLUGIN_STORAGE_INDEX_KEY, PLUGIN_STORAGE_LEGACY_MAP_KEY } from "src/ts/
 import { getInlayAsset } from "src/ts/process/files/inlays";
 import { getLLMCache, searchLLMCache } from "src/ts/translator/translator";
 import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte";
+import { bumpChatVarRevision } from "src/ts/parser/chatVar.svelte";
 import localforage from "localforage";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { sendChat as processSendChat, doingChat } from "src/ts/process/index.svelte";
@@ -939,8 +940,20 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                         allowedKeys: allowedDbKeys,
                         readOnlyPaths: patchReadOnlyPaths,
                     });
+                    const ops = Array.isArray(operations) ? operations : [];
+                    const touchedRoot = (key: string) => ops.some((op: any) =>
+                        (Array.isArray(op?.path) && op.path[0] === key)
+                        || (typeof op?.path === 'string' && (op.path === key || op.path.startsWith('/' + key)))
+                    );
                     markCharactersForSave(characterIds);
-                    markDbChanged();
+                    markDbChanged(undefined, {
+                        botPreset: touchedRoot('botPresets') || touchedRoot('botPresetsId'),
+                        modules: touchedRoot('modules'),
+                        loadouts: touchedRoot('loadouts'),
+                        plugins: touchedRoot('plugins'),
+                        pluginCustomStorage: touchedRoot('pluginCustomStorage'),
+                    });
+                    bumpChatVarRevision();
                     return true;
                 },
                 false
@@ -1060,7 +1073,13 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const charId = charIds[index];
             if(charId){
                 DBState.db.characters[charId] = char
-                markDbChanged(char?.chaId ?? DBState.db.characters[charId]?.chaId)
+                const targetChaId = char?.chaId ?? DBState.db.characters[charId]?.chaId
+                if (targetChaId) {
+                    markCharactersForSave([targetChaId])
+                } else {
+                    markDbChanged()
+                }
+                bumpChatVarRevision()
             }
         }),
         getChatFromIndex: (characterIndex:number, chatIndex:number) => {
@@ -1126,7 +1145,13 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 const chats = db.characters[charId].chats;
                 if(chats && chats[chatIndex]){
                     DBState.db.characters[charId].chats[chatIndex] = chat
-                    markDbChanged(db.characters[charId]?.chaId)
+                    const targetChaId = db.characters[charId]?.chaId
+                    if (targetChaId) {
+                        markCharactersForSave([targetChaId])
+                    } else {
+                        markDbChanged()
+                    }
+                    bumpChatVarRevision()
                 }
             }
         }),
@@ -1431,8 +1456,8 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     (isTauri || isCapacitor) ? 'tauri' :
                     'web',
                 saveMethod:
-                    (isTauri || isCapacitor) ? 'tauri' :
                     forageStorage.isAccount ? 'account' :
+                    (isTauri || isCapacitor) ? 'tauri' :
                     'local',
             }
         },
@@ -1643,7 +1668,16 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         _capacitorDownloadFile: async (fileName: string, data: Uint8Array | ArrayBuffer) => {
             if (!isCapacitor) return false;
             const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-            await capacitorSaveFileToDownloads(fileName || 'download.bin', bytes);
+            // Cap single sandboxed plugin download to 64 MB and sanitize filename against traversal
+            if (bytes.byteLength > 64 * 1024 * 1024) {
+                throw new Error('Plugin download exceeds 64 MB limit');
+            }
+            const safeName = (typeof fileName === 'string' ? fileName : 'download.bin')
+                .replace(/^.*[/\\]/, '')
+                .replace(/[<>:"|?*\x00-\x1f]/g, '_')
+                .trim()
+                .slice(0, 128) || 'download.bin';
+            await capacitorSaveFileToDownloads(safeName, bytes);
             return true;
         }
     }

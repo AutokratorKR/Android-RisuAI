@@ -1,5 +1,6 @@
 package org.androidrisuai.app;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
@@ -35,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,23 +54,44 @@ public class RisuNativePlugin extends Plugin {
     private static volatile RisuLocalStorageServer sharedLocalServer;
     private static final Object LOCAL_SERVER_LOCK = new Object();
 
-    private final ExecutorService networkExecutor = createBoundedPool(2, 16, 30L);
-    private final ExecutorService ioExecutor = createBoundedPool(1, 4, 30L);
+    private final ExecutorService networkExecutor = createBoundedPool(16, 30L);
+    private final ExecutorService ioExecutor = createBoundedPool(4, 30L);
     private final ExecutorService sqliteWriteExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, DownloadHandle> downloadHandles = new ConcurrentHashMap<>();
 
-    private static ExecutorService createBoundedPool(int core, int max, long keepAliveSec) {
+    private static ExecutorService createBoundedPool(int maxThreads, long keepAliveSec) {
+        // core == max with allowCoreThreadTimeOut(true): threads spawn lazily on demand up to maxThreads
+        // (avoiding ThreadPoolExecutor's unbounded-queue pitfall that pinned networkExecutor to 2 threads)
+        // and shut down cleanly after keepAliveSec of inactivity.
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
-            core,
-            max,
+            maxThreads,
+            maxThreads,
             keepAliveSec,
             TimeUnit.SECONDS,
             new LinkedBlockingQueue<>()
         );
         pool.allowCoreThreadTimeOut(true);
         return pool;
+    }
+
+    private static boolean tryExecute(ExecutorService executor, Runnable task, PluginCall call) {
+        if (executor == null || executor.isShutdown()) {
+            if (call != null) {
+                call.reject("Plugin executor is shut down");
+            }
+            return false;
+        }
+        try {
+            executor.execute(task);
+            return true;
+        } catch (RuntimeException e) {
+            if (call != null) {
+                call.reject("Task rejected: " + e.getMessage());
+            }
+            return false;
+        }
     }
 
     public static RisuLocalStorageServer getOrStartLocalServer(Context context) throws IOException {
@@ -98,6 +121,19 @@ public class RisuNativePlugin extends Plugin {
             ActiveStream s = activeStreams.remove(id);
             if (s != null) s.cancel();
         }
+        for (String id : downloadHandles.keySet()) {
+            DownloadHandle handle = downloadHandles.remove(id);
+            if (handle != null) {
+                cleanupAbortedDownloadHandle(handle);
+            }
+        }
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                RisuSqliteStore.getInstance(ctx).abortAllWriteStreams();
+            }
+        } catch (Exception ignored) {
+        }
         networkExecutor.shutdownNow();
         ioExecutor.shutdownNow();
         sqliteWriteExecutor.shutdown();
@@ -123,12 +159,38 @@ public class RisuNativePlugin extends Plugin {
     private static class DownloadHandle {
         final OutputStream outputStream;
         final Uri mediaStoreUri;
+        final File fallbackFile;
         final String displayPath;
 
-        DownloadHandle(OutputStream outputStream, Uri mediaStoreUri, String displayPath) {
+        DownloadHandle(OutputStream outputStream, Uri mediaStoreUri, File fallbackFile, String displayPath) {
             this.outputStream = outputStream;
             this.mediaStoreUri = mediaStoreUri;
+            this.fallbackFile = fallbackFile;
             this.displayPath = displayPath;
+        }
+    }
+
+    private void cleanupAbortedDownloadHandle(DownloadHandle handle) {
+        try {
+            handle.outputStream.close();
+        } catch (Exception ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && handle.mediaStoreUri != null) {
+            try {
+                Context ctx = getContext();
+                if (ctx != null) {
+                    ctx.getContentResolver().delete(handle.mediaStoreUri, null, null);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (handle.fallbackFile != null) {
+            try {
+                if (handle.fallbackFile.exists()) {
+                    handle.fallbackFile.delete();
+                }
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -138,14 +200,22 @@ public class RisuNativePlugin extends Plugin {
         JSObject headersObj,
         byte[] bodyBytes,
         int connectTimeoutMs,
-        int readTimeoutMs
+        int readTimeoutMs,
+        ActiveStream stream
     ) throws IOException {
         URL url = new URL(urlStr);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        if (stream != null) {
+            stream.conn = conn;
+            if (stream.cancelled.get()) {
+                conn.disconnect();
+                throw new IOException("Stream cancelled");
+            }
+        }
         conn.setInstanceFollowRedirects(true);
         conn.setConnectTimeout(Math.max(5000, connectTimeoutMs));
         conn.setReadTimeout(Math.max(10000, readTimeoutMs));
-        conn.setRequestMethod(method != null && !method.isEmpty() ? method.toUpperCase() : "POST");
+        conn.setRequestMethod(method != null && !method.isEmpty() ? method.toUpperCase(Locale.ROOT) : "POST");
         conn.setUseCaches(false);
 
         Map<String, String> rawHeaders = new LinkedHashMap<>();
@@ -198,7 +268,7 @@ public class RisuNativePlugin extends Plugin {
                 if (k == null || k.isEmpty() || vals == null || vals.isEmpty()) {
                     continue;
                 }
-                String lower = k.toLowerCase();
+                String lower = k.toLowerCase(Locale.ROOT);
                 // Strip hop-by-hop and transparent-decompression headers so Fetch Response never chokes
                 if (lower.equals("content-encoding")
                     || lower.equals("transfer-encoding")
@@ -226,26 +296,26 @@ public class RisuNativePlugin extends Plugin {
         String bodyBase64 = call.getString("bodyBase64", "");
         int timeoutMs = call.getInt("timeoutMs", 120000);
 
-        networkExecutor.execute(() -> {
+        tryExecute(networkExecutor, () -> {
             HttpURLConnection conn = null;
             try {
                 byte[] bodyBytes = (bodyBase64 != null && !bodyBase64.isEmpty())
                     ? Base64.decode(bodyBase64, Base64.DEFAULT)
                     : null;
 
-                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, timeoutMs);
+                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, timeoutMs, null);
                 int status = conn.getResponseCode();
                 JSObject resHeaders = extractHeaders(conn);
 
-                InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                if (is != null) {
-                    byte[] buffer = new byte[8192];
-                    int n;
-                    while ((n = is.read(buffer)) != -1) {
-                        baos.write(buffer, 0, n);
+                try (InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream()) {
+                    if (is != null) {
+                        byte[] buffer = new byte[8192];
+                        int n;
+                        while ((n = is.read(buffer)) != -1) {
+                            baos.write(buffer, 0, n);
+                        }
                     }
-                    is.close();
                 }
 
                 JSObject result = new JSObject();
@@ -271,7 +341,7 @@ public class RisuNativePlugin extends Plugin {
                     }
                 }
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -300,26 +370,28 @@ public class RisuNativePlugin extends Plugin {
         okRes.put("error", "");
         call.resolve(okRes);
 
-        networkExecutor.execute(() -> {
+        tryExecute(networkExecutor, () -> {
             HttpURLConnection conn = null;
+            boolean headersSent = false;
             try {
                 if (stream.cancelled.get()) {
-                    emitEnd(id);
                     return;
                 }
                 byte[] bodyBytes = (bodyBase64 != null && !bodyBase64.isEmpty())
                     ? Base64.decode(bodyBase64, Base64.DEFAULT)
                     : null;
 
-                int readTimeoutMs = Math.max(30000, timeoutSecs * 1000);
-                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, readTimeoutMs);
-                stream.conn = conn;
+                long safeReadTimeoutMs = Math.max(30_000L, Math.min((long) timeoutSecs * 1000L, 3_600_000L));
+                conn = openConfiguredConnection(urlStr, method, headersObj, bodyBytes, 30000, (int) safeReadTimeoutMs, stream);
+
+                if (stream.cancelled.get()) {
+                    return;
+                }
 
                 int status = conn.getResponseCode();
                 JSObject resHeaders = extractHeaders(conn);
 
                 if (stream.cancelled.get()) {
-                    emitEnd(id);
                     return;
                 }
 
@@ -329,47 +401,49 @@ public class RisuNativePlugin extends Plugin {
                 headerEvt.put("status", status);
                 headerEvt.put("body", resHeaders);
                 notifyListeners("streamed_fetch", headerEvt);
+                headersSent = true;
 
-                InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
-                if (is != null) {
-                    byte[] buffer = new byte[4096];
-                    int read;
-                    while (!stream.cancelled.get() && (read = is.read(buffer)) != -1) {
-                        if (read > 0) {
-                            String b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP);
-                            JSObject chunkEvt = new JSObject();
-                            chunkEvt.put("type", "chunk");
-                            chunkEvt.put("id", id);
-                            chunkEvt.put("body", b64);
-                            notifyListeners("streamed_fetch", chunkEvt);
+                try (InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream()) {
+                    if (is != null) {
+                        byte[] buffer = new byte[4096];
+                        int read;
+                        while (!stream.cancelled.get() && (read = is.read(buffer)) != -1) {
+                            if (read > 0) {
+                                String b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP);
+                                JSObject chunkEvt = new JSObject();
+                                chunkEvt.put("type", "chunk");
+                                chunkEvt.put("id", id);
+                                chunkEvt.put("body", b64);
+                                notifyListeners("streamed_fetch", chunkEvt);
+                            }
                         }
-                    }
-                    try {
-                        is.close();
-                    } catch (Exception ignored) {
                     }
                 }
             } catch (Exception e) {
                 if (!stream.cancelled.get()) {
                     Log.e(TAG, "streamedFetch error (" + id + "): " + urlStr, e);
-                    String errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
-                    JSObject headerEvt = new JSObject();
-                    headerEvt.put("type", "headers");
-                    headerEvt.put("id", id);
-                    headerEvt.put("status", 502);
-                    JSObject errHeaders = new JSObject();
-                    errHeaders.put("content-type", "text/plain; charset=utf-8");
-                    headerEvt.put("body", errHeaders);
-                    notifyListeners("streamed_fetch", headerEvt);
+                    // Only emit synthetic 502 error response if upstream headers were NOT already sent;
+                    // mid-stream failures simply terminate via emitEnd(id) without injecting garbage into SSE.
+                    if (!headersSent) {
+                        String errMsg = e.getMessage() != null ? e.getMessage() : e.toString();
+                        JSObject headerEvt = new JSObject();
+                        headerEvt.put("type", "headers");
+                        headerEvt.put("id", id);
+                        headerEvt.put("status", 502);
+                        JSObject errHeaders = new JSObject();
+                        errHeaders.put("content-type", "text/plain; charset=utf-8");
+                        headerEvt.put("body", errHeaders);
+                        notifyListeners("streamed_fetch", headerEvt);
 
-                    JSObject chunkEvt = new JSObject();
-                    chunkEvt.put("type", "chunk");
-                    chunkEvt.put("id", id);
-                    chunkEvt.put("body", Base64.encodeToString(errMsg.getBytes(), Base64.NO_WRAP));
-                    notifyListeners("streamed_fetch", chunkEvt);
+                        JSObject chunkEvt = new JSObject();
+                        chunkEvt.put("type", "chunk");
+                        chunkEvt.put("id", id);
+                        chunkEvt.put("body", Base64.encodeToString(errMsg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+                        notifyListeners("streamed_fetch", chunkEvt);
+                    }
                 }
             } finally {
-                activeStreams.remove(id);
+                activeStreams.remove(id, stream);
                 if (conn != null) {
                     try {
                         conn.disconnect();
@@ -378,7 +452,7 @@ public class RisuNativePlugin extends Plugin {
                 }
                 emitEnd(id);
             }
-        });
+        }, null);
     }
 
     private void emitEnd(String id) {
@@ -418,106 +492,114 @@ public class RisuNativePlugin extends Plugin {
         return name.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
     }
 
-    private String guessMimeType(String fileName, String fallbackMime) {
-        String lower = fileName.toLowerCase();
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-        if (lower.endsWith(".webp")) return "image/webp";
-        if (lower.endsWith(".gif")) return "image/gif";
-        if (lower.endsWith(".json")) return "application/json";
-        if (lower.endsWith(".txt")) return "text/plain";
-        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
-        if (lower.endsWith(".zip")) return "application/zip";
-        if (lower.endsWith(".mp3")) return "audio/mpeg";
-        if (lower.endsWith(".wav")) return "audio/wav";
-        return (fallbackMime != null && !fallbackMime.isEmpty()) ? fallbackMime : "application/octet-stream";
-    }
-
     @PluginMethod
     public void openDownloadStream(PluginCall call) {
         String rawName = call.getString("fileName", "risuai-backup.bin");
         String requestedMime = call.getString("mimeType", "application/octet-stream");
         String fileName = sanitizeFileName(rawName);
-        String mimeType = guessMimeType(fileName, requestedMime);
+        String mimeType = RisuCodecAndMimeHelper.guessDownloadMimeType(fileName, requestedMime);
         String streamId = UUID.randomUUID().toString();
 
-        try {
-            OutputStream os = null;
-            Uri mediaUri = null;
-            String displayPath = "";
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentResolver resolver = getContext().getContentResolver();
-                // Try Download/RisuAI first, then fallback to root Download/ if OEM MediaStore rejects subfolder
-                String[] relPaths = new String[] {
-                    Environment.DIRECTORY_DOWNLOADS + "/RisuAI",
-                    Environment.DIRECTORY_DOWNLOADS
-                };
-                Exception lastEx = null;
-                for (String relPath : relPaths) {
-                    try {
-                        ContentValues values = new ContentValues();
-                        values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                        values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-                        values.put(MediaStore.Downloads.RELATIVE_PATH, relPath);
-                        values.put(MediaStore.Downloads.IS_PENDING, 1);
-
-                        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                        if (uri != null) {
-                            OutputStream candidate = resolver.openOutputStream(uri, "w");
-                            if (candidate != null) {
-                                mediaUri = uri;
-                                os = candidate;
-                                displayPath = relPath + "/" + fileName;
-                                break;
-                            } else {
-                                resolver.delete(uri, null, null);
-                            }
-                        }
-                    } catch (Exception ex) {
-                        lastEx = ex;
-                        Log.w(TAG, "MediaStore insert failed for " + relPath + ", trying fallback", ex);
-                    }
+        tryExecute(downloadExecutor, () -> {
+            try {
+                OutputStream os = null;
+                Uri mediaUri = null;
+                File fallbackFile = null;
+                String displayPath = "";
+                Context ctx = getContext();
+                if (ctx == null) {
+                    call.reject("No context");
+                    return;
                 }
-                if (os == null) {
-                    // Last-resort fallback to app external downloads dir
-                    File fallbackDir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                    if (fallbackDir != null) {
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = ctx.getContentResolver();
+                    String[] relPaths = new String[] {
+                        Environment.DIRECTORY_DOWNLOADS + "/RisuAI",
+                        Environment.DIRECTORY_DOWNLOADS
+                    };
+                    Exception lastEx = null;
+                    for (String relPath : relPaths) {
+                        Uri insertedUri = null;
+                        try {
+                            ContentValues values = new ContentValues();
+                            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                            values.put(MediaStore.Downloads.RELATIVE_PATH, relPath);
+                            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                            insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                            if (insertedUri != null) {
+                                OutputStream candidate = resolver.openOutputStream(insertedUri, "w");
+                                if (candidate != null) {
+                                    mediaUri = insertedUri;
+                                    os = candidate;
+                                    displayPath = relPath + "/" + fileName;
+                                    break;
+                                } else {
+                                    resolver.delete(insertedUri, null, null);
+                                }
+                            }
+                        } catch (Exception ex) {
+                            if (insertedUri != null) {
+                                try { resolver.delete(insertedUri, null, null); } catch (Exception ignored) {}
+                            }
+                            lastEx = ex;
+                            Log.w(TAG, "MediaStore insert failed for " + relPath + ", trying fallback", ex);
+                        }
+                    }
+                    if (os == null) {
+                        File fallbackDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                        if (fallbackDir == null) {
+                            fallbackDir = new File(ctx.getFilesDir(), "downloads");
+                        }
                         if (!fallbackDir.exists()) fallbackDir.mkdirs();
                         File outFile = new File(fallbackDir, fileName);
                         os = new FileOutputStream(outFile);
+                        fallbackFile = outFile;
                         displayPath = outFile.getAbsolutePath();
-                    } else if (lastEx != null) {
-                        throw lastEx;
-                    } else {
-                        throw new IOException("Failed to create download output stream");
                     }
-                }
-            } else {
-                File dir = new File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "RisuAI"
-                );
-                if (!dir.exists() && !dir.mkdirs()) {
-                    dir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                    if (dir != null && !dir.exists()) {
-                        dir.mkdirs();
+                } else {
+                    File outFile = null;
+                    File pubDir = new File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "RisuAI"
+                    );
+                    try {
+                        if (pubDir.exists() || pubDir.mkdirs()) {
+                            outFile = new File(pubDir, fileName);
+                            os = new FileOutputStream(outFile);
+                        }
+                    } catch (Exception ignored) {
+                        outFile = null;
+                        os = null;
                     }
+                    if (os == null) {
+                        File appDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                        if (appDir == null) {
+                            appDir = new File(ctx.getFilesDir(), "downloads");
+                        }
+                        if (!appDir.exists()) appDir.mkdirs();
+                        outFile = new File(appDir, fileName);
+                        os = new FileOutputStream(outFile);
+                    }
+                    fallbackFile = outFile;
+                    displayPath = outFile.getAbsolutePath();
                 }
-                File outFile = new File(dir, fileName);
-                os = new FileOutputStream(outFile);
-                displayPath = outFile.getAbsolutePath();
-            }
 
-            downloadHandles.put(streamId, new DownloadHandle(new BufferedOutputStream(os, 256 * 1024), mediaUri, displayPath));
-            JSObject ret = new JSObject();
-            ret.put("streamId", streamId);
-            ret.put("path", displayPath);
-            call.resolve(ret);
-        } catch (Exception e) {
-            Log.e(TAG, "openDownloadStream failed", e);
-            call.reject("Failed to open download stream: " + e.getMessage());
-        }
+                downloadHandles.put(
+                    streamId,
+                    new DownloadHandle(new BufferedOutputStream(os, 256 * 1024), mediaUri, fallbackFile, displayPath)
+                );
+                JSObject ret = new JSObject();
+                ret.put("streamId", streamId);
+                ret.put("path", displayPath);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "openDownloadStream failed", e);
+                call.reject("Failed to open download stream: " + e.getMessage());
+            }
+        }, call);
     }
 
     @PluginMethod
@@ -533,7 +615,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Unknown streamId");
             return;
         }
-        downloadExecutor.execute(() -> {
+        tryExecute(downloadExecutor, () -> {
             try {
                 if (chunkBase64 != null && !chunkBase64.isEmpty()) {
                     byte[] bytes = Base64.decode(chunkBase64, Base64.DEFAULT);
@@ -544,7 +626,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "writeDownloadChunk failed", e);
                 call.reject("Failed to write chunk: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     private static void writeUint32LE(OutputStream out, long value) throws IOException {
@@ -552,13 +634,6 @@ public class RisuNativePlugin extends Plugin {
         out.write((int) ((value >>> 8) & 0xFF));
         out.write((int) ((value >>> 16) & 0xFF));
         out.write((int) ((value >>> 24) & 0xFF));
-    }
-
-    private static String extractBackupBasename(String key) {
-        if (key == null) return "";
-        String norm = key.replace('\\', '/');
-        int slash = norm.lastIndexOf('/');
-        return slash >= 0 ? norm.substring(slash + 1) : norm;
     }
 
     /**
@@ -593,7 +668,7 @@ public class RisuNativePlugin extends Plugin {
             return;
         }
 
-        downloadExecutor.execute(() -> {
+        tryExecute(downloadExecutor, () -> {
             RisuSqliteStore store = getSqliteStore();
             com.getcapacitor.JSArray missingKeys = new com.getcapacitor.JSArray();
             byte[] copyBuf = new byte[65536];
@@ -612,7 +687,8 @@ public class RisuNativePlugin extends Plugin {
                         if (dataLen < 0 || dataLen > 0xFFFFFFFFL) {
                             throw new IOException("Backup entry exceeds 4GB limit: " + key);
                         }
-                        byte[] nameBytes = extractBackupBasename(key).getBytes(StandardCharsets.UTF_8);
+                        String base = RisuCodecAndMimeHelper.extractSafeBasename(key);
+                        byte[] nameBytes = (base != null ? base : key).getBytes(StandardCharsets.UTF_8);
                         writeUint32LE(handle.outputStream, nameBytes.length);
                         handle.outputStream.write(nameBytes);
                         writeUint32LE(handle.outputStream, dataLen);
@@ -640,7 +716,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "writeBackupKeysBatch failed", e);
                 call.reject("writeBackupKeysBatch failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -655,10 +731,13 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(new JSObject());
             return;
         }
-        downloadExecutor.execute(() -> {
+        tryExecute(downloadExecutor, () -> {
             try {
-                handle.outputStream.flush();
-                handle.outputStream.close();
+                try {
+                    handle.outputStream.flush();
+                } finally {
+                    handle.outputStream.close();
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && handle.mediaStoreUri != null) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -668,10 +747,29 @@ public class RisuNativePlugin extends Plugin {
                 ret.put("path", handle.displayPath);
                 call.resolve(ret);
             } catch (Exception e) {
+                cleanupAbortedDownloadHandle(handle);
                 Log.e(TAG, "closeDownloadStream failed", e);
                 call.reject("Failed to close download stream: " + e.getMessage());
             }
-        });
+        }, call);
+    }
+
+    @PluginMethod
+    public void abortDownloadStream(PluginCall call) {
+        String streamId = call.getString("streamId");
+        if (streamId == null || streamId.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        DownloadHandle handle = downloadHandles.remove(streamId);
+        if (handle == null) {
+            call.resolve();
+            return;
+        }
+        tryExecute(downloadExecutor, () -> {
+            cleanupAbortedDownloadHandle(handle);
+            call.resolve();
+        }, call);
     }
 
     @PluginMethod
@@ -682,7 +780,13 @@ public class RisuNativePlugin extends Plugin {
             return;
         }
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            Uri parsed = Uri.parse(url);
+            String scheme = parsed.getScheme() != null ? parsed.getScheme().toLowerCase(Locale.ROOT) : "";
+            if (!"http".equals(scheme) && !"https".equals(scheme) && !"mailto".equals(scheme)) {
+                call.reject("Unsupported URL scheme: " + scheme);
+                return;
+            }
+            Intent intent = new Intent(Intent.ACTION_VIEW, parsed);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             getContext().startActivity(intent);
             call.resolve();
@@ -699,21 +803,9 @@ public class RisuNativePlugin extends Plugin {
         return dir;
     }
 
-    private String safeAssetBasename(String key) {
-        if (key == null || key.isEmpty()) return null;
-        String normalized = key.replace("\\", "/");
-        int slash = normalized.lastIndexOf('/');
-        String name = (slash >= 0) ? normalized.substring(slash + 1) : normalized;
-        name = name.trim();
-        if (name.isEmpty() || name.equals(".") || name.equals("..") || name.contains("/")) {
-            return null;
-        }
-        return name;
-    }
-
     @PluginMethod
     public void listCachedAssets(PluginCall call) {
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 File dir = getAssetCacheDir();
                 String[] names = dir.list();
@@ -731,55 +823,57 @@ public class RisuNativePlugin extends Plugin {
                 ret.put("items", new com.getcapacitor.JSArray());
                 call.resolve(ret);
             }
-        });
+        }, call);
     }
 
     @PluginMethod
     public void cacheAsset(PluginCall call) {
         String key = call.getString("key");
         String dataBase64 = call.getString("dataBase64", "");
-        String base = safeAssetBasename(key);
+        String base = RisuCodecAndMimeHelper.extractSafeBasename(key);
         if (base == null || dataBase64 == null || dataBase64.isEmpty()) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
             call.resolve(ret);
             return;
         }
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
+            File tmp = null;
             try {
                 File dir = getAssetCacheDir();
                 File target = new File(dir, base);
-                File tmp = new File(dir, base + ".tmp");
+                tmp = new File(dir, ".tmp_cache_" + UUID.randomUUID().toString() + "_" + base);
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
                 try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     fos.write(bytes);
                     fos.flush();
                 }
                 if (!tmp.renameTo(target)) {
-                    try (FileOutputStream fos = new FileOutputStream(target)) {
-                        fos.write(bytes);
-                        fos.flush();
-                    }
                     tmp.delete();
+                    throw new IOException("Atomic rename failed for " + base);
                 }
+                tmp = null;
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 call.resolve(ret);
             } catch (Exception e) {
+                if (tmp != null && tmp.exists()) {
+                    tmp.delete();
+                }
                 Log.e(TAG, "cacheAsset failed: " + base, e);
                 JSObject ret = new JSObject();
                 ret.put("ok", false);
                 call.resolve(ret);
             }
-        });
+        }, call);
     }
 
     @PluginMethod
     public void deleteCachedAsset(PluginCall call) {
         String key = call.getString("key");
-        String base = safeAssetBasename(key);
+        String base = RisuCodecAndMimeHelper.extractSafeBasename(key);
         if (base != null) {
-            ioExecutor.execute(() -> {
+            tryExecute(ioExecutor, () -> {
                 try {
                     File target = new File(getAssetCacheDir(), base);
                     if (target.exists()) {
@@ -788,10 +882,91 @@ public class RisuNativePlugin extends Plugin {
                 } catch (Exception ignored) {
                 }
                 call.resolve();
-            });
+            }, call);
         } else {
             call.resolve();
         }
+    }
+
+    private void copyToClipboardOnUiThread(
+        PluginCall call,
+        String safeLabel,
+        String plainText,
+        String htmlText,
+        int expectedLen,
+        int binderWarnThreshold
+    ) {
+        Context ctx = getContext();
+        Activity act = getActivity();
+        if (ctx == null || act == null || act.isFinishing() || act.isDestroyed()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "no_context");
+            call.resolve(ret);
+            return;
+        }
+        final boolean isHtml = htmlText != null;
+        act.runOnUiThread(() -> {
+            JSObject ret = new JSObject();
+            ret.put("textLength", expectedLen);
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) {
+                    ret.put("ok", false);
+                    ret.put("reason", "unavailable");
+                    call.resolve(ret);
+                    return;
+                }
+                if (isHtml) {
+                    ClipData clip = ClipData.newHtmlText(safeLabel, plainText, htmlText);
+                    try {
+                        cm.setPrimaryClip(clip);
+                    } catch (Throwable firstErr) {
+                        cm.setPrimaryClip(ClipData.newHtmlText(safeLabel, "RisuAI Log", htmlText));
+                    }
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText(safeLabel, plainText));
+                }
+
+                // Verify when primary clip is readable; on Android 10+, getPrimaryClip() returns null
+                // when focus momentarily shifts even though setPrimaryClip() succeeded — do not treat
+                // null as a Binder truncation error.
+                int verifiedLen = expectedLen;
+                try {
+                    ClipData check = cm.getPrimaryClip();
+                    if (check != null && check.getItemCount() > 0) {
+                        if (isHtml) {
+                            String gotHtml = check.getItemAt(0).getHtmlText();
+                            verifiedLen = gotHtml != null ? gotHtml.length() : 0;
+                        } else {
+                            CharSequence cs = check.getItemAt(0).getText();
+                            verifiedLen = cs != null ? cs.length() : 0;
+                        }
+                    }
+                } catch (Throwable verifyIgnored) {
+                }
+
+                ret.put("verifiedLength", verifiedLen);
+                if (expectedLen > 0 && verifiedLen == 0) {
+                    ret.put("ok", false);
+                    ret.put("reason", "too_large");
+                } else if (expectedLen > 0 && verifiedLen < expectedLen) {
+                    ret.put("ok", false);
+                    ret.put("reason", "truncated");
+                } else {
+                    ret.put("ok", true);
+                }
+                call.resolve(ret);
+            } catch (Throwable t) {
+                Log.e(TAG, (isHtml ? "copyHtmlToClipboard" : "copyTextToClipboard") + " failed (len=" + expectedLen + ")", t);
+                ret.put("ok", false);
+                String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
+                boolean isBinderLimit = msg.contains("TransactionTooLarge") || expectedLen > binderWarnThreshold;
+                ret.put("reason", isBinderLimit ? "too_large" : "failed");
+                ret.put("error", msg);
+                call.resolve(ret);
+            }
+        });
     }
 
     @PluginMethod
@@ -815,65 +990,8 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        Context ctx = getContext();
-        if (ctx == null || getActivity() == null) {
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("reason", "no_context");
-            call.resolve(ret);
-            return;
-        }
-        final String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI";
-        getActivity().runOnUiThread(() -> {
-            JSObject ret = new JSObject();
-            ret.put("textLength", expectedLen);
-            try {
-                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm == null) {
-                    ret.put("ok", false);
-                    ret.put("reason", "unavailable");
-                    call.resolve(ret);
-                    return;
-                }
-                ClipData clip = ClipData.newPlainText(safeLabel, text);
-                cm.setPrimaryClip(clip);
-
-                // Verify the clipboard actually stored the full text (catches silent OEM/Binder drops)
-                int verifiedLen = expectedLen;
-                try {
-                    ClipData check = cm.getPrimaryClip();
-                    if (check != null && check.getItemCount() > 0) {
-                        CharSequence cs = check.getItemAt(0).getText();
-                        verifiedLen = cs != null ? cs.length() : 0;
-                    } else if (expectedLen > 0) {
-                        verifiedLen = 0;
-                    }
-                } catch (Throwable verifyIgnored) {
-                    // Some Android versions restrict getPrimaryClip if window focus momentarily shifted
-                }
-
-                ret.put("verifiedLength", verifiedLen);
-                if (expectedLen > 0 && verifiedLen == 0) {
-                    ret.put("ok", false);
-                    ret.put("reason", "too_large");
-                } else if (expectedLen > 0 && verifiedLen < expectedLen) {
-                    ret.put("ok", false);
-                    ret.put("reason", "truncated");
-                } else {
-                    ret.put("ok", true);
-                }
-                call.resolve(ret);
-            } catch (Throwable t) {
-                Log.e(TAG, "copyTextToClipboard failed (len=" + expectedLen + ")", t);
-                ret.put("ok", false);
-                String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
-                boolean isBinderLimit = msg.contains("TransactionTooLarge")
-                    || expectedLen > 200_000;
-                ret.put("reason", isBinderLimit ? "too_large" : "failed");
-                ret.put("error", msg);
-                call.resolve(ret);
-            }
-        });
+        String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI";
+        copyToClipboardOnUiThread(call, safeLabel, text, null, expectedLen, 200_000);
     }
 
     @PluginMethod
@@ -888,79 +1006,10 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        // Keep plainText short so maximum Android Binder IPC budget goes strictly to text/html
         String trimmedPlain = (plainText != null && !plainText.isEmpty()) ? plainText : "RisuAI Log";
-        if (trimmedPlain.length() > 2000) {
-            trimmedPlain = trimmedPlain.substring(0, 2000);
-        }
-        final String finalPlain = trimmedPlain;
-        final int expectedHtmlLen = html.length();
-        Context ctx = getContext();
-        if (ctx == null || getActivity() == null) {
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("reason", "no_context");
-            call.resolve(ret);
-            return;
-        }
-        final String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI HTML Log";
-        getActivity().runOnUiThread(() -> {
-            JSObject ret = new JSObject();
-            ret.put("textLength", expectedHtmlLen);
-            try {
-                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm == null) {
-                    ret.put("ok", false);
-                    ret.put("reason", "unavailable");
-                    call.resolve(ret);
-                    return;
-                }
-
-                // Always store genuine text/html via ClipData.newHtmlText (NEVER silently downgrade to
-                // plainText, which strips rich HTML & breaks Froala/Arca Live automatic image uploads).
-                ClipData clip = ClipData.newHtmlText(safeLabel, finalPlain, html);
-                try {
-                    cm.setPrimaryClip(clip);
-                } catch (Throwable firstErr) {
-                    // Retry once with minimal 10-char plainText to free extra Binder headroom
-                    ClipData tinyPlainClip = ClipData.newHtmlText(safeLabel, "RisuAI Log", html);
-                    cm.setPrimaryClip(tinyPlainClip);
-                }
-
-                int verifiedLen = expectedHtmlLen;
-                try {
-                    ClipData check = cm.getPrimaryClip();
-                    if (check != null && check.getItemCount() > 0) {
-                        String gotHtml = check.getItemAt(0).getHtmlText();
-                        verifiedLen = gotHtml != null ? gotHtml.length() : 0;
-                    } else {
-                        verifiedLen = 0;
-                    }
-                } catch (Throwable verifyIgnored) {
-                }
-
-                ret.put("verifiedLength", verifiedLen);
-                if (verifiedLen == 0) {
-                    ret.put("ok", false);
-                    ret.put("reason", "too_large");
-                } else if (verifiedLen < expectedHtmlLen) {
-                    ret.put("ok", false);
-                    ret.put("reason", "truncated");
-                } else {
-                    ret.put("ok", true);
-                }
-                call.resolve(ret);
-            } catch (Throwable t) {
-                Log.e(TAG, "copyHtmlToClipboard failed (htmlLen=" + expectedHtmlLen + ")", t);
-                ret.put("ok", false);
-                String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
-                boolean isBinderLimit = msg.contains("TransactionTooLarge")
-                    || expectedHtmlLen > 180_000;
-                ret.put("reason", isBinderLimit ? "too_large" : "failed");
-                ret.put("error", msg);
-                call.resolve(ret);
-            }
-        });
+        trimmedPlain = RisuCodecAndMimeHelper.safeTruncateSurrogate(trimmedPlain, 2000);
+        String safeLabel = (label != null && !label.isEmpty()) ? label : "RisuAI HTML Log";
+        copyToClipboardOnUiThread(call, safeLabel, trimmedPlain, html, html.length(), 180_000);
     }
 
     @PluginMethod
@@ -972,22 +1021,22 @@ public class RisuNativePlugin extends Plugin {
             return;
         }
         String fileName = sanitizeFileName(rawName);
-        if (!fileName.toLowerCase().endsWith(".png")) {
+        if (!fileName.toLowerCase(Locale.ROOT).endsWith(".png")) {
             fileName = fileName + ".png";
         }
         final String finalFileName = fileName;
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 Context ctx = getContext();
-                if (ctx == null) {
-                    call.reject("No context");
+                Activity act = getActivity();
+                if (ctx == null || act == null || act.isFinishing() || act.isDestroyed()) {
+                    call.reject("No active activity context");
                     return;
                 }
                 File dir = new File(ctx.getCacheDir(), "clipboard_images");
                 if (!dir.exists()) {
                     dir.mkdirs();
                 }
-                // Keep clipboard cache clean (remove older temp images)
                 File[] oldFiles = dir.listFiles();
                 if (oldFiles != null && oldFiles.length > 5) {
                     for (File f : oldFiles) {
@@ -1001,7 +1050,7 @@ public class RisuNativePlugin extends Plugin {
                     fos.flush();
                 }
                 Uri contentUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", outFile);
-                getActivity().runOnUiThread(() -> {
+                act.runOnUiThread(() -> {
                     try {
                         ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
                         if (cm == null) {
@@ -1022,7 +1071,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "copyImageToClipboard failed", e);
                 call.reject("Failed to copy image: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     // ==================== Native SQLite WAL Storage Methods ====================
@@ -1033,7 +1082,7 @@ public class RisuNativePlugin extends Plugin {
 
     @PluginMethod
     public void getLocalServerInfo(PluginCall call) {
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 RisuLocalStorageServer server = getOrStartLocalServer(getContext());
                 JSObject ret = new JSObject();
@@ -1044,7 +1093,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "getLocalServerInfo failed", e);
                 call.reject("Failed to start local storage server: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1055,7 +1104,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing key");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 byte[] bytes = (dataBase64 != null && !dataBase64.isEmpty())
                     ? Base64.decode(dataBase64, Base64.DEFAULT)
@@ -1066,7 +1115,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteSet failed for key: " + key, e);
                 call.reject("sqliteSet failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1076,7 +1125,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing items");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 int written = getSqliteStore().putBatchStreaming(new RisuSqliteStore.BatchSource() {
                     @Override
@@ -1107,7 +1156,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteSetBatch failed", e);
                 call.reject("sqliteSetBatch failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1118,7 +1167,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing fromKey or toKey");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 boolean copied = getSqliteStore().copyKey(fromKey, toKey);
                 JSObject ret = new JSObject();
@@ -1128,7 +1177,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteCopyKey failed: " + fromKey + " -> " + toKey, e);
                 call.reject("sqliteCopyKey failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1138,7 +1187,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing key");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 String streamId = getSqliteStore().openWriteStream(key);
                 JSObject ret = new JSObject();
@@ -1148,7 +1197,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteWriteOpen failed for key: " + key, e);
                 call.reject("sqliteWriteOpen failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1159,7 +1208,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing streamId");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 if (chunkBase64 != null && !chunkBase64.isEmpty()) {
                     byte[] bytes = Base64.decode(chunkBase64, Base64.DEFAULT);
@@ -1170,7 +1219,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteWriteChunk failed: " + streamId, e);
                 call.reject("sqliteWriteChunk failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1180,7 +1229,7 @@ public class RisuNativePlugin extends Plugin {
             call.reject("Missing streamId");
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 getSqliteStore().commitWriteStream(streamId);
                 call.resolve();
@@ -1188,7 +1237,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteWriteCommit failed: " + streamId, e);
                 call.reject("sqliteWriteCommit failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1198,13 +1247,13 @@ public class RisuNativePlugin extends Plugin {
             call.resolve();
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 getSqliteStore().abortWriteStream(streamId);
             } catch (Exception ignored) {
             }
             call.resolve();
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1214,7 +1263,7 @@ public class RisuNativePlugin extends Plugin {
             call.resolve();
             return;
         }
-        sqliteWriteExecutor.execute(() -> {
+        tryExecute(sqliteWriteExecutor, () -> {
             try {
                 getSqliteStore().remove(key);
                 call.resolve();
@@ -1222,7 +1271,7 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteRemove failed for key: " + key, e);
                 call.reject("sqliteRemove failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
@@ -1234,7 +1283,7 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 boolean exists = getSqliteStore().hasKey(key);
                 JSObject ret = new JSObject();
@@ -1246,13 +1295,13 @@ public class RisuNativePlugin extends Plugin {
                 ret.put("exists", false);
                 call.resolve(ret);
             }
-        });
+        }, call);
     }
 
     @PluginMethod
     public void sqliteKeys(PluginCall call) {
         String prefix = call.getString("prefix", "");
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 List<String> keys = getSqliteStore().listKeys(prefix);
                 com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
@@ -1266,13 +1315,13 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteKeys failed", e);
                 call.reject("sqliteKeys failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 
     @PluginMethod
     public void sqliteListWithSizes(PluginCall call) {
         String prefix = call.getString("prefix", "");
-        ioExecutor.execute(() -> {
+        tryExecute(ioExecutor, () -> {
             try {
                 List<RisuSqliteStore.KeySize> list = getSqliteStore().listKeysWithSizes(prefix);
                 com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
@@ -1289,6 +1338,6 @@ public class RisuNativePlugin extends Plugin {
                 Log.e(TAG, "sqliteListWithSizes failed", e);
                 call.reject("sqliteListWithSizes failed: " + e.getMessage());
             }
-        });
+        }, call);
     }
 }

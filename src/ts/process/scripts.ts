@@ -12,6 +12,8 @@ import { runLuaEditTrigger } from "./scriptings";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { runTrigger } from "./triggers";
 import { isCapacitor } from "../platform";
+import { getChatVarRevision } from "../parser/chatVar.svelte";
+import { BoundedTwoLevelLruCache } from "../util/boundedLruCache";
 
 const dreg = /{{data}}/g
 const randomness = /\|\|\|/g
@@ -39,19 +41,23 @@ export function exportRegex(s?:customscript[]){
     alertNormal(language.successExport)
 }
 
-export function exportSingleRegex(script: customscript){
+export async function exportSingleRegex(script: customscript){
     if(!script) return
-    const safeName = (script.comment || 'unnamed_script')
-        .trim()
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .replace(/\s+/g, '_')
-        .slice(0, 64) || 'unnamed_script'
-    const data = Buffer.from(JSON.stringify({
-        type: 'regex',
-        data: [script]
-    }, null, 2), 'utf-8')
-    downloadFile(`${safeName}_regex.json`, data)
-    alertNormal(language.successExport)
+    try {
+        const safeName = (script.comment || 'unnamed_script')
+            .trim()
+            .replace(/[\\/:*?"<>|]/g, '_')
+            .replace(/\s+/g, '_')
+            .slice(0, 64) || 'unnamed_script'
+        const data = Buffer.from(JSON.stringify({
+            type: 'regex',
+            data: [script]
+        }, null, 2), 'utf-8')
+        await downloadFile(`${safeName}_regex.json`, data)
+        alertNormal(language.successExport)
+    } catch (error) {
+        alertError(error)
+    }
 }
 
 export async function importRegex(o?:customscript[]):Promise<customscript[]>{
@@ -84,12 +90,11 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 
 let bestMatchCache = new Map<string, string>()
 const BEST_MATCH_CACHE_MAX = isCapacitor ? 250 : 1000
-let processScriptCache = new Map<string, Map<string, string>>()
-let processScriptCacheOrder: [string, string, number][] = []
-let processScriptCacheCount = 0
-let processScriptCacheChars = 0
-const PROCESS_SCRIPT_CACHE_MAX_ENTRIES = isCapacitor ? 100 : 300
-const PROCESS_SCRIPT_CACHE_MAX_CHARS = (isCapacitor ? 3 : 16) * 1024 * 1024
+const processScriptCache = new BoundedTwoLevelLruCache<string>(
+    isCapacitor ? 100 : 300,
+    (isCapacitor ? 3 : 16) * 1024 * 1024,
+    (val) => val.length
+)
 
 const COMPILED_REGEX_CACHE_MAX = isCapacitor ? 256 : 512
 const compiledRegexCache = new Map<string, RegExp>()
@@ -162,23 +167,36 @@ function getScriptStaticHash(script: customscript): string {
     return hash
 }
 
-const preparedOutCache = new WeakMap<customscript, { rawOut: string; noEndNl: boolean; prepared: string }>()
+const PREPARED_OUT_CACHE_MAX = isCapacitor ? 128 : 256
+const preparedOutCache = new Map<string, string>()
 
 function getPreparedOutScript(script: customscript, noEndNl: boolean): string {
-    const cached = preparedOutCache.get(script)
-    if (cached && cached.rawOut === script.out && cached.noEndNl === noEndNl) {
-        return cached.prepared
+    const key = `${noEndNl ? '1' : '0'}\0${script.out}`
+    const cached = preparedOutCache.get(key)
+    if (cached !== undefined) {
+        return cached
     }
     let outScript = script.out.replaceAll("$n", "\n").replace(dreg, "$&")
     if (outScript.endsWith('>') && !noEndNl) {
         outScript += '\n'
     }
-    preparedOutCache.set(script, { rawOut: script.out, noEndNl, prepared: outScript })
+    preparedOutCache.set(key, outScript)
+    if (preparedOutCache.size > PREPARED_OUT_CACHE_MAX) {
+        const oldest = preparedOutCache.keys().next().value
+        if (oldest !== undefined) preparedOutCache.delete(oldest)
+    }
     return outScript
 }
 
-function generateScriptCacheBucket(scripts: customscript[], mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
-    let key = `${mode}|${chatID}|${cbsConditions.firstmsg ? 1 : 0}|${cbsConditions.chatRole ?? ''}`
+function generateScriptCacheBucket(
+    charId: string,
+    scripts: customscript[],
+    mode: ScriptMode,
+    chatID = -1,
+    cbsConditions: CbsConditions = {},
+    dynamicAssetsFlag = 0
+) {
+    let key = `${charId}|${mode}|${chatID}|${cbsConditions.firstmsg ? 1 : 0}|${cbsConditions.chatRole ?? ''}|${dynamicAssetsFlag}|${getChatVarRevision()}`
     for (const script of scripts) {
         if(script.type !== mode){
             continue
@@ -194,51 +212,15 @@ function generateScriptCacheBucket(scripts: customscript[], mode: ScriptMode, ch
 }
 
 function cacheScript(bucket:string, inputData:string, result:string){
-    if (result.length > PROCESS_SCRIPT_CACHE_MAX_CHARS / 2) {
-        return
-    }
-    let inner = processScriptCache.get(bucket)
-    if (!inner) {
-        inner = new Map<string, string>()
-        processScriptCache.set(bucket, inner)
-    }
-    const prev = inner.get(inputData)
-    if (prev !== undefined) {
-        processScriptCacheChars -= prev.length
-        processScriptCacheCount--
-    }
-    inner.set(inputData, result)
-    processScriptCacheChars += result.length
-    processScriptCacheCount++
-    processScriptCacheOrder.push([bucket, inputData, result.length])
-
-    while (processScriptCacheCount > PROCESS_SCRIPT_CACHE_MAX_ENTRIES || processScriptCacheChars > PROCESS_SCRIPT_CACHE_MAX_CHARS){
-        const oldest = processScriptCacheOrder.shift()
-        if (!oldest) break
-        const [ob, ok, olen] = oldest
-        const oInner = processScriptCache.get(ob)
-        if (!oInner) continue
-        const cur = oInner.get(ok)
-        if (cur !== undefined && cur.length === olen) {
-            oInner.delete(ok)
-            processScriptCacheChars -= cur.length
-            processScriptCacheCount--
-            if (oInner.size === 0) processScriptCache.delete(ob)
-        }
-    }
+    processScriptCache.set(bucket, inputData, result)
 }
 
 function getScriptCache(bucket:string, inputData:string){
-    const inner = processScriptCache.get(bucket)
-    if (!inner) return undefined
-    return inner.get(inputData)
+    return processScriptCache.get(bucket, inputData)
 }
 
 export function resetScriptCache(){
-    processScriptCache = new Map()
-    processScriptCacheOrder = []
-    processScriptCacheCount = 0
-    processScriptCacheChars = 0
+    processScriptCache.clear()
 }
 
 export function trimScriptCaches(aggressive: boolean = false){
@@ -246,6 +228,7 @@ export function trimScriptCaches(aggressive: boolean = false){
     bestMatchCache.clear()
     if (aggressive) {
         compiledRegexCache.clear()
+        preparedOutCache.clear()
     }
 }
 
@@ -300,7 +283,8 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
     data = parseScriptCBS(data, chatID, cbsConditions)
     const initialData = data
     const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
-    const cacheBucket = generateScriptCacheBucket(scripts, mode, chatID, cbsConditions)
+    const dynamicAssetsFlag = (db.dynamicAssets ? 1 : 0) | (db.dynamicAssetsEditDisplay ? 2 : 0)
+    const cacheBucket = generateScriptCacheBucket(char?.chaId ?? '', scripts, mode, chatID, cbsConditions, dynamicAssetsFlag)
     const cached = getScriptCache(cacheBucket, initialData)
     if(cached !== undefined){
         return {data: cached, emoChanged: false}
@@ -351,6 +335,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
             const reg = getCompiledRegex(input, flag)
             if(hasAtAction || pscript.actions.length > 0){
                 if(reg.test(data)){
+                    reg.lastIndex = 0
                     const outScript = getPreparedOutScript(script, pscript.actions.includes('no_end_nl'))
                     if(outScript.startsWith('@@emo ')){
                         const emoName = script.out.substring(6).trim()
@@ -446,6 +431,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                             pointer--
                         }
 
+                        reg.lastIndex = 0
                         const r = lastChat.match(reg)
                         const beforeRepeat = data
                         if(!v){

@@ -46,6 +46,7 @@ import { getColdStorageItem, makeColdData } from "./process/coldstorage.svelte";
 import { attachFetchLogToResponse, pipeFetchLogEntry } from "./fetchLogPipe";
 import { isTauri, isCapacitor, isNodeServer } from "./platform";
 import { CapacitorDownloadWriter, base64ToUint8, capacitorSaveFileToDownloads, ensureCapacitorAssetUrl, getRisuNativePlugin, mirrorCapacitorAsset, uint8ToBase64, utf8ToHex } from "./capacitorBridge";
+import { detectMediaMime, getPathBasename, hashChunks64, sharedTextEncoder } from "./storage/binaryUtils";
 import { isLocalNetworkUrl } from "./network/localNetwork";
 import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
 import { getNodeServerProxyAuth } from "./storage/nodeStorage";
@@ -74,10 +75,13 @@ export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer |
         dat = Buffer.from(dat, 'utf-8')
     }
     const data = new Uint8Array(dat)
-    const downloadURL = (data: string, fileName: string) => {
+    const downloadURL = (data: string, fileName: string, skipCapIntercept = false) => {
         const a = document.createElement('a')
         a.href = data
         a.download = fileName
+        if (skipCapIntercept) {
+            a.dataset.risuSkipCapIntercept = '1'
+        }
         document.body.appendChild(a)
         a.style.display = 'none'
         a.click()
@@ -98,7 +102,7 @@ export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer |
         }
         const blob = new Blob([data], { type: 'application/octet-stream' })
         const url = URL.createObjectURL(blob)
-        downloadURL(url, name)
+        downloadURL(url, name, true)
         setTimeout(() => URL.revokeObjectURL(url), 10000)
     }
     else {
@@ -116,11 +120,12 @@ export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer |
 }
 
 let fileCache: {
-    origin: (string | null)[], res: (Uint8Array | 'loading' | 'done' | 'failed')[]
+    origin: (string | null)[], res: (Uint8Array | string)[]
 } = {
     origin: [],
     res: []
 }
+let fileCacheGeneration = 0
 
 /**
  * Lets getFileSrc try a file again after it was saved, if an earlier attempt failed.
@@ -139,6 +144,7 @@ let checkedPaths: string[] = []
 
 export function trimGlobalApiCaches() {
     if (!usingSw && fileCache.origin.length > 0) {
+        fileCacheGeneration += 1
         fileCache.origin = []
         fileCache.res = []
     }
@@ -224,68 +230,49 @@ export async function getFileSrc(loc: string) {
             }
         }
         else {
+            const gen = fileCacheGeneration
             let ind = fileCache.origin.indexOf(loc)
-            const detectMime = (bytes: Uint8Array, p: string): string => {
-                if (bytes.length >= 12) {
-                    // PNG: 89 50 4E 47
-                    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'image/png'
-                    // JPEG: FF D8 FF
-                    if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'image/jpeg'
-                    // GIF: 47 49 46 38
-                    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif'
-                    // WEBP: RIFF....WEBP
-                    if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
-                        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
-                    // AVIF: ....ftypavif / ftypavis
-                    if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70 &&
-                        bytes[8] === 0x61 && bytes[9] === 0x76 && bytes[10] === 0x69) return 'image/avif'
-                }
-                const ext = p.split('.').pop()?.toLowerCase() ?? ''
-                switch (ext) {
-                    case 'jpg': case 'jpeg': return 'image/jpeg'
-                    case 'webp': return 'image/webp'
-                    case 'gif': return 'image/gif'
-                    case 'avif': return 'image/avif'
-                    case 'svg': return 'image/svg+xml'
-                    case 'mp3': return 'audio/mpeg'
-                    case 'wav': return 'audio/wav'
-                    case 'ogg': return 'audio/ogg'
-                    case 'flac': return 'audio/flac'
-                    case 'mp4': return 'video/mp4'
-                    case 'webm': return 'video/webm'
-                    default: return 'image/png'
-                }
-            }
             if (ind !== -1) {
-                while (fileCache.res[ind] === 'loading') {
+                while (fileCacheGeneration === gen && fileCache.res[ind] === 'loading') {
                     await sleep(10)
                 }
-                const f = fileCache.res[ind]
-                if (typeof f === 'string') {
-                    return (f === 'done' || f === 'failed') ? '' : f
+                if (fileCacheGeneration === gen && fileCache.origin[ind] === loc) {
+                    const f = fileCache.res[ind]
+                    if (typeof f === 'string') {
+                        return (f === 'done' || f === 'failed') ? '' : f
+                    }
+                    return f ? `data:image/png;base64,${uint8ToBase64(f)}` : ''
                 }
-                return f ? `data:image/png;base64,${uint8ToBase64(f)}` : ''
             }
+            const writeGen = fileCacheGeneration
             ind = fileCache.origin.length
             fileCache.origin.push(loc)
             fileCache.res.push('loading')
             try {
                 const raw = await forageStorage.getItem(loc) as unknown as Uint8Array | ArrayBuffer | null
                 if (!raw) {
-                    fileCache.res[ind] = 'failed'
+                    if (fileCacheGeneration === writeGen && fileCache.origin[ind] === loc) {
+                        fileCache.res[ind] = 'failed'
+                    }
                     return ''
                 }
                 const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
                 if (bytes.byteLength === 0) {
-                    fileCache.res[ind] = 'failed'
+                    if (fileCacheGeneration === writeGen && fileCache.origin[ind] === loc) {
+                        fileCache.res[ind] = 'failed'
+                    }
                     return ''
                 }
-                const mime = detectMime(bytes, loc)
+                const mime = detectMediaMime(bytes, loc)
                 const dataUri = `data:${mime};base64,${uint8ToBase64(bytes)}`
-                fileCache.res[ind] = dataUri as unknown as Uint8Array
+                if (fileCacheGeneration === writeGen && fileCache.origin[ind] === loc) {
+                    fileCache.res[ind] = dataUri
+                }
                 return dataUri
             } catch (error) {
-                fileCache.res[ind] = 'failed'
+                if (fileCacheGeneration === writeGen && fileCache.origin[ind] === loc) {
+                    fileCache.res[ind] = 'failed'
+                }
                 throw error
             }
         }
@@ -318,15 +305,7 @@ export async function readImage(data: string) {
     }
 }
 
-/**
- * Saves an asset file with the given data, custom ID, and file name.
- * 
- * @param {Uint8Array} data - The data of the asset file.
- * @param {string} [customId=''] - The custom ID for the asset file.
- * @param {string} [fileName=''] - The name of the asset file.
- * @returns {Promise<string>} - A promise that resolves to the path of the saved asset file.
- */
-export async function saveAsset(data: Uint8Array, customId: string = '', fileName: string = '') {
+async function resolveAssetKey(data: Uint8Array, customId: string = '', fileName: string = ''): Promise<string> {
     let id = ''
     if (customId !== '') {
         id = customId
@@ -342,14 +321,26 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
     if (fileName && fileName.split('.').length > 0) {
         fileExtension = fileName.split('.').pop()
     }
+    return `assets/${id}.${fileExtension}`
+}
+
+/**
+ * Saves an asset file with the given data, custom ID, and file name.
+ * 
+ * @param {Uint8Array} data - The data of the asset file.
+ * @param {string} [customId=''] - The custom ID for the asset file.
+ * @param {string} [fileName=''] - The name of the asset file.
+ * @returns {Promise<string>} - A promise that resolves to the path of the saved asset file.
+ */
+export async function saveAsset(data: Uint8Array, customId: string = '', fileName: string = '') {
+    const form = await resolveAssetKey(data, customId, fileName)
     if (isTauri) {
-        await writeFile(`assets/${id}.${fileExtension}`, data, {
+        await writeFile(form, data, {
             baseDir: BaseDirectory.AppData
         });
-        return `assets/${id}.${fileExtension}`
+        return form
     }
     else {
-        let form = `assets/${id}.${fileExtension}`
         const replacer = await forageStorage.setItem(form, data)
         if (isCapacitor && !replacer && !forageStorage.isCapacitorSqlite) {
             void mirrorCapacitorAsset(form, data)
@@ -383,22 +374,7 @@ export async function saveAssetsBatch(
     const paths: string[] = new Array(entries.length)
     for (let i = 0; i < entries.length; i++) {
         const entry = entries[i]
-        let id = ''
-        if (entry.customId && entry.customId !== '') {
-            id = entry.customId
-        }
-        else {
-            try {
-                id = await hasher(entry.data)
-            } catch (error) {
-                id = uuidv4()
-            }
-        }
-        let fileExtension: string = 'png'
-        if (entry.fileName && entry.fileName.split('.').length > 0) {
-            fileExtension = entry.fileName.split('.').pop()
-        }
-        const form = `assets/${id}.${fileExtension}`
+        const form = await resolveAssetKey(entry.data, entry.customId ?? '', entry.fileName ?? '')
         paths[i] = form
         batchItems[i] = { key: form, value: entry.data }
     }
@@ -450,10 +426,32 @@ const pendingCharacterSaves = new Set<string>()
 let pendingCharacterSavesSince: number | null = null
 let pendingCharacterSavesDueAt = 0
 
-let notifyDbChangedHook: ((chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) => void) | null = null
-let wakeSaveLoopHook: (() => void) | null = null
+type MarkDbChangedOpts = {
+    immediate?: boolean
+    fullReload?: boolean
+    modules?: boolean
+    botPreset?: boolean
+    loadouts?: boolean
+    plugins?: boolean
+    pluginCustomStorage?: boolean
+}
 
-export function markDbChanged(chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) {
+let notifyDbChangedHook: ((chaId?: string, opts?: MarkDbChangedOpts) => void) | null = null
+let wakeSaveLoopHook: (() => void) | null = null
+let saveDbPaused = false
+
+/**
+ * Suspends background saveDb() writes and pagehide/visibilitychange flushes during
+ * atomic backup restoration so an active save pass can never overwrite a restored database.
+ */
+export function setSaveDbPaused(paused: boolean) {
+    saveDbPaused = paused
+    if (!paused) {
+        wakeSaveLoopHook?.()
+    }
+}
+
+export function markDbChanged(chaId?: string, opts?: MarkDbChangedOpts) {
     if (opts?.fullReload) {
         requiresFullEncoderReload.state = true
     }
@@ -486,41 +484,6 @@ export function markCharactersForSave(chaIds: Iterable<string>) {
 
 function pendingCharacterSavesDue() {
     return pendingCharacterSaves.size > 0 && performance.now() >= pendingCharacterSavesDueAt
-}
-
-/**
- * Dual independent 32-bit hashes (FNV-1a + DJB2-XOR mix) computed in a single pass
- * for effective 64-bit change detection with negligible collision probability.
- */
-function hashBytes64(data: Uint8Array): [number, number] {
-    let h1 = 0x811c9dc5
-    let h2 = 5381
-    const len = data.length
-    for (let i = 0; i < len; i++) {
-        const b = data[i]
-        h1 ^= b
-        h1 = Math.imul(h1, 0x01000193)
-        h2 = ((h2 << 5) + h2) ^ b
-    }
-    return [h1 >>> 0, h2 >>> 0]
-}
-
-function hashChunks64(chunks: Uint8Array[]): { totalLen: number; hash1: number; hash2: number } {
-    let h1 = 0x811c9dc5
-    let h2 = 5381
-    let totalLen = 0
-    for (let c = 0; c < chunks.length; c++) {
-        const data = chunks[c]
-        const len = data.length
-        totalLen += len
-        for (let i = 0; i < len; i++) {
-            const b = data[i]
-            h1 ^= b
-            h1 = Math.imul(h1, 0x01000193)
-            h2 = ((h2 << 5) + h2) ^ b
-        }
-    }
-    return { totalLen, hash1: h1 >>> 0, hash2: h2 >>> 0 }
 }
 
 /**
@@ -647,18 +610,8 @@ export async function saveDb() {
         changeTracker.pluginCustomStorage ||= pending.pluginCustomStorage
     }
 
-    // On Android native SQLite WAL storage, skip redundant per-block IndexedDB cache writes
-    // and gzip-compress static blocks (plugins/modules/preset/cold chars) to cut RAM & disk size by ~65%.
-    let encoder = new RisuSaveEncoder({
-        cache: !isCapacitor,
-        splitChats: wantsSplitChats(),
-        compressStaticBlocks: isCapacitor && !forageStorage.isAccount
-    })
-    await encoder.init(getDatabase(), {
-        compression: forageStorage.isAccount,
-        kv: saveKV
-    })
-
+    // Register reactive tracking and lifecycle flush hooks BEFORE async encoder.init()
+    // so any user/plugin edits made during startup compression are never missed.
     $effect.root(() => {
 
         let selIdState = $state(0)
@@ -690,17 +643,42 @@ export async function saveDb() {
         }
 
         function flushPendingSaveNow() {
-            if (saveTimeout || changed || saveKV.hasDirty()) {
+            if (saveDbPaused) {
+                return
+            }
+            if (saveTimeout || changed || saveKV.hasDirty() || pendingCharacterSaves.size > 0) {
+                if (pendingCharacterSaves.size > 0) {
+                    pendingCharacterSavesDueAt = 0
+                }
                 triggerSaveNow();
             }
         }
 
-        notifyDbChangedHook = (chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) => {
-            if (chaId && !changeTracker.character.includes(chaId)) {
-                changeTracker.character.unshift(chaId)
+        notifyDbChangedHook = (chaId?: string, opts?: MarkDbChangedOpts) => {
+            if (chaId) {
+                // Append (never unshift!) so index [0] remains the sticky currently-selected character,
+                // and mark allChats so splitChatSaving persists edits to non-active chats too.
+                if (!changeTracker.character.includes(chaId)) {
+                    changeTracker.character.push(chaId)
+                }
+                if (!changeTracker.allChats.includes(chaId)) {
+                    changeTracker.allChats.push(chaId)
+                }
             }
             if (opts?.modules) {
                 changeTracker.modules = true
+            }
+            if (opts?.botPreset) {
+                changeTracker.botPreset = true
+            }
+            if (opts?.loadouts) {
+                changeTracker.loadouts = true
+            }
+            if (opts?.plugins) {
+                changeTracker.plugins = true
+            }
+            if (opts?.pluginCustomStorage) {
+                changeTracker.pluginCustomStorage = true
             }
             if (opts?.immediate) {
                 triggerSaveNow()
@@ -757,6 +735,18 @@ export async function saveDb() {
         })
     })
 
+    // On Android native SQLite WAL storage, skip redundant per-block IndexedDB cache writes
+    // and gzip-compress static blocks (plugins/modules/preset/cold chars) to cut RAM & disk size by ~65%.
+    let encoder = new RisuSaveEncoder({
+        cache: !isCapacitor,
+        splitChats: wantsSplitChats(),
+        compressStaticBlocks: isCapacitor && !forageStorage.isAccount
+    })
+    await encoder.init(getDatabase(), {
+        compression: forageStorage.isAccount,
+        kv: saveKV
+    })
+
     let savetrys = 0
     let pausedForSionywLogin = false
     let lastSavedLen = -1
@@ -766,6 +756,10 @@ export async function saveDb() {
     const CAPACITOR_BACKUP_INTERVAL_MS = 60_000
     await waitForSaveSignal(1000)
     while (true) {
+        if (saveDbPaused) {
+            await waitForSaveSignal(500)
+            continue
+        }
         if (pausedForSionywLogin) {
             if (!changed) {
                 await sleep(500)
@@ -856,105 +850,75 @@ export async function saveDb() {
             // the encoder consumes its argument; keep toSave intact in case this attempt fails
             await encoder.set(db, safeStructuredClone(toSave))
             const useZeroCopyChunks = !isTauri && !forageStorage.isAccount && forageStorage.isCapacitorSqlite
-            if (useZeroCopyChunks) {
-                const chunks = encoder.encodeChunks()
-                if (!chunks) {
-                    saveKV.markDirty(kvDirty)
-                    restoreDirty(toSave)
-                    toSave = null
-                    markCharactersForSave(characterDirty)
-                    await sleep(1000)
-                    continue
+            const encodedChunks = useZeroCopyChunks ? encoder.encodeChunks() : null
+            const encodedBuffer = useZeroCopyChunks ? null : encoder.encode()
+            if ((useZeroCopyChunks && !encodedChunks) || (!useZeroCopyChunks && !encodedBuffer)) {
+                saveKV.markDirty(kvDirty)
+                restoreDirty(toSave)
+                toSave = null
+                markCharactersForSave(characterDirty)
+                await sleep(1000)
+                continue
+            }
+            const dbData = encodedBuffer ? new Uint8Array(encodedBuffer) : null
+            const { totalLen, hash1, hash2 } = hashChunks64(encodedChunks ?? [dbData!])
+            const isIdenticalToLastSave = (
+                lastSavedLen >= 0 &&
+                totalLen === lastSavedLen &&
+                hash1 === lastSavedHash1 &&
+                hash2 === lastSavedHash2 &&
+                kvDirty.length === 0
+            )
+            if (isIdenticalToLastSave) {
+                savetrys = 0
+                saving.state = false
+                if (!changed) {
+                    await waitForSaveSignal(250)
                 }
-                const { totalLen, hash1, hash2 } = hashChunks64(chunks)
-                const isIdenticalToLastSave = (
-                    lastSavedLen >= 0 &&
-                    totalLen === lastSavedLen &&
-                    hash1 === lastSavedHash1 &&
-                    hash2 === lastSavedHash2 &&
-                    kvDirty.length === 0
-                )
-                if (isIdenticalToLastSave) {
-                    savetrys = 0
-                    saving.state = false
-                    if (!changed) {
-                        await waitForSaveSignal(250)
-                    }
-                    continue
-                }
-                await forageStorage.setItemChunks('database/database.bin', chunks)
+                continue
+            }
+
+            if (useZeroCopyChunks && encodedChunks) {
+                await forageStorage.setItemChunks('database/database.bin', encodedChunks)
                 const now = Date.now()
-                const shouldWriteBackup = lastBackupAt === 0 || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
-                if (shouldWriteBackup) {
+                if (lastBackupAt === 0 || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)) {
                     const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
                     const copiedNatively = await forageStorage.copyItem('database/database.bin', backupKey)
                     if (!copiedNatively) {
-                        await forageStorage.setItemChunks(backupKey, chunks)
+                        await forageStorage.setItemChunks(backupKey, encodedChunks)
                     }
                     lastBackupAt = now
                     await getDbBackups()
                 }
-                lastSavedLen = totalLen
-                lastSavedHash1 = hash1
-                lastSavedHash2 = hash2
             }
-            else {
-                const encoded = encoder.encode()
-                if (!encoded) {
-                    saveKV.markDirty(kvDirty)
-                    restoreDirty(toSave)
-                    toSave = null
-                    markCharactersForSave(characterDirty)
-                    await sleep(1000)
-                    continue
+            else if (isTauri && dbData) {
+                await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
+                await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
+                if (!forageStorage.isAccount) {
+                    await getDbBackups()
                 }
-                const dbData = new Uint8Array(encoded)
-                const [hash1, hash2] = hashBytes64(dbData)
-                const isIdenticalToLastSave = (
-                    lastSavedLen >= 0 &&
-                    dbData.byteLength === lastSavedLen &&
-                    hash1 === lastSavedHash1 &&
-                    hash2 === lastSavedHash2 &&
-                    kvDirty.length === 0
-                )
-                if (isIdenticalToLastSave) {
-                    savetrys = 0
-                    saving.state = false
-                    if (!changed) {
-                        await waitForSaveSignal(250)
-                    }
-                    continue
-                }
-
-                if (isTauri) {
-                    await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
-                    await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
-                }
-                else {
-                    await forageStorage.setItem('database/database.bin', dbData)
-                    if (!forageStorage.isAccount) {
-                        const now = Date.now()
-                        const shouldWriteBackup = !isCapacitor
-                            || lastBackupAt === 0
-                            || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
-                        if (shouldWriteBackup) {
-                            const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
-                            await forageStorage.setItem(backupKey, dbData)
-                            lastBackupAt = now
-                            await getDbBackups()
-                        }
-                    }
-                    if (forageStorage.isAccount) {
-                        await sleep(3000)
+            }
+            else if (dbData) {
+                await forageStorage.setItem('database/database.bin', dbData)
+                if (!forageStorage.isAccount) {
+                    const now = Date.now()
+                    const shouldWriteBackup = !isCapacitor
+                        || lastBackupAt === 0
+                        || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
+                    if (shouldWriteBackup) {
+                        const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
+                        await forageStorage.setItem(backupKey, dbData)
+                        lastBackupAt = now
+                        await getDbBackups()
                     }
                 }
-                lastSavedLen = dbData.byteLength
-                lastSavedHash1 = hash1
-                lastSavedHash2 = hash2
+                if (forageStorage.isAccount) {
+                    await sleep(3000)
+                }
             }
-            if (isTauri && !forageStorage.isAccount) {
-                await getDbBackups()
-            }
+            lastSavedLen = totalLen
+            lastSavedHash1 = hash1
+            lastSavedHash2 = hash2
             savetrys = 0
             toSave = null
             await saveDbKei()
@@ -989,7 +953,6 @@ export async function saveDb() {
                 console.error(error)
                 if (isCapacitor) {
                     changed = true
-                    await sleep(1000)
                 }
             }
             await sleep(1000)
@@ -1058,7 +1021,7 @@ async function canUseIndexedDbBackupFastPath(): Promise<boolean> {
     return driver === 'asyncStorage'
 }
 
-async function getDbBackupsFromIndexedDB(): Promise<number[] | null> {
+async function getDbBackupsFromIndexedDB(maxBackups = 20): Promise<number[] | null> {
     const db = await openWebLocalForageDb()
 
     if (!db) {
@@ -1103,7 +1066,7 @@ async function getDbBackupsFromIndexedDB(): Promise<number[] | null> {
 
         const deleteKeys: string[] = []
 
-        while (backups.length > 20) {
+        while (backups.length > maxBackups) {
             const last = backups.pop()
 
             if (last !== undefined) {
@@ -1164,7 +1127,7 @@ export async function getDbBackups() {
     else {
         const maxBackups = isCapacitor ? 8 : 20
         if (!forageStorage.isCapacitorSqlite && await canUseIndexedDbBackupFastPath()) {
-            const indexedBackups = await getDbBackupsFromIndexedDB()
+            const indexedBackups = await getDbBackupsFromIndexedDB(maxBackups)
 
             if (indexedBackups) {
                 return indexedBackups
@@ -1638,9 +1601,7 @@ const re = /\\/g;
  * @returns {string} - The basename of the path.
  */
 export function getBasename(data: string) {
-    const splited = data.replace(re, '/').split('/');
-    const lasts = splited[splited.length - 1];
-    return lasts;
+    return getPathBasename(data);
 }
 
 export async function getUncleanables(db: Database, uptype: 'basename' | 'pure' = 'basename') {
@@ -1690,6 +1651,13 @@ export function getUncleanablesSync(db: Database, uptype: 'basename' | 'pure' = 
 
     addUncleanable(db.customBackground);
     addUncleanable(db.userIcon);
+    if (Array.isArray(db.themePresets)) {
+        for (const preset of db.themePresets) {
+            if (preset?.customBackground) {
+                addUncleanable(preset.customBackground);
+            }
+        }
+    }
     const chars = options?.chars ?? db.characters
 
     for (let cha of chars) {
@@ -2027,7 +1995,7 @@ export class LocalWriter {
      * @param {Uint8Array} data - The data to write.
      */
     async writeBackup(name: string, data: Uint8Array): Promise<void> {
-        const encodedName = new TextEncoder().encode(getBasename(name))
+        const encodedName = sharedTextEncoder.encode(getBasename(name))
         const nameLength = new Uint32Array([encodedName.byteLength])
         await this.writer.write(new Uint8Array(nameLength.buffer))
         await this.writer.write(encodedName)
@@ -2061,6 +2029,14 @@ export class LocalWriter {
      */
     async close(): Promise<void> {
         await this.writer.close()
+    }
+
+    async abort(reason?: string): Promise<void> {
+        if (this.writer instanceof CapacitorDownloadWriter) {
+            await this.writer.abort(reason)
+        } else if (this.writer && 'abort' in this.writer && typeof this.writer.abort === 'function') {
+            try { await this.writer.abort(reason) } catch {}
+        }
     }
 }
 
@@ -2653,6 +2629,7 @@ export async function fetchNative(url: string, arg: {
         }
         else if (capStreamedFetch) {
             if (requestSignal && requestSignal.aborted) {
+                delete nativeFetchData[fetchId]
                 throw new Error('aborted')
             }
             arg.signal?.addEventListener('abort', cancelStreamedFetch, { once: true })
@@ -2782,7 +2759,7 @@ export async function fetchNative(url: string, arg: {
                 return await fetchViaProxyJobWs(url, {
                     body: realBody,
                     headers,
-                    method: arg.method,
+                    method: arg.method as "POST" | "GET" | "PUT" | "DELETE",
                     signal: requestSignal,
                     requestTimeoutMs: arg.requestTimeoutMs,
                     chatId: arg.chatId,
@@ -2939,6 +2916,7 @@ export async function loadInternalBackup() {
     ) : (await forageStorage.getItem(selectedBackup))
 
     const decoded = await decodeRisuSave(Buffer.from(data) as unknown as Uint8Array)
+    requiresFullEncoderReload.state = true
     setDatabase(decoded.database)
     saveKV.load(decoded.kv)
 

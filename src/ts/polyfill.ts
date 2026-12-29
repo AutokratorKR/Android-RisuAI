@@ -58,11 +58,16 @@ try {
       const origInstantiateStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly)
       WebAssembly.instantiateStreaming = async (source: Response | PromiseLike<Response>, importObject?: WebAssembly.Imports) => {
         const resp = await source
-        const fallbackClone = typeof resp?.clone === 'function' ? resp.clone() : null
+        const fallbackClone = (resp && !resp.bodyUsed && typeof resp.clone === 'function') ? resp.clone() : null
         try {
-          return await origInstantiateStreaming(resp, importObject)
+          const result = await origInstantiateStreaming(resp, importObject)
+          void fallbackClone?.body?.cancel().catch(() => {})
+          return result
         } catch (err) {
-          if (!fallbackClone) throw err
+          if (!fallbackClone || !resp?.ok || !(err instanceof TypeError)) {
+            void fallbackClone?.body?.cancel().catch(() => {})
+            throw err
+          }
           const bytes = await fallbackClone.arrayBuffer()
           return await WebAssembly.instantiate(bytes, importObject)
         }
@@ -72,11 +77,16 @@ try {
       const origCompileStreaming = WebAssembly.compileStreaming.bind(WebAssembly)
       WebAssembly.compileStreaming = async (source: Response | PromiseLike<Response>) => {
         const resp = await source
-        const fallbackClone = typeof resp?.clone === 'function' ? resp.clone() : null
+        const fallbackClone = (resp && !resp.bodyUsed && typeof resp.clone === 'function') ? resp.clone() : null
         try {
-          return await origCompileStreaming(resp)
+          const mod = await origCompileStreaming(resp)
+          void fallbackClone?.body?.cancel().catch(() => {})
+          return mod
         } catch (err) {
-          if (!fallbackClone) throw err
+          if (!fallbackClone || !resp?.ok || !(err instanceof TypeError)) {
+            void fallbackClone?.body?.cancel().catch(() => {})
+            throw err
+          }
           const bytes = await fallbackClone.arrayBuffer()
           return await WebAssembly.compile(bytes)
         }

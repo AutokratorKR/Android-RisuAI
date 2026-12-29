@@ -347,7 +347,7 @@ export function duplicateThemePreset(index: number) {
     db.themePresets = list;
 }
 
-export function deleteThemePreset(index: number): boolean {
+export function deleteThemePreset(index: number, themeOnly = false): boolean {
     ensureThemePresetsInitialized();
     const db = DBState.db;
     const list = [...(db.themePresets ?? [])];
@@ -357,7 +357,7 @@ export function deleteThemePreset(index: number): boolean {
     const curId = db.themePresetsId ?? 0;
     if (index === curId) {
         const nextIdx = Math.min(index, list.length - 1);
-        switchThemePreset(nextIdx, false);
+        switchThemePreset(nextIdx, false, themeOnly);
     } else if (index < curId) {
         db.themePresetsId = curId - 1;
     }

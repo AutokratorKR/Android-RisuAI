@@ -3,6 +3,7 @@ import { language } from "../../../lang";
 import { fetchNative, globalFetch } from "../../globalApi.svelte";
 import { isCapacitor } from "../../platform";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
+import { normalizeOllamaHost } from "../../model/ollama";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
 import { pluginProcess, pluginV2, type PluginV2ProviderResult } from "../../plugins/plugins.svelte";
 import { getCurrentCharacter, getCurrentChat, getDatabase, type character } from "../../storage/database.svelte";
@@ -1199,8 +1200,9 @@ async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDat
         }
     }
 
+    const resolvedOllamaHost = isCloud ? 'https://ollama.com' : normalizeOllamaHost(db.ollamaURL)
     const ollama = new Ollama({
-        host: isCloud ? 'https://ollama.com' : db.ollamaURL,
+        host: resolvedOllamaHost,
         headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
         fetch: (isCloud || isCapacitor) ? ollamaCloudFetch : undefined
     })

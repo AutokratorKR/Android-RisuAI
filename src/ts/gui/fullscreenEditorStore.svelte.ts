@@ -23,5 +23,7 @@ export function openFullscreenEditor(options: FullscreenEditorOptions) {
 
 export function closeFullscreenEditor() {
     fullscreenEditorStore.open = false;
+    fullscreenEditorStore.title = '';
+    fullscreenEditorStore.value = '';
     fullscreenEditorStore.onApply = null;
 }
