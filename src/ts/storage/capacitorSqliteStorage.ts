@@ -81,8 +81,8 @@ export class CapacitorSqliteStorage {
         }
 
         const MAX_SINGLE_BATCH_ITEM = 512 * 1024 // 512 KB
-        const MAX_BATCH_BYTES = 1536 * 1024 // 1.5 MB raw (~2 MB base64)
-        const MAX_BATCH_COUNT = 24
+        const MAX_BATCH_BYTES = 1024 * 1024 // 1 MB raw (~1.33 MB base64) for low Java heap pressure
+        const MAX_BATCH_COUNT = 16
 
         let currentBatch: { key: string; dataBase64: string }[] = []
         let currentBatchBytes = 0
@@ -165,6 +165,16 @@ export class CapacitorSqliteStorage {
         if (!plugin) return []
         const res = await plugin.sqliteListWithSizes({ prefix })
         return Array.isArray(res?.items) ? res.items : []
+    }
+
+    async copyItem(fromKey: string, toKey: string): Promise<boolean> {
+        const plugin = getRisuNativePlugin()
+        if (!plugin) return false
+        const res = await plugin.sqliteCopyKey({ fromKey, toKey })
+        if (res?.copied && toKey.startsWith("assets/")) {
+            markCapacitorAssetCached(toKey)
+        }
+        return !!res?.copied
     }
 
     async removeItem(key: string): Promise<void> {

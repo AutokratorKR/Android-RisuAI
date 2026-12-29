@@ -23,7 +23,7 @@
     import Check from "src/lib/UI/GUI/CheckInput.svelte";
     import Help from "src/lib/Others/Help.svelte";
     import TextAreaInput from "src/lib/UI/GUI/TextAreaInput.svelte";
-    import { getFileSrc, saveAsset, downloadFile } from "src/ts/globalApi.svelte";
+    import { getAssetThumbSrc, getFileSrc, saveAsset, downloadFile } from "src/ts/globalApi.svelte";
     import { alertInput, alertNormal, alertError } from "src/ts/alert";
     import { exportRegex, importRegex } from "src/ts/process/scripts";
     import { selectMultipleFile, selectSingleFile } from "src/ts/util";
@@ -35,12 +35,13 @@
         type AssetSortMode,
         type AssetViewerCallbacks,
     } from "src/ts/gui/assetViewerStore.svelte";
-    import { onDestroy } from "svelte";
+    import { onDestroy, untrack } from "svelte";
     import { DBState } from 'src/ts/stores.svelte';
     import { v4 } from "uuid";
 
     const ASSET_PICKER_EXTS = ['png', 'webp', 'mp4', 'mp3', 'gif', 'jpeg', 'jpg', 'ttf', 'otf', 'css', 'webm', 'woff', 'woff2', 'svg', 'avif'];
 
+    const ASSET_ROW_PAGE_SIZE = 40
     let submenu = $state(0)
     interface Props {
         currentModule: RisuModule;
@@ -48,6 +49,37 @@
 
     let { currentModule = $bindable() }: Props = $props();
     let assetUrlMap: Record<string, string> = $state({})
+    let assetSearch = $state('')
+    let assetVisibleCount = $state(ASSET_ROW_PAGE_SIZE)
+
+    let filteredModuleAssets = $derived.by(() => {
+        const list = currentModule?.assets
+        if (!Array.isArray(list)) return [] as { entry: [string, string, string]; origIdx: number }[]
+        const q = assetSearch.trim().toLowerCase()
+        const out: { entry: [string, string, string]; origIdx: number }[] = []
+        for (let idx = 0; idx < list.length; idx++) {
+            const entry = list[idx]
+            if (!entry) continue
+            if (!q || (entry[0] ?? '').toLowerCase().includes(q)) {
+                out.push({ entry, origIdx: idx })
+            }
+        }
+        return out
+    })
+
+    let visibleModuleAssets = $derived(filteredModuleAssets.slice(0, assetVisibleCount))
+
+    $effect(() => {
+        currentModule?.id
+        assetUrlMap = {}
+        assetSearch = ''
+        assetVisibleCount = ASSET_ROW_PAGE_SIZE
+    })
+
+    $effect(() => {
+        assetSearch
+        assetVisibleCount = ASSET_ROW_PAGE_SIZE
+    })
 
     // Grab-and-drag reordering for module assets (matches CharConfig additionalAssets UX)
     let assetTableBodyEl: HTMLTableSectionElement | null = $state(null)
@@ -226,21 +258,23 @@
         cleanupAssetRowDrag()
     })
 
-    // Lazy-load inline preview thumbnails only when the module assets tab is open
+    // Lazy-load 128px downscaled thumbnails ONLY when the module assets tab is open & ONLY for visible rows
     $effect(() => {
         if (submenu !== 5 || !DBState.db.useAdditionalAssetsPreview) return
-        const list = currentModule?.assets
-        if (!list) return
+        const items = visibleModuleAssets
         let cancelled = false
-        for (let i = 0; i < list.length; i++) {
-            const p = list[i]?.[1]
-            if (p && !assetUrlMap[p]) {
-                getFileSrc(p).then((filePath) => {
-                    if (!cancelled && filePath) {
-                        assetUrlMap[p] = filePath
-                    }
-                }).catch(() => {})
-            }
+        for (let idx = 0; idx < items.length; idx++) {
+            const entry = items[idx]?.entry
+            const p = entry?.[1]
+            if (!p || untrack(() => assetUrlMap[p])) continue
+            const ext = getAssetExtension(entry)
+            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)
+            const loader = isRasterImg ? getAssetThumbSrc(p, 128) : getFileSrc(p)
+            loader.then((filePath) => {
+                if (!cancelled && filePath) {
+                    assetUrlMap[p] = filePath
+                }
+            }).catch(() => {})
         }
         return () => {
             cancelled = true
@@ -282,7 +316,8 @@
         next[index] = updatedEntry
         currentModule.assets = next
         if (DBState.db.useAdditionalAssetsPreview) {
-            const src = await getFileSrc(newPath)
+            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(extension)
+            const src = isRasterImg ? await getAssetThumbSrc(newPath, 128) : await getFileSrc(newPath)
             if (src) assetUrlMap[newPath] = src
         }
         return updatedEntry
@@ -586,6 +621,12 @@
         </div>
     {/if}
 
+    {#if currentModule.assets.length > ASSET_ROW_PAGE_SIZE}
+        <div class="mb-2">
+            <TextInput size="sm" fullwidth bind:value={assetSearch} placeholder={`${language.search || '검색'} (${filteredModuleAssets.length}개)`} />
+        </div>
+    {/if}
+
     <div class="w-full max-w-full border border-selected rounded-md p-2">
         <table class="contain w-full max-w-full tabler mt-2">
             <tbody bind:this={assetTableBodyEl}>
@@ -615,8 +656,14 @@
                 <tr>
                     <td colspan="2" class="text-textcolor2">{language.noData}</td>
                 </tr>
+            {:else if visibleModuleAssets.length === 0}
+                <tr>
+                    <td colspan="2" class="text-textcolor2 text-xs py-2">검색 결과가 없습니다.</td>
+                </tr>
             {:else}
-                {#each currentModule.assets as assets, i (assets[1] + ':' + i)}
+                {#each visibleModuleAssets as item (item.entry[1] + ':' + item.origIdx)}
+                    {@const assets = item.entry}
+                    {@const i = item.origIdx}
                     {@const ext = getAssetExtension(assets)}
                     {@const viewable = isViewableAsset(assets)}
                     {@const thumbSrc = assetUrlMap[assets[1]]}
@@ -654,9 +701,9 @@
                                         {#if thumbSrc && DBState.db.useAdditionalAssetsPreview}
                                             {#if ext === 'mp4' || ext === 'webm'}
                                             <!-- svelte-ignore a11y_media_has_caption -->
-                                                <video controls class="w-28 rounded-md shrink-0"><source src={thumbSrc} type={ext === 'webm' ? 'video/webm' : 'video/mp4'}></video>
+                                                <video controls preload="none" class="w-28 rounded-md shrink-0"><source src={thumbSrc} type={ext === 'webm' ? 'video/webm' : 'video/mp4'}></video>
                                             {:else if ext === 'mp3'}
-                                                <audio controls class="w-40 h-10 rounded-md shrink-0" loop><source src={thumbSrc} type="audio/mpeg"></audio>
+                                                <audio controls preload="none" class="w-40 h-10 rounded-md shrink-0" loop><source src={thumbSrc} type="audio/mpeg"></audio>
                                             {:else if viewable}
                                                 <button
                                                     type="button"
@@ -664,7 +711,7 @@
                                                     title="크게 보기"
                                                     onclick={() => openModuleAssetPreview(i)}
                                                 >
-                                                    <img src={thumbSrc} class="block w-14 h-14 rounded-md object-cover object-top" alt={assets[0]}/>
+                                                    <img src={thumbSrc} loading="lazy" decoding="async" class="block w-14 h-14 rounded-md object-cover object-top" alt={assets[0]}/>
                                                 </button>
                                             {/if}
                                         {/if}
@@ -719,6 +766,30 @@
                         </td>
                     </tr>
                 {/each}
+                {#if assetVisibleCount < filteredModuleAssets.length}
+                    <tr>
+                        <td colspan="2" class="py-2 text-center">
+                            <div class="flex items-center justify-center gap-2">
+                                <button
+                                    type="button"
+                                    class="px-3 py-1.5 rounded border border-darkborderc bg-darkbg text-xs text-textcolor hover:border-blue-500 transition-colors"
+                                    onclick={() => { assetVisibleCount = Math.min(filteredModuleAssets.length, assetVisibleCount + ASSET_ROW_PAGE_SIZE) }}
+                                >
+                                    더 보기 ({assetVisibleCount} / {filteredModuleAssets.length})
+                                </button>
+                                {#if filteredModuleAssets.length <= 250}
+                                    <button
+                                        type="button"
+                                        class="px-3 py-1.5 rounded border border-darkborderc bg-darkbg/60 text-xs text-textcolor2 hover:text-textcolor transition-colors"
+                                        onclick={() => { assetVisibleCount = filteredModuleAssets.length }}
+                                    >
+                                        모두 보기
+                                    </button>
+                                {/if}
+                            </div>
+                        </td>
+                    </tr>
+                {/if}
             {/if}
             </tbody>
         </table>

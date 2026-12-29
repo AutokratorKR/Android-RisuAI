@@ -1003,36 +1003,62 @@ public class RisuNativePlugin extends Plugin {
 
     @PluginMethod
     public void sqliteSetBatch(PluginCall call) {
-        com.getcapacitor.JSArray itemsArr = call.getArray("items");
+        final com.getcapacitor.JSArray itemsArr = call.getArray("items");
         if (itemsArr == null) {
             call.reject("Missing items");
             return;
         }
-        List<RisuSqliteStore.BatchItem> batch = new ArrayList<>(itemsArr.length());
-        try {
-            for (int i = 0; i < itemsArr.length(); i++) {
-                org.json.JSONObject obj = itemsArr.getJSONObject(i);
-                String key = obj.optString("key", "");
-                String b64 = obj.optString("dataBase64", "");
-                if (key == null || key.isEmpty()) continue;
-                byte[] bytes = (b64 != null && !b64.isEmpty())
-                    ? Base64.decode(b64, Base64.DEFAULT)
-                    : new byte[0];
-                batch.add(new RisuSqliteStore.BatchItem(key, bytes));
-            }
-        } catch (Exception e) {
-            call.reject("Invalid batch payload: " + e.getMessage());
-            return;
-        }
         sqliteWriteExecutor.execute(() -> {
             try {
-                getSqliteStore().putBatch(batch);
+                int written = getSqliteStore().putBatchStreaming(new RisuSqliteStore.BatchSource() {
+                    @Override
+                    public int size() {
+                        return itemsArr.length();
+                    }
+
+                    @Override
+                    public String getKey(int index) {
+                        org.json.JSONObject obj = itemsArr.optJSONObject(index);
+                        return obj != null ? obj.optString("key", "") : "";
+                    }
+
+                    @Override
+                    public byte[] decodeData(int index) {
+                        org.json.JSONObject obj = itemsArr.optJSONObject(index);
+                        if (obj == null) return new byte[0];
+                        String b64 = obj.optString("dataBase64", "");
+                        return (b64 != null && !b64.isEmpty())
+                            ? Base64.decode(b64, Base64.DEFAULT)
+                            : new byte[0];
+                    }
+                });
                 JSObject ret = new JSObject();
-                ret.put("count", batch.size());
+                ret.put("count", written);
                 call.resolve(ret);
             } catch (Exception e) {
                 Log.e(TAG, "sqliteSetBatch failed", e);
                 call.reject("sqliteSetBatch failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void sqliteCopyKey(PluginCall call) {
+        String fromKey = call.getString("fromKey");
+        String toKey = call.getString("toKey");
+        if (fromKey == null || fromKey.isEmpty() || toKey == null || toKey.isEmpty()) {
+            call.reject("Missing fromKey or toKey");
+            return;
+        }
+        sqliteWriteExecutor.execute(() -> {
+            try {
+                boolean copied = getSqliteStore().copyKey(fromKey, toKey);
+                JSObject ret = new JSObject();
+                ret.put("copied", copied);
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "sqliteCopyKey failed: " + fromKey + " -> " + toKey, e);
+                call.reject("sqliteCopyKey failed: " + e.getMessage());
             }
         });
     }

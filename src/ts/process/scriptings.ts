@@ -20,6 +20,7 @@ import { tokenize } from "../tokenizer";
 import { fetchNative, readImage } from "../globalApi.svelte";
 import { loadLoreBookV3Prompt } from './lorebook.svelte';
 import { getPersonaPrompt, getUserName, getUserIcon } from '../util';
+import { isCapacitor } from '../platform';
 let luaFactory: LuaFactory
 let ScriptingSafeIds = new Set<string>()
 let ScriptingEditDisplayIds = new Set<string>()
@@ -44,12 +45,14 @@ interface LuaScriptingEngineState extends BasicScriptingEngineState {
 
 type ScriptingEngineState = LuaScriptingEngineState;
 
-const MAX_CACHED_LUA_ENGINES = 12
+// Each wasmoon LuaEngine allocates its own native WebAssembly linear memory (several MB each).
+// Keep at most 3 engines warm on Android to prevent WASM native OOM when switching across many Lua bots/modules.
+const MAX_CACHED_LUA_ENGINES = isCapacitor ? 3 : 12
 let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
 let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
 
-const LUA_CODE_HASH_CACHE_MAX = 32
+const LUA_CODE_HASH_CACHE_MAX = isCapacitor ? 16 : 32
 const luaCodeHashCache = new Map<string, string>()
 
 function hashLuaCodeOnly(code: string): string {
@@ -84,8 +87,8 @@ type LuaDisplayCacheEntry = {
     res: string
     lastMsgRef: string | undefined
 }
-const LUA_DISPLAY_CACHE_MAX_ENTRIES = 300
-const LUA_DISPLAY_CACHE_MAX_CHARS = 16 * 1024 * 1024
+const LUA_DISPLAY_CACHE_MAX_ENTRIES = isCapacitor ? 100 : 300
+const LUA_DISPLAY_CACHE_MAX_CHARS = isCapacitor ? 3 * 1024 * 1024 : 16 * 1024 * 1024
 let luaDisplayCache = new Map<string, Map<string, LuaDisplayCacheEntry>>()
 let luaDisplayCacheOrder: [string, string, number][] = []
 let luaDisplayCacheCount = 0
@@ -96,6 +99,30 @@ export function resetLuaDisplayCache() {
     luaDisplayCacheOrder = []
     luaDisplayCacheCount = 0
     luaDisplayCacheChars = 0
+}
+
+/**
+ * Releases Lua display caches and (under aggressive Android memory trim) closes idle cached WASM Lua engines.
+ */
+export function trimLuaMemory(aggressive: boolean = false) {
+    resetLuaDisplayCache()
+    luaCodeHashCache.clear()
+    const keepCount = aggressive ? 0 : 1
+    while (ScriptingEngines.size > keepCount) {
+        const oldestKey = ScriptingEngines.keys().next().value
+        if (oldestKey === undefined) break
+        const evicted = ScriptingEngines.get(oldestKey)
+        ScriptingEngines.delete(oldestKey)
+        if (evicted) {
+            void evicted.mutex.runExclusive(() => {
+                try {
+                    evicted.engine?.global.close()
+                } catch {}
+                evicted.engine = undefined
+                evicted.code = undefined
+            })
+        }
+    }
 }
 
 function getLuaDisplayCache(bucket: string, input: string, lastMsgRef: string | undefined): string | undefined {

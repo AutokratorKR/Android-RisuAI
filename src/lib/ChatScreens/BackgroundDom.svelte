@@ -3,41 +3,64 @@
     import { getChatVarRevision } from "src/ts/parser/chatVar.svelte";
     import { type character, type groupChat } from "src/ts/storage/database.svelte";
     import { DBState, moduleBackgroundEmbedding, ReloadGUIPointer, selIdState } from "src/ts/stores.svelte";
+    import { isCapacitor } from "src/ts/platform";
     import { onDestroy } from "svelte";
 
     // End-to-end LRU cache for compiled backgroundHTML across character switches.
     // Avoids re-running risuChatParser(479KB) + parseAdditionalAssets(1,365) +
     // processScriptFull(479KB) + DOMPurify + CSS scoper when returning to a heavy bot!
-    const BG_CACHE_MAX = 16
+    const BG_CACHE_MAX = isCapacitor ? 4 : 16
+    const BG_CACHE_MAX_CHARS = isCapacitor ? 3 * 1024 * 1024 : 16 * 1024 * 1024
     const bgDomCache = new Map<string, Map<string, string>>()
-    const bgDomOrder: [string, string][] = []
+    const bgDomOrder: [string, string, number][] = []
+    let bgDomChars = 0
     const VOLATILE_BG_CBS = /\{\{(?:random|pick|roll|time|date|isotime|isodate|idle_duration|lastmessage|lastcharmessage|lastusermessage|unixtime)/i
+
+    function clearBgDomCache() {
+        bgDomCache.clear()
+        bgDomOrder.length = 0
+        bgDomChars = 0
+    }
 
     function getCachedBg(bucket: string, raw: string): string | undefined {
         return bgDomCache.get(bucket)?.get(raw)
     }
 
     function setCachedBg(bucket: string, raw: string, md: string) {
+        if (md.length > BG_CACHE_MAX_CHARS / 2) return
         let inner = bgDomCache.get(bucket)
         if (!inner) {
             inner = new Map<string, string>()
             bgDomCache.set(bucket, inner)
         }
-        const had = inner.has(raw)
+        const prev = inner.get(raw)
+        if (prev !== undefined) {
+            bgDomChars -= prev.length
+        }
         inner.set(raw, md)
-        if (!had) {
-            bgDomOrder.push([bucket, raw])
-            while (bgDomOrder.length > BG_CACHE_MAX) {
-                const oldest = bgDomOrder.shift()
-                if (!oldest) break
-                const [ob, oraw] = oldest
-                const oInner = bgDomCache.get(ob)
-                if (oInner) {
+        bgDomChars += md.length
+        bgDomOrder.push([bucket, raw, md.length])
+        while (bgDomOrder.length > BG_CACHE_MAX || bgDomChars > BG_CACHE_MAX_CHARS) {
+            const oldest = bgDomOrder.shift()
+            if (!oldest) break
+            const [ob, oraw, olen] = oldest
+            const oInner = bgDomCache.get(ob)
+            if (oInner) {
+                const cur = oInner.get(oraw)
+                if (cur !== undefined && cur.length === olen) {
                     oInner.delete(oraw)
+                    bgDomChars -= cur.length
                     if (oInner.size === 0) bgDomCache.delete(ob)
                 }
             }
         }
+    }
+
+    const handleTrimMemory = () => {
+        clearBgDomCache()
+    }
+    if (typeof window !== 'undefined') {
+        window.addEventListener('risu:trim-memory', handleTrimMemory)
     }
 
     let backgroundHTML = $derived(DBState.db?.characters?.[selIdState.selId]?.backgroundHTML)
@@ -51,6 +74,9 @@
         if (pendingRaf) {
             cancelAnimationFrame(pendingRaf)
             pendingRaf = 0
+        }
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('risu:trim-memory', handleTrimMemory)
         }
     })
 

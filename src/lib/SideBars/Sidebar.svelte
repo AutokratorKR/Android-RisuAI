@@ -967,7 +967,7 @@
           >
           {#if char.type === 'normal'}
             <SidebarAvatar 
-              src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} 
+              src={char.img ? getCharImage(char.img, "plain", 160) : "/none.webp"} 
               size="56" 
               rounded={IconRounded} 
               name={char.name}
@@ -976,7 +976,7 @@
           {:else if char.type === "folder"}
             {#key char.color}
             {#key char.name}
-              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.img ? getCharImage(char.img, "plain") : ""}
+              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.img ? getCharImage(char.img, "plain", 160) : ""}
               oncontextmenu={(e) => {
                 e.preventDefault()
                 if (touchDrag || performance.now() < suppressClickUntil) return;
@@ -1081,7 +1081,7 @@
                   }}
                 >
                 <SidebarAvatar 
-                  src={char2.img ? getCharImage(char2.img, "plain") : "/none.webp"} 
+                  src={char2.img ? getCharImage(char2.img, "plain", 160) : "/none.webp"} 
                   size="56" 
                   rounded={IconRounded} 
                   name={char2.name}

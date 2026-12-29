@@ -475,7 +475,17 @@ function getEmoSrc(emoArr: string[][], emoPaths: AssetPaths) {
     }
 }
 
+const FILE_SRC_CACHE_MAX = isCapacitor ? 1000 : 4000
 const fileSrcCache = new Map<string, string>()
+
+function setFileSrcCacheEntry(path: string, url: string) {
+    if (!url) return
+    fileSrcCache.set(path, url)
+    if (fileSrcCache.size > FILE_SRC_CACHE_MAX) {
+        const oldest = fileSrcCache.keys().next().value
+        if (oldest !== undefined) fileSrcCache.delete(oldest)
+    }
+}
 
 function getFileSrcSyncFast(path: string): string | null {
     const cached = fileSrcCache.get(path)
@@ -484,7 +494,7 @@ function getFileSrcSyncFast(path: string): string | null {
     }
     if (isCapacitor && forageStorage?.isCapacitorSqlite && path.startsWith('assets')) {
         const url = `/api/asset/${utf8ToHex(path)}`
-        fileSrcCache.set(path, url)
+        setFileSrcCacheEntry(path, url)
         return url
     }
     return null
@@ -496,7 +506,7 @@ async function getFileSrcCached(path:string){
         return fast
     }
     const src = await getFileSrc(path)
-    fileSrcCache.set(path, src)
+    setFileSrcCacheEntry(path, src)
     return src
 }
 
@@ -971,10 +981,17 @@ class TwoLevelLRUCache {
             }
         }
     }
+
+    clear(): void {
+        this.buckets.clear()
+        this.order = []
+        this.totalChars = 0
+        this.count = 0
+    }
 }
 
-const backPipelineCache = new TwoLevelLRUCache(24, 12 * 1024 * 1024)
-const markdownStageCache = new TwoLevelLRUCache(120, 12 * 1024 * 1024)
+const backPipelineCache = new TwoLevelLRUCache(isCapacitor ? 8 : 24, (isCapacitor ? 3 : 12) * 1024 * 1024)
+const markdownStageCache = new TwoLevelLRUCache(isCapacitor ? 60 : 120, (isCapacitor ? 3 : 12) * 1024 * 1024)
 
 export async function ParseMarkdown(
     data:string,
@@ -1075,7 +1092,7 @@ export async function parseOnboardingHTML(data:string, char:character){
     return trimMarkdown(data, onboardingPurifyConfig)
 }
 
-const trimMarkdownCache = new TwoLevelLRUCache(120, 12 * 1024 * 1024)
+const trimMarkdownCache = new TwoLevelLRUCache(isCapacitor ? 60 : 120, (isCapacitor ? 3 : 12) * 1024 * 1024)
 
 function getTrimCacheBucket(
     purifyConfig: typeof trimPurifyConfig,
@@ -1225,6 +1242,10 @@ function encodeMetadata(modelShortName:string){
     }
 
     encodedMetadataCache.set(metadata, encodedMetaCode)
+    if (encodedMetadataCache.size > 128) {
+        const oldest = encodedMetadataCache.keys().next().value
+        if (oldest !== undefined) encodedMetadataCache.delete(oldest)
+    }
     return encodedMetaCode
 }
 
@@ -1283,7 +1304,17 @@ const sharedCssSelectorParser = cssSelectorParser((root) => {
     })
 })
 
-const decodedStyleCache = new TwoLevelLRUCache(32, 12 * 1024 * 1024)
+const decodedStyleCache = new TwoLevelLRUCache(isCapacitor ? 12 : 32, (isCapacitor ? 3 : 12) * 1024 * 1024)
+
+export function trimParserCaches() {
+    backPipelineCache.clear()
+    markdownStageCache.clear()
+    trimMarkdownCache.clear()
+    decodedStyleCache.clear()
+    closestMatchCache.clear()
+    fileSrcCache.clear()
+    encodedMetadataCache.clear()
+}
 
 const CONTAINER_AT_RULES = new Set([
     'media', 'supports', 'document', '-moz-document', 'host', 'container', 'layer', 'scope', 'starting-style'

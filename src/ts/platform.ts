@@ -15,15 +15,23 @@ type BrowserNavigator = Navigator & {
 
 export type RisuEnvironmentLabel = "local" | "node" | "web" | "web(dev)"
 
-const browserNavigator = navigator as BrowserNavigator
+const browserNavigator = (typeof navigator !== 'undefined' ? navigator : { userAgent: '', platform: '', maxTouchPoints: 0 }) as BrowserNavigator
+const safeWindow = typeof window !== 'undefined' ? (window as Window & { __TAURI_INTERNALS__?: unknown }) : undefined
+const safeLocation = typeof location !== 'undefined' ? location : undefined
 
-export const isTauri: boolean = !!(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
-export const isCapacitor: boolean = Capacitor.isNativePlatform()
+export const isTauri: boolean = !!safeWindow?.__TAURI_INTERNALS__
+export const isCapacitor: boolean = (() => {
+    try {
+        return typeof window !== 'undefined' && Capacitor.isNativePlatform()
+    } catch {
+        return false
+    }
+})()
 export const isNodeServer: boolean = !!(globalThis as typeof globalThis & { __NODE__?: boolean }).__NODE__
-export const isWeb: boolean = !isTauri && !isCapacitor && !isNodeServer && location.hostname === 'risuai.xyz'
-export const isMobile: boolean = /Android|iPhone|iPad|iPod|webOS/i.test(browserNavigator.userAgent);
+export const isWeb: boolean = !isTauri && !isCapacitor && !isNodeServer && safeLocation?.hostname === 'risuai.xyz'
+export const isMobile: boolean = /Android|iPhone|iPad|iPod|webOS/i.test(browserNavigator.userAgent || '');
 
-export const isFirefox: boolean = browserNavigator.userAgent.includes("Firefox")
+export const isFirefox: boolean = (browserNavigator.userAgent || '').includes("Firefox")
 
 function normalizeOSVersion(version?: string | null): string | null {
     if (!version) {
@@ -164,6 +172,6 @@ export async function getDetailedOSLabel(): Promise<string> {
 }
 
 export const isInStandaloneMode =
-    window.matchMedia("(display-mode: standalone)").matches ||
+    (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia("(display-mode: standalone)").matches) ||
     !!browserNavigator.standalone ||
-    document.referrer.includes("android-app://");
+    (typeof document !== 'undefined' && document.referrer.includes("android-app://"));

@@ -43,7 +43,8 @@ import {
     getUncleanables,
     getBasename,
     setUsingSw,
-    checkCharOrder
+    checkCharOrder,
+    trimGlobalApiCaches
 } from "./globalApi.svelte";
 import { isCapacitor, isTauri } from "./platform";
 import { installCapacitorDownloadInterceptor, initCapacitorAssetCache } from "./capacitorBridge";
@@ -52,6 +53,8 @@ import { registerModelDynamic } from "./model/modellist";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { initRapidCBS } from "./parser/rapidcbs";
+import { trimParserCaches } from "./parser/parser.svelte";
+import { trimLuaMemory } from "./process/scriptings";
 
 const appWindow = isTauri ? getCurrentWebviewWindow() : null
 
@@ -62,6 +65,17 @@ export async function loadData() {
     if (isCapacitor) {
         installCapacitorDownloadInterceptor()
         void initCapacitorAssetCache()
+        const win = window as Window & { __risuTrimMemoryHooked__?: boolean }
+        if (!win.__risuTrimMemoryHooked__) {
+            win.__risuTrimMemoryHooked__ = true
+            window.addEventListener('risu:trim-memory', (ev: Event) => {
+                const level = (ev as CustomEvent<{ level?: number }>)?.detail?.level ?? 0
+                const aggressive = level >= 15 // TRIM_MEMORY_RUNNING_CRITICAL or higher
+                trimParserCaches()
+                trimLuaMemory(aggressive)
+                trimGlobalApiCaches()
+            })
+        }
     }
     const loaded = get(loadedStore)
     if (!loaded) {
@@ -131,7 +145,7 @@ export async function loadData() {
                 await forageStorage.Init()
 
                 LoadingStatusState.text = "Loading Local Save File..."
-                let gotStorage: Uint8Array = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+                let gotStorage: Uint8Array | null = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
                 LoadingStatusState.text = "Decoding Local Save File..."
                 if (checkNullish(gotStorage)) {
                     gotStorage = await encodeRisuSave({})
@@ -139,15 +153,18 @@ export async function loadData() {
                 }
                 try {
                     await applyDecodedSave(gotStorage)
+                    gotStorage = null
                 } catch (error) {
+                    gotStorage = null
                     console.error(error)
                     const backups = await getDbBackups()
                     let backupLoaded = false
                     for (const backup of backups) {
                         try {
                             LoadingStatusState.text = `Reading Backup File ${backup}...`
-                            const backupData: Uint8Array = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
+                            let backupData: Uint8Array | null = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
                             await applyDecodedSave(backupData)
+                            backupData = null
                             backupLoaded = true
                             // Backups are newest first; stop at the newest one that loads
                             break

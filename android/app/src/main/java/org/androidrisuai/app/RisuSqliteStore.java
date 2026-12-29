@@ -83,6 +83,12 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         }
     }
 
+    public interface BatchSource {
+        int size();
+        String getKey(int index);
+        byte[] decodeData(int index);
+    }
+
     private static class StagingHandle {
         final String key;
         final File tempFile;
@@ -159,6 +165,19 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * Releases SQLite page cache memory under Android memory pressure (onTrimMemory).
+     */
+    public void releaseMemory() {
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            execPragma(db, "PRAGMA shrink_memory;");
+            SQLiteDatabase.releaseMemory();
+        } catch (Exception e) {
+            Log.w(TAG, "releaseMemory warning", e);
+        }
+    }
+
     @Override
     public void onConfigure(SQLiteDatabase db) {
         super.onConfigure(db);
@@ -174,8 +193,8 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
         super.onOpen(db);
         if (!db.isReadOnly()) {
             execPragma(db, "PRAGMA synchronous=NORMAL;");
-            execPragma(db, "PRAGMA temp_store=MEMORY;");
-            execPragma(db, "PRAGMA cache_size=-16000;");
+            execPragma(db, "PRAGMA temp_store=DEFAULT;");
+            execPragma(db, "PRAGMA cache_size=-4000;");
             execPragma(db, "PRAGMA busy_timeout=5000;");
         }
     }
@@ -399,6 +418,201 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
 
             db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
             cleanupObsoleteFile(oldEntry, newType, newFileName);
+        }
+    }
+
+    /**
+     * Zero-copy native key duplication (e.g. database/database.bin -> database/dbbackup-<ts>.bin).
+     * Streams file-backed blobs with a 32 KB buffer directly on disk, using zero JS heap and zero Base64.
+     */
+    public boolean copyKey(String fromKey, String toKey) throws IOException {
+        if (fromKey == null || fromKey.isEmpty() || toKey == null || toKey.isEmpty()) {
+            return false;
+        }
+        if (fromKey.equals(toKey)) {
+            return hasKey(fromKey);
+        }
+
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            int srcType = -1;
+            String srcFileName = null;
+            byte[] srcInline = null;
+            long srcSize = 0L;
+
+            Cursor c = null;
+            try {
+                c = db.rawQuery(
+                    "SELECT storage_type, file_name, size, CASE WHEN storage_type = 0 THEN v ELSE NULL END " +
+                    "FROM kv_store WHERE k = ?",
+                    new String[]{fromKey}
+                );
+                if (!c.moveToFirst()) {
+                    return false;
+                }
+                srcType = c.getInt(0);
+                srcFileName = c.isNull(1) ? null : c.getString(1);
+                srcSize = c.getLong(2);
+                if (srcType == TYPE_INLINE) {
+                    srcInline = c.isNull(3) ? new byte[0] : c.getBlob(3);
+                }
+            } finally {
+                if (c != null) c.close();
+            }
+
+            if (srcType == TYPE_INLINE) {
+                putBytes(toKey, srcInline != null ? srcInline : new byte[0]);
+                return true;
+            }
+
+            File srcFile = null;
+            if (srcType == TYPE_FILE && srcFileName != null) {
+                srcFile = new File(blobsDir, srcFileName);
+            } else if (srcType == TYPE_ASSET && srcFileName != null) {
+                srcFile = new File(assetsDir, srcFileName);
+            }
+            if (srcFile == null || !srcFile.isFile()) {
+                return false;
+            }
+
+            long actualSize = srcFile.length();
+            OldEntry oldTarget = queryOldEntryLocked(db, toKey);
+            String targetAssetBase = extractDirectAssetBasename(toKey);
+            int newType;
+            String newFileName;
+            File targetFile;
+            boolean durableSync = isCriticalDatabaseKey(toKey);
+
+            if (targetAssetBase != null) {
+                newType = TYPE_ASSET;
+                newFileName = targetAssetBase;
+                ensureDir(assetsDir);
+                targetFile = new File(assetsDir, targetAssetBase);
+            } else {
+                newType = TYPE_FILE;
+                newFileName = blobFileNameForKey(toKey);
+                ensureDir(blobsDir);
+                targetFile = new File(blobsDir, newFileName);
+            }
+
+            File siblingTmp = new File(targetFile.getParentFile(), ".tmp_" + UUID.randomUUID().toString() + "_" + targetFile.getName());
+            try (FileInputStream fis = new FileInputStream(srcFile);
+                 FileOutputStream fos = new FileOutputStream(siblingTmp)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+                syncOutputStream(fos, durableSync);
+            } catch (IOException e) {
+                siblingTmp.delete();
+                throw e;
+            }
+
+            if (!siblingTmp.renameTo(targetFile)) {
+                siblingTmp.delete();
+                throw new IOException("Atomic copy rename failed for " + targetFile.getName());
+            }
+
+            ContentValues cv = new ContentValues();
+            cv.put("k", toKey);
+            cv.put("size", actualSize > 0 ? actualSize : srcSize);
+            cv.put("updated_at", System.currentTimeMillis());
+            cv.put("storage_type", newType);
+            cv.putNull("v");
+            cv.put("file_name", newFileName);
+            db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            cleanupObsoleteFile(oldTarget, newType, newFileName);
+            return true;
+        }
+    }
+
+    /**
+     * Memory-efficient batch write that decodes and flushes file-backed items one by one
+     * instead of holding all decoded byte[] payloads in Java heap simultaneously.
+     */
+    public int putBatchStreaming(BatchSource source) throws IOException {
+        if (source == null || source.size() <= 0) return 0;
+
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            int count = source.size();
+            String[] keys = new String[count];
+            int[] newTypes = new int[count];
+            String[] newFileNames = new String[count];
+            int[] sizes = new int[count];
+            byte[][] inlinePayloads = new byte[count][];
+            int validCount = 0;
+
+            for (int i = 0; i < count; i++) {
+                String key = source.getKey(i);
+                if (key == null || key.isEmpty()) continue;
+                byte[] safeData = source.decodeData(i);
+                if (safeData == null) safeData = new byte[0];
+
+                keys[i] = key;
+                sizes[i] = safeData.length;
+                validCount++;
+
+                String assetBase = extractDirectAssetBasename(key);
+                if (assetBase != null) {
+                    newTypes[i] = TYPE_ASSET;
+                    newFileNames[i] = assetBase;
+                    ensureDir(assetsDir);
+                    writeBytesAtomically(new File(assetsDir, assetBase), safeData, false);
+                } else if (safeData.length <= INLINE_THRESHOLD) {
+                    newTypes[i] = TYPE_INLINE;
+                    newFileNames[i] = null;
+                    inlinePayloads[i] = safeData;
+                } else {
+                    newTypes[i] = TYPE_FILE;
+                    String blobName = blobFileNameForKey(key);
+                    newFileNames[i] = blobName;
+                    ensureDir(blobsDir);
+                    writeBytesAtomically(new File(blobsDir, blobName), safeData, isCriticalDatabaseKey(key));
+                }
+            }
+
+            List<OldEntry> obsoleteOldEntries = new ArrayList<>();
+            List<Integer> obsoleteNewTypes = new ArrayList<>();
+            List<String> obsoleteNewFiles = new ArrayList<>();
+
+            long now = System.currentTimeMillis();
+            db.beginTransaction();
+            try {
+                for (int i = 0; i < count; i++) {
+                    String key = keys[i];
+                    if (key == null) continue;
+                    OldEntry oldEntry = queryOldEntryLocked(db, key);
+                    if (oldEntry != null) {
+                        obsoleteOldEntries.add(oldEntry);
+                        obsoleteNewTypes.add(newTypes[i]);
+                        obsoleteNewFiles.add(newFileNames[i]);
+                    }
+                    ContentValues cv = new ContentValues();
+                    cv.put("k", key);
+                    cv.put("size", sizes[i]);
+                    cv.put("updated_at", now);
+                    cv.put("storage_type", newTypes[i]);
+                    if (newTypes[i] == TYPE_INLINE) {
+                        cv.put("v", inlinePayloads[i]);
+                        cv.putNull("file_name");
+                        inlinePayloads[i] = null;
+                    } else {
+                        cv.putNull("v");
+                        cv.put("file_name", newFileNames[i]);
+                    }
+                    db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+
+            for (int i = 0; i < obsoleteOldEntries.size(); i++) {
+                cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
+            }
+            return validCount;
         }
     }
 

@@ -138,6 +138,33 @@ let pathCache: { [key: string]: string } = {}
 let checkedPaths: string[] = []
 
 /**
+ * Gets a downscaled thumbnail URL on Android native SQLite (/api/asset/<hex>?thumb=<px>)
+ * to prevent WebView bitmap OOM in bot lists, asset tables, and the asset gallery.
+ * Falls back to full-resolution getFileSrc() on non-Android platforms or when thumbPx is omitted.
+ */
+export async function getAssetThumbSrc(loc: string, thumbPx?: number): Promise<string> {
+    if (!loc) return ''
+    if (isCapacitor && forageStorage.isCapacitorSqlite && loc.startsWith('assets')) {
+        const baseUrl = `/api/asset/${utf8ToHex(loc)}`
+        if (thumbPx && thumbPx > 0) {
+            return `${baseUrl}?thumb=${Math.round(thumbPx)}`
+        }
+        return baseUrl
+    }
+    return await getFileSrc(loc)
+}
+
+export function trimGlobalApiCaches() {
+    if (!usingSw && fileCache.origin.length > 0) {
+        fileCache.origin = []
+        fileCache.res = []
+    }
+    if (isCapacitor && fetchLog.length > 10) {
+        fetchLog.length = 10
+    }
+}
+
+/**
  * Gets the source URL of a file.
  * 
  * @param {string} loc - The location of the file.
@@ -768,7 +795,13 @@ export async function saveDb() {
                         || lastBackupAt === 0
                         || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
                     if (shouldWriteBackup) {
-                        await forageStorage.setItem(`database/dbbackup-${(now / 100).toFixed()}.bin`, dbData)
+                        const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
+                        const copiedNatively = forageStorage.isCapacitorSqlite
+                            ? await forageStorage.copyItem('database/database.bin', backupKey)
+                            : false
+                        if (!copiedNatively) {
+                            await forageStorage.setItem(backupKey, dbData)
+                        }
                         lastBackupAt = now
                         await getDbBackups()
                     }
@@ -1134,6 +1167,17 @@ interface GlobalFetchResult {
  * @param {string} [arg.chatId] - The chat ID associated with the request.
  * @returns {number} - The index of the added fetch log entry.
  */
+const MAX_FETCH_LOG_ENTRIES = isCapacitor ? 20 : 100
+const MAX_FETCH_LOG_FIELD_CHARS = isCapacitor ? 128 * 1024 : 2 * 1024 * 1024
+
+function formatFetchLogField(value: any): string {
+    const str = typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? '')
+    if (str.length > MAX_FETCH_LOG_FIELD_CHARS) {
+        return str.slice(0, MAX_FETCH_LOG_FIELD_CHARS) + `\n... [truncated ${str.length - MAX_FETCH_LOG_FIELD_CHARS} chars]`
+    }
+    return str
+}
+
 export function addFetchLog(arg: {
     body: any,
     headers?: { [key: string]: string },
@@ -1145,9 +1189,9 @@ export function addFetchLog(arg: {
     status?: number
 }): number {
     fetchLog.unshift({
-        body: typeof (arg.body) === 'string' ? arg.body : JSON.stringify(arg.body, null, 2),
-        header: JSON.stringify(arg.headers ?? {}, null, 2),
-        response: typeof (arg.response) === 'string' ? arg.response : JSON.stringify(arg.response, null, 2),
+        body: formatFetchLogField(arg.body),
+        header: formatFetchLogField(arg.headers ?? {}),
+        response: formatFetchLogField(arg.response),
         responseType: arg.resType ?? 'json',
         success: arg.success,
         date: (new Date()).toLocaleTimeString(),
@@ -1155,6 +1199,9 @@ export function addFetchLog(arg: {
         chatId: arg.chatId,
         status: arg.status
     });
+    if (fetchLog.length > MAX_FETCH_LOG_ENTRIES) {
+        fetchLog.length = MAX_FETCH_LOG_ENTRIES
+    }
     return 0;
 }
 

@@ -223,7 +223,10 @@ export class RisuSaveEncoder {
         let obj:Record<any,any> = {}
         let keys = Object.keys(data)
         for(const key of keys){
-            if(key !== 'characters' && key !== 'botPresets' && key !== 'modules'){
+            if(
+                key !== 'characters' && key !== 'botPresets' && key !== 'modules' &&
+                key !== 'loadouts' && key !== 'plugins' && key !== 'pluginCustomStorage'
+            ){
                 obj[key] = data[key]
             }
         }
@@ -815,10 +818,15 @@ export class RisuSaveDecoder {
         const chatRecords: ChatBlockPayload[] = []
         for(let i = 0; i < this.blocks.length; i++){
             const key = i;
+            const block = this.blocks[key];
+            const blockContent = block.content;
+            // Release UTF-16 JSON string immediately before JSON.parse so GC can reclaim
+            // raw block text while building db objects (major startup RAM savings on Android).
+            block.content = '';
             try {
-                switch(this.blocks[key].type){
+                switch(block.type){
                     case RisuSaveType.ROOT:{
-                        const rootData = JSON.parse(this.blocks[key].content);
+                        const rootData = JSON.parse(blockContent);
                         for(const rootKey in rootData){
                             if(!db[rootKey] && !rootKey.startsWith('__')){
                                 db[rootKey] = rootData[rootKey];
@@ -857,9 +865,9 @@ export class RisuSaveDecoder {
                     case RisuSaveType.CHARACTER_WITH_CHAT:
                     case RisuSaveType.CHARACTER_WITHOUT_CHAT:{
                         db.characters ??= [];
-                        const character = JSON.parse(this.blocks[key].content);
+                        const character = JSON.parse(blockContent);
                         //a CHARACTER_WITHOUT_CHAT block with a chats array is a legacy full character
-                        const chatIds = this.blocks[key].type === RisuSaveType.CHARACTER_WITHOUT_CHAT ? getSplitChatIds(character) : null;
+                        const chatIds = block.type === RisuSaveType.CHARACTER_WITHOUT_CHAT ? getSplitChatIds(character) : null;
                         if(chatIds){
                             //chats are attached after all blocks are read
                             character.chats = [];
@@ -869,23 +877,23 @@ export class RisuSaveDecoder {
                         break
                     }
                     case RisuSaveType.CHAT:{
-                        const payload:ChatBlockPayload = JSON.parse(this.blocks[key].content);
+                        const payload:ChatBlockPayload = JSON.parse(blockContent);
                         if(
                             !payload || typeof payload.chaId !== 'string' || typeof payload.chatId !== 'string' ||
                             !payload.chat || typeof payload.chat !== 'object' || Array.isArray(payload.chat)
                         ){
-                            console.warn(`Invalid chat block ${this.blocks[key].name}, ignoring.`);
+                            console.warn(`Invalid chat block ${block.name}, ignoring.`);
                             break;
                         }
                         chatRecords.push(payload);
                         break;
                     }
                     case RisuSaveType.BOTPRESET:{
-                        db.botPresets = JSON.parse(this.blocks[key].content);
+                        db.botPresets = JSON.parse(blockContent);
                         break;
                     }
                     case RisuSaveType.MODULES:{
-                        db.modules = JSON.parse(this.blocks[key].content);
+                        db.modules = JSON.parse(blockContent);
                         break;
                     }
                     case RisuSaveType.CONFIG:{
@@ -893,21 +901,21 @@ export class RisuSaveDecoder {
                         break;
                     }
                     case RisuSaveType.PLUGINS:{
-                        db.plugins = JSON.parse(this.blocks[key].content);
+                        db.plugins = JSON.parse(blockContent);
                         break;
                     }
                     case RisuSaveType.LOADOUTS:{
-                        db.loadouts = JSON.parse(this.blocks[key].content);
+                        db.loadouts = JSON.parse(blockContent);
                         break;
                     }
                     case RisuSaveType.PLUGIN_STORAGE:{
-                        db.pluginCustomStorage = JSON.parse(this.blocks[key].content);
+                        db.pluginCustomStorage = JSON.parse(blockContent);
                         break;
                     }
                     case RisuSaveType.KV:{
-                        const name = this.blocks[key].name;
+                        const name = block.name;
                         if(name.startsWith(KV_BLOCK_PREFIX)){
-                            kv[name.slice(KV_BLOCK_PREFIX.length)] = JSON.parse(this.blocks[key].content);
+                            kv[name.slice(KV_BLOCK_PREFIX.length)] = JSON.parse(blockContent);
                         }
                         break;
                     }
@@ -916,7 +924,7 @@ export class RisuSaveDecoder {
                             v:number
                             type:RisuSaveType
                             name:string
-                        } = JSON.parse(this.blocks[key].content);
+                        } = JSON.parse(blockContent);
                         const fileName = `remotes/${remoteInfo.name}.local.bin`
                         let remoteData:Uint8Array|null = null
                         if(isTauri){
@@ -954,22 +962,23 @@ export class RisuSaveDecoder {
                         const componentData:{
                             data:any
                             key:string
-                        } = JSON.parse(this.blocks[key].content);
+                        } = JSON.parse(blockContent);
                         db[componentData.key] = componentData.data;
                         break;
                     }
                     default:{
-                        console.warn(`Not Implemented RisuSaveType: ${this.blocks[key].type} for ${this.blocks[key].name}`);
+                        console.warn(`Not Implemented RisuSaveType: ${block.type} for ${block.name}`);
                     }
                 }   
             } catch (error) {
-                console.error(`Error processing block ${this.blocks[key].name}:`, error);
+                console.error(`Error processing block ${block.name}:`, error);
 
-                if(this.blocks[key].type === RisuSaveType.ROOT){
+                if(block.type === RisuSaveType.ROOT){
                     throw new Error('Failed to decode root block, cannot proceed with decoding RisuSave data');
                 }
             }
         }
+        this.blocks = []
         attachSplitChats(db, splitCharacters, chatRecords)
         //to fix botpreset bugs
         if(!Array.isArray(db.botPresets) || db.botPresets.length === 0){

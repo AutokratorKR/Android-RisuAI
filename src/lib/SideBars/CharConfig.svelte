@@ -15,7 +15,7 @@
     import Help from "../Others/Help.svelte";
     import { exportChar } from "src/ts/characterCards";
     import { getElevenTTSVoices, getWebSpeechTTSVoices, getVOICEVOXVoices, oaiVoices, getNovelAIVoices } from "src/ts/process/tts";
-    import { getFileSrc } from "src/ts/globalApi.svelte";
+    import { getAssetThumbSrc, getFileSrc } from "src/ts/globalApi.svelte";
     import { addGroupChar, rmCharFromGroup } from "src/ts/process/group";
     import TextInput from "../UI/GUI/TextInput.svelte";
     import NumberInput from "../UI/GUI/NumberInput.svelte";
@@ -277,8 +277,40 @@
         return (entry[1]?.split('.').pop() || '').toLowerCase()
     }
 
+    const ASSET_ROW_PAGE_SIZE = 40
     let assetUrlMap: Record<string, string> = $state({})
+    let assetSearch = $state('')
+    let assetVisibleCount = $state(ASSET_ROW_PAGE_SIZE)
     let licensed = $state((DBState.db.characters[$selectedCharID].type === 'character') ? (DBState.db.characters[$selectedCharID] as character).license : '')
+
+    let filteredAdditionalAssets = $derived.by(() => {
+        const ch = DBState.db.characters[$selectedCharID]
+        if (!ch || ch.type !== 'character' || !ch.additionalAssets) return [] as { entry: [string, string, string?]; origIdx: number }[]
+        const q = assetSearch.trim().toLowerCase()
+        const out: { entry: [string, string, string?]; origIdx: number }[] = []
+        for (let idx = 0; idx < ch.additionalAssets.length; idx++) {
+            const entry = ch.additionalAssets[idx]
+            if (!entry) continue
+            if (!q || (entry[0] ?? '').toLowerCase().includes(q)) {
+                out.push({ entry, origIdx: idx })
+            }
+        }
+        return out
+    })
+
+    let visibleAdditionalAssets = $derived(filteredAdditionalAssets.slice(0, assetVisibleCount))
+
+    $effect(() => {
+        $selectedCharID
+        assetUrlMap = {}
+        assetSearch = ''
+        assetVisibleCount = ASSET_ROW_PAGE_SIZE
+    })
+
+    $effect(() => {
+        assetSearch
+        assetVisibleCount = ASSET_ROW_PAGE_SIZE
+    })
 
     $effect.pre(() => {
         emos = DBState.db.characters[$selectedCharID].emotionImages
@@ -295,21 +327,26 @@
         })
     });
 
-    $effect.pre(() => {
-        if (DBState.db.characters[$selectedCharID].type === 'character' && DBState.db.useAdditionalAssetsPreview) {
-            const list = (DBState.db.characters[$selectedCharID] as character).additionalAssets
-            if (list) {
-                for (let i = 0; i < list.length; i++) {
-                    const p = list[i]?.[1]
-                    if (p && !assetUrlMap[p]) {
-                        getFileSrc(p).then((filePath) => {
-                            if (filePath) {
-                                assetUrlMap[p] = filePath
-                            }
-                        })
-                    }
+    // Lazy-load 128px downscaled thumbnails ONLY when the Additional Assets tab is open & ONLY for visible rows
+    $effect(() => {
+        if ($CharConfigSubMenu !== 1 || viewSubMenu !== 2 || !DBState.db.useAdditionalAssetsPreview) return
+        const items = visibleAdditionalAssets
+        let cancelled = false
+        for (let idx = 0; idx < items.length; idx++) {
+            const entry = items[idx]?.entry
+            const p = entry?.[1]
+            if (!p || untrack(() => assetUrlMap[p])) continue
+            const ext = getAdditionalAssetExt(entry)
+            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)
+            const loader = isRasterImg ? getAssetThumbSrc(p, 128) : getFileSrc(p)
+            loader.then((filePath) => {
+                if (!cancelled && filePath) {
+                    assetUrlMap[p] = filePath
                 }
-            }
+            }).catch(() => {})
+        }
+        return () => {
+            cancelled = true
         }
     });
 
@@ -351,7 +388,8 @@
         next[index] = updatedEntry
         ch.additionalAssets = next
         if (DBState.db.useAdditionalAssetsPreview) {
-            const src = await getFileSrc(newPath)
+            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(extension)
+            const src = isRasterImg ? await getAssetThumbSrc(newPath, 128) : await getFileSrc(newPath)
             if (src) assetUrlMap[newPath] = src
         }
         return updatedEntry
@@ -950,6 +988,12 @@
                 </div>
             {/if}
 
+            {#if DBState.db.characters[$selectedCharID].type === 'character' && ((DBState.db.characters[$selectedCharID] as character).additionalAssets?.length ?? 0) > ASSET_ROW_PAGE_SIZE}
+                <div class="mb-2">
+                    <TextInput size="sm" fullwidth bind:value={assetSearch} placeholder={`${language.search || '검색'} (${filteredAdditionalAssets.length}개)`} />
+                </div>
+            {/if}
+
             {#if DBState.db.newImageHandlingBeta}
             <CheckInput bind:check={DBState.db.characters[$selectedCharID].prebuiltAssetCommand} name={language.insertAssetPrompt}/>
 
@@ -990,8 +1034,14 @@
                         <tr>
                             <td class="text-textcolor2"> No Assets</td>
                         </tr>
+                    {:else if visibleAdditionalAssets.length === 0}
+                        <tr>
+                            <td colspan="2" class="text-textcolor2 text-xs py-2">검색 결과가 없습니다.</td>
+                        </tr>
                     {:else}
-                        {#each DBState.db.characters[$selectedCharID].additionalAssets as assets, i (assets[1] + ':' + i)}
+                        {#each visibleAdditionalAssets as item (item.entry[1] + ':' + item.origIdx)}
+                            {@const assets = item.entry}
+                            {@const i = item.origIdx}
                             {@const ext = getAdditionalAssetExt(assets)}
                             {@const thumbSrc = assetUrlMap[assets[1]]}
                             {@const isDragging = draggingAssetIndex === i}
@@ -1026,9 +1076,9 @@
                                                 {#if thumbSrc && DBState.db.useAdditionalAssetsPreview}
                                                     {#if ext === 'mp4'}
                                                     <!-- svelte-ignore a11y_media_has_caption -->
-                                                        <video controls class="w-28 rounded-md shrink-0"><source src={thumbSrc} type="video/mp4"></video>
+                                                        <video controls preload="none" class="w-28 rounded-md shrink-0"><source src={thumbSrc} type="video/mp4"></video>
                                                     {:else if ext === 'mp3'}
-                                                        <audio controls class="w-40 h-10 rounded-md shrink-0" loop><source src={thumbSrc} type="audio/mpeg"></audio>
+                                                        <audio controls preload="none" class="w-40 h-10 rounded-md shrink-0" loop><source src={thumbSrc} type="audio/mpeg"></audio>
                                                     {:else if ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)}
                                                         <button
                                                             type="button"
@@ -1044,7 +1094,7 @@
                                                                 );
                                                             }}
                                                         >
-                                                            <img src={thumbSrc} class="block w-14 h-14 rounded-md object-cover object-top" alt={assets[0]}/>
+                                                            <img src={thumbSrc} loading="lazy" decoding="async" class="block w-14 h-14 rounded-md object-cover object-top" alt={assets[0]}/>
                                                         </button>
                                                     {/if}
                                                 {/if}
@@ -1114,6 +1164,30 @@
                                 </td>
                             </tr>
                         {/each}
+                        {#if assetVisibleCount < filteredAdditionalAssets.length}
+                            <tr>
+                                <td colspan="2" class="py-2 text-center">
+                                    <div class="flex items-center justify-center gap-2">
+                                        <button
+                                            type="button"
+                                            class="px-3 py-1.5 rounded border border-darkborderc bg-darkbg text-xs text-textcolor hover:border-blue-500 transition-colors"
+                                            onclick={() => { assetVisibleCount = Math.min(filteredAdditionalAssets.length, assetVisibleCount + ASSET_ROW_PAGE_SIZE) }}
+                                        >
+                                            더 보기 ({assetVisibleCount} / {filteredAdditionalAssets.length})
+                                        </button>
+                                        {#if filteredAdditionalAssets.length <= 250}
+                                            <button
+                                                type="button"
+                                                class="px-3 py-1.5 rounded border border-darkborderc bg-darkbg/60 text-xs text-textcolor2 hover:text-textcolor transition-colors"
+                                                onclick={() => { assetVisibleCount = filteredAdditionalAssets.length }}
+                                            >
+                                                모두 보기
+                                            </button>
+                                        {/if}
+                                    </div>
+                                </td>
+                            </tr>
+                        {/if}
                     {/if}
                 </tbody>
                 </table>

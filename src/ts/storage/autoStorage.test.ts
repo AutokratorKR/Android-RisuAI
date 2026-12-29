@@ -20,9 +20,14 @@ vi.mock('../globalApi.svelte', () => ({
     replaceDbResources: vi.fn((db) => db),
 }))
 
-vi.mock('src/ts/platform', () => ({
-    isNodeServer: false,
-}))
+vi.mock('src/ts/platform', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('src/ts/platform')>()
+    return {
+        ...actual,
+        isNodeServer: false,
+        isCapacitor: false,
+    }
+})
 
 vi.mock('./nodeStorage', () => ({
     NodeStorage: class {},
@@ -41,6 +46,10 @@ vi.mock('../alert', () => ({
 
 vi.mock('../sionyw', () => ({
     isSionywActive: mocks.isSionywActive,
+}))
+
+vi.mock('../stores.svelte', () => ({
+    LoadingStatusState: { text: '' },
 }))
 
 vi.mock('./database.svelte', () => ({

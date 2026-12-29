@@ -26,6 +26,9 @@
     let charConversionMode = $state(false)
     let isDragging = $state(false)
 
+    const MODULE_PAGE_SIZE = 50
+    let moduleVisibleCount = $state(MODULE_PAGE_SIZE)
+
     // Preserve DBState.db.modules array order (which determines actual runtime priority
     // for module regexes, triggers, lorebooks, toggles, and backgroundEmbedding).
     let filteredModules = $derived.by(() => {
@@ -41,6 +44,24 @@
         }
         return result
     })
+
+    let visibleModules = $derived(filteredModules.slice(0, moduleVisibleCount))
+
+    $effect(() => {
+        moduleSearch
+        moduleVisibleCount = MODULE_PAGE_SIZE
+    })
+
+    function observeModuleMore(node: HTMLElement) {
+        if (typeof IntersectionObserver === 'undefined') return {}
+        const obs = new IntersectionObserver((entries) => {
+            if (entries.some((e) => e.isIntersecting) && moduleVisibleCount < filteredModules.length) {
+                moduleVisibleCount = Math.min(filteredModules.length, moduleVisibleCount + MODULE_PAGE_SIZE)
+            }
+        }, { rootMargin: '240px' })
+        obs.observe(node)
+        return { destroy() { obs.disconnect() } }
+    }
 
     let canReorder = $derived(moduleSearch.trim() === '' && (DBState.db.modules?.length ?? 0) > 1)
 
@@ -86,7 +107,7 @@
         {:else if filteredModules.length === 0}
             <div class="text-textcolor2 p-3">{language.noModules}</div>
         {:else}
-            {#each filteredModules as entry, i (entry.module.id)}
+            {#each visibleModules as entry, i (entry.module.id)}
                 {@const rmodule = entry.module}
                 <div
                     data-sortable-item
@@ -219,6 +240,17 @@
                     </div>
                 </div>
             {/each}
+            {#if moduleVisibleCount < filteredModules.length}
+                <div use:observeModuleMore class="border-t-1 border-selected py-3 flex justify-center">
+                    <button
+                        type="button"
+                        class="no-sort px-4 py-1.5 rounded-md border border-darkborderc bg-darkbg text-xs text-textcolor2 hover:text-textcolor"
+                        onclick={() => { moduleVisibleCount = Math.min(filteredModules.length, moduleVisibleCount + MODULE_PAGE_SIZE) }}
+                    >
+                        더 보기 ({moduleVisibleCount} / {filteredModules.length})
+                    </button>
+                </div>
+            {/if}
         {/if}
     </div>
 

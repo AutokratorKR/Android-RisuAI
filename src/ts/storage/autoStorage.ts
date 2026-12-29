@@ -68,6 +68,13 @@ export class AutoStorage{
         }
         return null
     }
+    async copyItem(fromKey: string, toKey: string): Promise<boolean> {
+        await this.Init()
+        if (this.realStorage instanceof CapacitorSqliteStorage) {
+            return await this.realStorage.copyItem(fromKey, toKey)
+        }
+        return false
+    }
     async removeItem(key:string){
         await this.Init()
         return await this.realStorage.removeItem(key)

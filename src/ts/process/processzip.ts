@@ -5,14 +5,15 @@ import { asBuffer, Semaphore, sleep } from "../util";
 import { alertStore } from "../alert";
 import { hasher } from "../parser/parser.svelte";
 import { hubURL } from "../characterCards";
+import { isCapacitor } from "../platform";
 
 // File size and chunk size constants
 const MAX_ASSET_SIZE_BYTES = 50 * 1024 * 1024; // 50MB
-const CHUNK_SIZE_BYTES = 1024 * 1024; // 1MB
+const CHUNK_SIZE_BYTES = isCapacitor ? 512 * 1024 : 1024 * 1024; // 512KB on Android / 1MB on desktop
 
-// Queue management constants
-const MAX_CONCURRENT_ASSET_SAVES = 10;
-const MAX_PENDING_ASSET_BYTES = 32 * 1024 * 1024; // 32MB
+// Queue management constants (Android SQLite writes sequentially, so high JS concurrency only spikes RAM)
+const MAX_CONCURRENT_ASSET_SAVES = isCapacitor ? 3 : 10;
+const MAX_PENDING_ASSET_BYTES = isCapacitor ? 8 * 1024 * 1024 : 32 * 1024 * 1024; // 8MB on Android / 32MB on desktop
 
 // HTTP status code ranges
 const HTTP_STATUS_OK_MIN = 200;

@@ -95,6 +95,8 @@
       {:then img}
         <img
           src={img}
+          loading="lazy"
+          decoding="async"
           draggable="false"
           class="bg-skin-border sidebar-avatar sidebar-avatar-image rounded-md object-cover object-top select-none pointer-events-none"
           style:width={size + "px"}

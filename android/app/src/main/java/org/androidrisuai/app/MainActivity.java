@@ -4,17 +4,21 @@ import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.View;
 import android.view.Window;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
@@ -52,7 +56,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
 
+    private static final String TAG = "RisuMainActivity";
     private static final int SYSTEM_BAR_BG = Color.parseColor("#18191c");
+    private static long lastRendererRecoveryAt = 0L;
     private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor();
     private ValueCallback<Uri[]> pendingFilePathCallback;
     private ActivityResultLauncher<Intent> externalFileChooserLauncher;
@@ -311,6 +317,9 @@ public class MainActivity extends BridgeActivity {
                         int q = hex.indexOf('?');
                         if (q >= 0) hex = hex.substring(0, q);
                         String decoded = decodeHexToUtf8(hex);
+                        int thumbPx = reqUri != null
+                            ? AssetThumbnailHelper.parseThumbSize(reqUri.getQueryParameter("thumb"))
+                            : 0;
                         if (decoded != null && !decoded.isEmpty()) {
                             String norm = decoded.replace("\\", "/");
                             int slash = norm.lastIndexOf('/');
@@ -323,6 +332,24 @@ public class MainActivity extends BridgeActivity {
                                         Map<String, String> headers = new HashMap<>();
                                         headers.put("Cache-Control", "public, max-age=31536000, immutable");
                                         headers.put("Access-Control-Allow-Origin", "*");
+                                        if (thumbPx > 0 && AssetThumbnailHelper.isDownscalableMime(mime)) {
+                                            File thumbFile = AssetThumbnailHelper.getOrCreateThumbnail(
+                                                getCacheDir(),
+                                                assetFile,
+                                                mime,
+                                                thumbPx
+                                            );
+                                            if (thumbFile != null && thumbFile.isFile()) {
+                                                return new WebResourceResponse(
+                                                    "image/webp",
+                                                    null,
+                                                    200,
+                                                    "OK",
+                                                    headers,
+                                                    new FileInputStream(thumbFile)
+                                                );
+                                            }
+                                        }
                                         return new WebResourceResponse(
                                             mime,
                                             null,
@@ -383,6 +410,28 @@ public class MainActivity extends BridgeActivity {
                         }
                     }
                     return resp;
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    boolean didCrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && detail != null
+                        && detail.didCrash();
+                    Log.e(TAG, "WebView render process gone (didCrash=" + didCrash + "); recovering cleanly");
+                    lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
+                    long now = System.currentTimeMillis();
+                    if (!isFinishing() && !isDestroyed() && (now - lastRendererRecoveryAt > 4000L)) {
+                        lastRendererRecoveryAt = now;
+                        runOnUiThread(() -> {
+                            Toast.makeText(
+                                MainActivity.this,
+                                "메모리 부족으로 화면을 안전하게 복구합니다...",
+                                Toast.LENGTH_SHORT
+                            ).show();
+                            recreate();
+                        });
+                    }
+                    return true;
                 }
             });
 
@@ -544,6 +593,39 @@ public class MainActivity extends BridgeActivity {
         } catch (ActivityNotFoundException ignored) {
             // Match AwActionModeCallback: silently ignore if no handler activity exists
         }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            lifecycleExecutor.execute(() -> {
+                RisuSqliteStore.getInstance(MainActivity.this).releaseMemory();
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                    AssetThumbnailHelper.pruneThumbnailCache(getCacheDir(), 20L * 1024L * 1024L, 800);
+                }
+            });
+            WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
+            if (webView != null && !isFinishing() && !isDestroyed()) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('risu:trim-memory',{detail:{level:" + level + "}}));",
+                    null
+                );
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                    try {
+                        webView.clearCache(false);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
     }
 
     @Override

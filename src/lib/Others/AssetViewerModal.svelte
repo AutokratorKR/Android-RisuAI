@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { onDestroy, onMount, tick } from 'svelte';
+    import { onDestroy, onMount, tick, untrack } from 'svelte';
     import { fade, fly } from 'svelte/transition';
     import { cubicOut } from 'svelte/easing';
     import {
@@ -25,13 +25,19 @@
         sortAssetsInViewer,
         type AssetSortMode,
     } from 'src/ts/gui/assetViewerStore.svelte';
-    import { downloadFile, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
+    import { downloadFile, getAssetThumbSrc, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
+    import { isCapacitor } from 'src/ts/platform';
     import { alertInput, alertNormal } from 'src/ts/alert';
     import { language } from 'src/lang';
 
+    const GALLERY_PAGE_SIZE = isCapacitor ? 48 : 96;
+    const LIGHTBOX_PRELOAD_RADIUS = isCapacitor ? 1 : 2;
+
     let searchQuery = $state('');
     let activeIdx = $state(assetViewerStore.initialIndex ?? -1);
-    let resolvedUrlMap = $state<Record<string, string>>({});
+    let galleryVisibleCount = $state(GALLERY_PAGE_SIZE);
+    let thumbUrlMap = $state<Record<string, string>>({});
+    let fullUrlMap = $state<Record<string, string>>({});
     let carouselEl: HTMLDivElement | null = $state(null);
     let scrollRaf = 0;
     // Lock scroll-listener feedback while jumping programmatically so it never overwrites activeIdx
@@ -93,24 +99,6 @@
         }, 1800);
     }
 
-    $effect(() => {
-        const items = assetViewerStore.items;
-        let cancelled = false;
-        for (const item of items) {
-            if (!item.path || resolvedUrlMap[item.path]) continue;
-            const path = item.path;
-            getFileSrc(path).then((src) => {
-                if (!cancelled && src) {
-                    resolvedUrlMap[path] = src;
-                }
-            }).catch(() => {});
-        }
-
-        return () => {
-            cancelled = true;
-        };
-    });
-
     let filteredItems = $derived.by(() => {
         const q = searchQuery.trim().toLowerCase();
         const mapped = assetViewerStore.items.map((item, origIndex) => ({
@@ -119,6 +107,66 @@
         }));
         return q ? mapped.filter((it) => it.name.toLowerCase().includes(q)) : mapped;
     });
+
+    let visibleGalleryItems = $derived(filteredItems.slice(0, galleryVisibleCount));
+
+    $effect(() => {
+        searchQuery;
+        galleryVisibleCount = GALLERY_PAGE_SIZE;
+    });
+
+    // Resolve downscaled 320px thumbnails ONLY for currently rendered gallery items
+    $effect(() => {
+        const items = visibleGalleryItems;
+        let cancelled = false;
+        for (const item of items) {
+            if (!item.path) continue;
+            const path = item.path;
+            if (untrack(() => thumbUrlMap[path])) continue;
+            const loader = item.isVideo ? getFileSrc(path) : getAssetThumbSrc(path, 320);
+            loader.then((src) => {
+                if (!cancelled && src) {
+                    thumbUrlMap[path] = src;
+                }
+            }).catch(() => {});
+        }
+        return () => {
+            cancelled = true;
+        };
+    });
+
+    // Resolve full-resolution URLs ONLY for the active lightbox slide and its immediate neighbors
+    $effect(() => {
+        const cur = activeIdx;
+        const items = filteredItems;
+        if (cur < 0 || items.length === 0) return;
+        let cancelled = false;
+        const start = Math.max(0, cur - LIGHTBOX_PRELOAD_RADIUS);
+        const end = Math.min(items.length - 1, cur + LIGHTBOX_PRELOAD_RADIUS);
+        for (let i = start; i <= end; i++) {
+            const path = items[i]?.path;
+            if (!path || untrack(() => fullUrlMap[path])) continue;
+            getFileSrc(path).then((src) => {
+                if (!cancelled && src) {
+                    fullUrlMap[path] = src;
+                }
+            }).catch(() => {});
+        }
+        return () => {
+            cancelled = true;
+        };
+    });
+
+    function observeGalleryMore(node: HTMLElement) {
+        if (typeof IntersectionObserver === 'undefined') return {};
+        const obs = new IntersectionObserver((entries) => {
+            if (entries.some((e) => e.isIntersecting) && galleryVisibleCount < filteredItems.length) {
+                galleryVisibleCount = Math.min(filteredItems.length, galleryVisibleCount + GALLERY_PAGE_SIZE);
+            }
+        }, { root: galleryScrollEl, rootMargin: '320px' });
+        obs.observe(node);
+        return { destroy() { obs.disconnect(); } };
+    }
 
     let activeItem = $derived(
         activeIdx >= 0 && activeIdx < filteredItems.length ? filteredItems[activeIdx] : null
@@ -233,10 +281,12 @@
         try {
             const updated = await replaceAssetInViewer(origIndex);
             if (updated) {
-                const src = await getFileSrc(updated.path);
-                if (src) {
-                    resolvedUrlMap[updated.path] = src;
-                }
+                const [thumbSrc, fullSrc] = await Promise.all([
+                    updated.isVideo ? getFileSrc(updated.path) : getAssetThumbSrc(updated.path, 320),
+                    getFileSrc(updated.path),
+                ]);
+                if (thumbSrc) thumbUrlMap[updated.path] = thumbSrc;
+                if (fullSrc) fullUrlMap[updated.path] = fullSrc;
                 if (fromLightbox) {
                     showLightboxToast('에셋이 교체되었습니다.');
                 } else {
@@ -678,8 +728,8 @@
             </div>
         {:else}
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
-                    {@const imgSrc = resolvedUrlMap[item.path]}
+                {#each visibleGalleryItems as item, idx (item.rawIndex + ':' + item.path)}
+                    {@const imgSrc = thumbUrlMap[item.path]}
                     {@const isBeingDragged = draggingGridOrigIdx === item.origIndex}
                     {@const isDropTarget = draggingGridOrigIdx >= 0 && dragOverGridOrigIdx === item.origIndex && draggingGridOrigIdx !== item.origIndex}
                     <div
@@ -707,7 +757,7 @@
                                         class="w-full h-full object-contain object-top pointer-events-none"
                                         muted
                                         playsinline
-                                        preload="metadata"
+                                        preload="none"
                                     ></video>
                                     <span class="absolute top-1.5 right-1.5 text-[10px] px-1.5 py-0.5 rounded bg-black/70 text-white/90 uppercase">
                                         {item.ext}
@@ -774,6 +824,17 @@
                     </div>
                 {/each}
             </div>
+            {#if galleryVisibleCount < filteredItems.length}
+                <div use:observeGalleryMore class="w-full py-4 flex items-center justify-center gap-2">
+                    <button
+                        type="button"
+                        class="px-4 py-2 rounded-md bg-white/10 hover:bg-white/20 text-xs text-white/90 border border-white/15 transition-colors"
+                        onclick={() => { galleryVisibleCount = Math.min(filteredItems.length, galleryVisibleCount + GALLERY_PAGE_SIZE); }}
+                    >
+                        더 보기 ({galleryVisibleCount} / {filteredItems.length})
+                    </button>
+                </div>
+            {/if}
         {/if}
     </div>
 </div>
@@ -923,12 +984,12 @@
                 onscroll={handleCarouselScroll}
             >
                 {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
-                    {@const slideSrc = resolvedUrlMap[item.path]}
+                    {@const slideSrc = fullUrlMap[item.path] || thumbUrlMap[item.path]}
                     <div
                         class="w-full h-full shrink-0 snap-center snap-always bg-black flex items-start justify-center px-3 pt-4 pb-12 overflow-y-auto overflow-x-hidden"
                         style="transform: translateZ(0); backface-visibility: hidden;"
                     >
-                        {#if Math.abs(idx - activeIdx) <= 2 && slideSrc}
+                        {#if Math.abs(idx - activeIdx) <= LIGHTBOX_PRELOAD_RADIUS && slideSrc}
                             {#if item.isVideo}
                                 <!-- svelte-ignore a11y_media_has_caption -->
                                 <video

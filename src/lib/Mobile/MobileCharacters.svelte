@@ -50,46 +50,90 @@
         return agoFormatter.format(-year, 'year');
     }
 
-    function sortChar(char: (character|groupChat)[]) {
-        return char.map((c, i) => ({ c, i })).filter(({ c }) => {
-            return !hideTrash || !c.trashTime;
-        }).map(({ c, i }) => {
-            return {
-                name: c.name || "Unnamed",
+    const CHAR_PAGE_SIZE = 40;
+    let visibleCount = $state(CHAR_PAGE_SIZE);
+
+    let filteredSortedChars = $derived.by(() => {
+        const list = DBState.db.characters ?? [];
+        const q = normalizedSearch;
+        const result: {
+            name: string;
+            image: string;
+            chats: number;
+            i: number;
+            interaction: number;
+            agoText: string;
+        }[] = [];
+        for (let i = 0; i < list.length; i++) {
+            const c = list[i];
+            if (!c || (hideTrash && c.trashTime)) continue;
+            const name = c.name || "Unnamed";
+            if (q && !normalizeSearch(name).includes(q)) continue;
+            result.push({
+                name,
                 image: c.image,
-                chats: c.chats.length,
-                i: i,
+                chats: c.chats?.length ?? 0,
+                i,
                 interaction: c.lastInteraction || 0,
                 agoText: makeAgoText(c.lastInteraction || 0),
-            }
-        }).sort((a, b) => {
+            });
+        }
+        result.sort((a, b) => {
             if (a.interaction === b.interaction) {
                 return a.name.localeCompare(b.name);
             }
             return b.interaction - a.interaction;
         });
+        return result;
+    });
+
+    let visibleChars = $derived(filteredSortedChars.slice(0, visibleCount));
+
+    $effect(() => {
+        normalizedSearch;
+        visibleCount = CHAR_PAGE_SIZE;
+    });
+
+    function observeLoadMore(node: HTMLElement) {
+        if (typeof IntersectionObserver === 'undefined') return {};
+        const obs = new IntersectionObserver((entries) => {
+            if (entries.some((e) => e.isIntersecting) && visibleCount < filteredSortedChars.length) {
+                visibleCount = Math.min(filteredSortedChars.length, visibleCount + CHAR_PAGE_SIZE);
+            }
+        }, { rootMargin: '240px' });
+        obs.observe(node);
+        return { destroy() { obs.disconnect(); } };
     }
 </script>
 <div class="flex flex-col items-center w-full overflow-y-auto h-full">
-    {#each sortChar(DBState.db.characters) as char, i}
-        {#if normalizeSearch(char.name).includes(normalizedSearch)}
-            <button class="flex p-2 border-t-darkborderc gap-2 w-full" class:border-t={i !== 0} onclick={() => {
-                changeChar(char.i)
-                endGrid()
-            }}>
-                <BarIcon additionalStyle={getCharImage(char.image, 'css')}></BarIcon>
-                <div class="flex flex-1 w-full flex-col justify-start items-start text-start">
-                    <span>{char.name}</span>
-                    <div class="text-sm text-textcolor2 flex items-center w-full flex-wrap">
-                        <span class="mr-1">{char.chats}</span>
-                        <MessageSquareIcon size={14} />
-                        <span class="mr-1 ml-1">|</span>
-                        <span>{char.agoText}</span>
-                    </div>
+    {#each visibleChars as char, i (char.i)}
+        <button class="flex p-2 border-t-darkborderc gap-2 w-full" class:border-t={i !== 0} onclick={() => {
+            changeChar(char.i)
+            endGrid()
+        }}>
+            <BarIcon additionalStyle={getCharImage(char.image, 'css')}></BarIcon>
+            <div class="flex flex-1 w-full flex-col justify-start items-start text-start">
+                <span>{char.name}</span>
+                <div class="text-sm text-textcolor2 flex items-center w-full flex-wrap">
+                    <span class="mr-1">{char.chats}</span>
+                    <MessageSquareIcon size={14} />
+                    <span class="mr-1 ml-1">|</span>
+                    <span>{char.agoText}</span>
                 </div>
-            </button>
-        {/if}
+            </div>
+        </button>
     {/each}
+    {#if visibleCount < filteredSortedChars.length}
+        <div use:observeLoadMore class="w-full py-3 flex justify-center">
+            <button
+                type="button"
+                class="px-4 py-1.5 rounded-md border border-darkborderc bg-darkbg text-xs text-textcolor2 hover:text-textcolor"
+                onclick={() => { visibleCount = Math.min(filteredSortedChars.length, visibleCount + CHAR_PAGE_SIZE); }}
+            >
+                더 보기 ({visibleCount} / {filteredSortedChars.length})
+            </button>
+        </div>
+    {/if}
 </div>
 
 <button class="p-4 rounded-full absolute bottom-2 right-2 bg-borderc" onclick={() => {

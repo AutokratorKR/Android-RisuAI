@@ -167,6 +167,7 @@ export interface RisuNativePluginInterface {
 
     sqliteSet(options: { key: string; dataBase64: string }): Promise<void>
     sqliteSetBatch(options: { items: { key: string; dataBase64: string }[] }): Promise<{ count: number }>
+    sqliteCopyKey(options: { fromKey: string; toKey: string }): Promise<{ copied: boolean }>
     sqliteWriteOpen(options: { key: string }): Promise<{ streamId: string }>
     sqliteWriteChunk(options: { streamId: string; chunkBase64: string }): Promise<void>
     sqliteWriteCommit(options: { streamId: string }): Promise<void>

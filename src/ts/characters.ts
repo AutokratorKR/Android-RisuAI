@@ -6,7 +6,7 @@ import { checkNullish, findCharacterbyId, findCharacterIndexbyId, getUserName, s
 import { v4 as uuidv4, v4 } from 'uuid';
 import { getImageType } from "./media";
 import { DBState, MobileGUIStack, OpenRealmStore, selectedCharID } from "./stores.svelte";
-import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, getFileSrc, requiresFullEncoderReload } from "./globalApi.svelte";
+import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, getAssetThumbSrc, getFileSrc, requiresFullEncoderReload } from "./globalApi.svelte";
 import { updateInlayScreen } from "./process/inlayScreen";
 import { parseMarkdownSafe } from "./parser/parser.svelte";
 import { translateHTML } from "./translator/translator";
@@ -51,7 +51,7 @@ export function createNewGroup(){
     return DBState.db.characters.length - 1
 }
 
-export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgcss') {
+export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgcss', thumbPx?: number) {
     const db = DBState.db
     
     // Return placeholder when hideAllImages is enabled
@@ -68,7 +68,8 @@ export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgc
         }
         return null
     }
-    const filesrc = await getFileSrc(loc)
+    const effectiveThumb = thumbPx ?? (type === 'css' ? 160 : type === 'lgcss' ? 240 : undefined)
+    const filesrc = effectiveThumb ? await getAssetThumbSrc(loc, effectiveThumb) : await getFileSrc(loc)
     if(type === 'plain'){
         return filesrc
     }

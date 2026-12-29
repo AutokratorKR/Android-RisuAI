@@ -20,6 +20,9 @@
     let search = $state('')
     let selected = $state(3)
 
+    const GRID_PAGE_SIZE = 48;
+    let visibleCount = $state(GRID_PAGE_SIZE);
+
     function formatChars(search:string, db:Database, trash = false){
         let charas:{
             image:string
@@ -30,15 +33,17 @@
             chaId:string
         }[] = []
 
+        const q = search.toLocaleLowerCase().replace(/ /g,"")
         for(let i=0;i<db.characters.length;i++){
             const c = db.characters[i]
+            if(!c) continue
             if(c.trashTime && !trash){
                 continue
             }
             if(!c.trashTime && trash){
                 continue
             }
-            if(c.name.replace(/ /g,"").toLocaleLowerCase().includes(search.toLocaleLowerCase().replace(/ /g,""))){
+            if((c.name ?? '').replace(/ /g,"").toLocaleLowerCase().includes(q)){
                 charas.push({
                     image: c.image,
                     index: i,
@@ -50,6 +55,29 @@
             }
         }
         return charas
+    }
+
+    let activeChars = $derived(formatChars(search, DBState.db, false));
+    let trashChars = $derived(selected === 2 ? formatChars(search, DBState.db, true) : []);
+    let visibleActiveChars = $derived(activeChars.slice(0, visibleCount));
+    let visibleTrashChars = $derived(trashChars.slice(0, visibleCount));
+
+    $effect(() => {
+        search;
+        selected;
+        visibleCount = GRID_PAGE_SIZE;
+    });
+
+    function observeGridMore(node: HTMLElement) {
+        if (typeof IntersectionObserver === 'undefined') return {};
+        const obs = new IntersectionObserver((entries) => {
+            const total = selected === 2 ? trashChars.length : activeChars.length;
+            if (entries.some((e) => e.isIntersecting) && visibleCount < total) {
+                visibleCount = Math.min(total, visibleCount + GRID_PAGE_SIZE);
+            }
+        }, { rootMargin: '260px' });
+        obs.observe(node);
+        return { destroy() { obs.disconnect(); } };
     }
 </script>
 
@@ -83,14 +111,14 @@
                 </Button>
                 <div class="grow"></div>
                 <span class="text-textcolor2 text-sm">
-                    {formatChars(search, DBState.db).length} {language.character}
+                    {activeChars.length} {language.character}
                 </span>
             </div>
         </div>
         {#if selected === 0}
-            <div class="w-full flex justify-center">
+            <div class="w-full flex flex-col items-center">
                 <div class="flex flex-wrap gap-2 w-full justify-center">
-                    {#each formatChars(search, DBState.db) as char}
+                    {#each visibleActiveChars as char (char.chaId + ':' + char.index)}
                         <div class="flex items-center text-textcolor">
                             {#if char.image}
                                 <BarIcon onClick={() => {changeChar(char.index)}} additionalStyle={getCharImage(char.image, 'css')}></BarIcon>
@@ -106,9 +134,20 @@
                         </div>
                     {/each}
                 </div>
+                {#if visibleCount < activeChars.length}
+                    <div use:observeGridMore class="w-full py-3 flex justify-center">
+                        <button
+                            type="button"
+                            class="px-4 py-1.5 rounded-md border border-darkborderc bg-darkbg text-xs text-textcolor2 hover:text-textcolor"
+                            onclick={() => { visibleCount = Math.min(activeChars.length, visibleCount + GRID_PAGE_SIZE); }}
+                        >
+                            더 보기 ({visibleCount} / {activeChars.length})
+                        </button>
+                    </div>
+                {/if}
             </div>
         {:else if selected === 1}
-            {#each formatChars(search, DBState.db) as char}
+            {#each visibleActiveChars as char (char.chaId + ':' + char.index)}
                 <div class="flex p-2 border border-darkborderc rounded-md mb-2">
                     <BarIcon onClick={() => {changeChar(char.index)}} additionalStyle={getCharImage(char.image, 'css')}></BarIcon>
                     <div class="flex-1 flex flex-col ml-2">
@@ -129,9 +168,20 @@
                     </div>
                 </div>
             {/each}
+            {#if visibleCount < activeChars.length}
+                <div use:observeGridMore class="w-full py-3 flex justify-center">
+                    <button
+                        type="button"
+                        class="px-4 py-1.5 rounded-md border border-darkborderc bg-darkbg text-xs text-textcolor2 hover:text-textcolor"
+                        onclick={() => { visibleCount = Math.min(activeChars.length, visibleCount + GRID_PAGE_SIZE); }}
+                    >
+                        더 보기 ({visibleCount} / {activeChars.length})
+                    </button>
+                </div>
+            {/if}
         {:else if selected === 2}
             <span class="text-textcolor2 text-sm mb-2">{language.trashDesc}</span>
-            {#each formatChars(search, DBState.db, true) as char}
+            {#each visibleTrashChars as char (char.chaId + ':' + char.index)}
                 <div class="flex p-2 border border-darkborderc rounded-md mb-2">
                     <BarIcon onClick={() => {changeChar(char.index)}} additionalStyle={getCharImage(char.image, 'css')}></BarIcon>
                     <div class="flex-1 flex flex-col ml-2">
@@ -156,6 +206,17 @@
                     </div>
                 </div>
             {/each}
+            {#if visibleCount < trashChars.length}
+                <div use:observeGridMore class="w-full py-3 flex justify-center">
+                    <button
+                        type="button"
+                        class="px-4 py-1.5 rounded-md border border-darkborderc bg-darkbg text-xs text-textcolor2 hover:text-textcolor"
+                        onclick={() => { visibleCount = Math.min(trashChars.length, visibleCount + GRID_PAGE_SIZE); }}
+                    >
+                        더 보기 ({visibleCount} / {trashChars.length})
+                    </button>
+                </div>
+            {/if}
         {:else if selected === 3}
             <MobileCharacters endGrid={endGrid} search={search} hideTrash={true} />
         {/if}

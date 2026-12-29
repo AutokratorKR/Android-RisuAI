@@ -11,6 +11,7 @@ import { DBState, HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer, se
 import {get} from "svelte/store"
 import { convertCharacterToModule, convertModuleToCharacter } from "../interchangeability"
 import { exportCharacterCard, importCharacterProcess } from "../characterCards"
+import { isCapacitor } from "../platform"
 
 export interface MCPModule{
     url: string
@@ -126,7 +127,7 @@ export async function readModule(source:Buffer|File, arg:{
     confirmLowLevelAccess?:boolean
 } = {}):Promise<RisuModule> {
     const confirmLowLevelAccess = arg.confirmLowLevelAccess ?? true
-    const readChunkBytes = 4 * 1024 * 1024
+    const readChunkBytes = isCapacitor ? 2 * 1024 * 1024 : 4 * 1024 * 1024
     let pos = 0
     let chunk:Uint8Array = source instanceof File ? new Uint8Array(0) : source
     let chunkStart = 0
@@ -177,7 +178,7 @@ export async function readModule(source:Buffer|File, arg:{
 
     let module = main.module
 
-    const maxConcurrentAssetSaves = 10
+    const maxConcurrentAssetSaves = isCapacitor ? 3 : 10
     const retryDelayMs = 5000
     const maxRetries = 3
     const totalAssets = module.assets?.length ?? 0
