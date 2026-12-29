@@ -117,6 +117,82 @@ public class MainActivity extends BridgeActivity {
         return detectMimeFromBytesAndName(head, read, file.getName());
     }
 
+    private static void deleteDirQuietly(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    deleteDirQuietly(child);
+                } else {
+                    child.delete();
+                }
+            }
+        }
+        dir.delete();
+    }
+
+    private static String getHeaderIgnoreCase(Map<String, String> headers, String name) {
+        if (headers == null || name == null) return null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static WebResourceResponse serveAssetFile(File assetFile, String mime, WebResourceRequest request) throws Exception {
+        long fileSize = assetFile.length();
+        boolean isLargeOrMedia = fileSize > (2L * 1024L * 1024L)
+            || mime.startsWith("video/")
+            || mime.startsWith("audio/");
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Accept-Ranges", "bytes");
+        // Never duplicate huge >2 MB files or video/audio into WebView's HTTP disk/RAM cache
+        headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
+
+        String rangeHeader = request != null ? getHeaderIgnoreCase(request.getRequestHeaders(), "Range") : null;
+        AssetRangeHelper.ByteRange range = AssetRangeHelper.parseRange(rangeHeader, fileSize);
+        if (range != null) {
+            if (!range.satisfiable) {
+                headers.put("Content-Range", "bytes */" + fileSize);
+                headers.put("Content-Length", "0");
+                return new WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    416,
+                    "Range Not Satisfiable",
+                    headers,
+                    new ByteArrayInputStream(new byte[0])
+                );
+            }
+            long partLen = range.length();
+            headers.put("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
+            headers.put("Content-Length", String.valueOf(partLen));
+            return new WebResourceResponse(
+                mime,
+                null,
+                206,
+                "Partial Content",
+                headers,
+                new AssetRangeHelper.BoundedFileInputStream(assetFile, range.start, partLen)
+            );
+        }
+
+        headers.put("Content-Length", String.valueOf(fileSize));
+        return new WebResourceResponse(
+            mime,
+            null,
+            200,
+            "OK",
+            headers,
+            new FileInputStream(assetFile)
+        );
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         // Register custom RisuNative plugin before super.onCreate initializes the bridge
@@ -250,8 +326,19 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setJavaScriptCanOpenWindowsAutomatically(true);
             settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // Keep renderer bound even when opening external file pickers or Google Translate
+                // so Android lmkd doesn't prematurely kill the WebView renderer process.
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+            }
             CookieManager.getInstance().setAcceptCookie(true);
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+            // Clean up any legacy thumbnail disk cache from older builds in the background
+            lifecycleExecutor.execute(() -> deleteDirQuietly(new File(getCacheDir(), "risu_thumbs")));
 
             // Enable two-finger pinch-to-zoom without floating +/- buttons
             settings.setSupportZoom(true);
@@ -317,9 +404,6 @@ public class MainActivity extends BridgeActivity {
                         int q = hex.indexOf('?');
                         if (q >= 0) hex = hex.substring(0, q);
                         String decoded = decodeHexToUtf8(hex);
-                        int thumbPx = reqUri != null
-                            ? AssetThumbnailHelper.parseThumbSize(reqUri.getQueryParameter("thumb"))
-                            : 0;
                         if (decoded != null && !decoded.isEmpty()) {
                             String norm = decoded.replace("\\", "/");
                             int slash = norm.lastIndexOf('/');
@@ -329,35 +413,7 @@ public class MainActivity extends BridgeActivity {
                                 if (assetFile.exists() && assetFile.isFile()) {
                                     try {
                                         String mime = detectAssetMime(assetFile);
-                                        Map<String, String> headers = new HashMap<>();
-                                        headers.put("Cache-Control", "public, max-age=31536000, immutable");
-                                        headers.put("Access-Control-Allow-Origin", "*");
-                                        if (thumbPx > 0 && AssetThumbnailHelper.isDownscalableMime(mime)) {
-                                            File thumbFile = AssetThumbnailHelper.getOrCreateThumbnail(
-                                                getCacheDir(),
-                                                assetFile,
-                                                mime,
-                                                thumbPx
-                                            );
-                                            if (thumbFile != null && thumbFile.isFile()) {
-                                                return new WebResourceResponse(
-                                                    "image/webp",
-                                                    null,
-                                                    200,
-                                                    "OK",
-                                                    headers,
-                                                    new FileInputStream(thumbFile)
-                                                );
-                                            }
-                                        }
-                                        return new WebResourceResponse(
-                                            mime,
-                                            null,
-                                            200,
-                                            "OK",
-                                            headers,
-                                            new FileInputStream(assetFile)
-                                        );
+                                        return serveAssetFile(assetFile, mime, request);
                                     } catch (Exception ignored) {
                                     }
                                 }
@@ -372,9 +428,15 @@ public class MainActivity extends BridgeActivity {
                                     int read = bis.read(head);
                                     bis.reset();
                                     String mime = detectMimeFromBytesAndName(head, read, norm);
+                                    boolean isLargeOrMedia = res.size > (2L * 1024L * 1024L)
+                                        || mime.startsWith("video/")
+                                        || mime.startsWith("audio/");
                                     Map<String, String> headers = new HashMap<>();
-                                    headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                                    headers.put("Cache-Control", isLargeOrMedia ? "no-store" : "private, max-age=300");
                                     headers.put("Access-Control-Allow-Origin", "*");
+                                    if (res.size >= 0) {
+                                        headers.put("Content-Length", String.valueOf(res.size));
+                                    }
                                     return new WebResourceResponse(
                                         mime,
                                         null,
@@ -600,12 +662,7 @@ public class MainActivity extends BridgeActivity {
         super.onTrimMemory(level);
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
             || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            lifecycleExecutor.execute(() -> {
-                RisuSqliteStore.getInstance(MainActivity.this).releaseMemory();
-                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-                    AssetThumbnailHelper.pruneThumbnailCache(getCacheDir(), 20L * 1024L * 1024L, 800);
-                }
-            });
+            lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).releaseMemory());
             WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
             if (webView != null && !isFinishing() && !isDestroyed()) {
                 webView.evaluateJavascript(
@@ -633,5 +690,12 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
         // Flush SQLite WAL frames cleanly when the app goes to background
         lifecycleExecutor.execute(() -> RisuSqliteStore.getInstance(MainActivity.this).checkpointPassive());
+    }
+
+    @Override
+    public void onDestroy() {
+        RisuNativePlugin.stopLocalServer();
+        lifecycleExecutor.shutdown();
+        super.onDestroy();
     }
 }

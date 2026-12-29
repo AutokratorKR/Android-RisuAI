@@ -40,17 +40,69 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(name = "RisuNative")
 public class RisuNativePlugin extends Plugin {
 
     private static final String TAG = "RisuNative";
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private static volatile RisuLocalStorageServer sharedLocalServer;
+    private static final Object LOCAL_SERVER_LOCK = new Object();
+
+    private final ExecutorService networkExecutor = createBoundedPool(2, 16, 30L);
+    private final ExecutorService ioExecutor = createBoundedPool(1, 4, 30L);
     private final ExecutorService sqliteWriteExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, ActiveStream> activeStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, DownloadHandle> downloadHandles = new ConcurrentHashMap<>();
+
+    private static ExecutorService createBoundedPool(int core, int max, long keepAliveSec) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+            core,
+            max,
+            keepAliveSec,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>()
+        );
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    public static RisuLocalStorageServer getOrStartLocalServer(Context context) throws IOException {
+        synchronized (LOCAL_SERVER_LOCK) {
+            if (sharedLocalServer == null || sharedLocalServer.getPort() <= 0) {
+                RisuLocalStorageServer server = new RisuLocalStorageServer(RisuSqliteStore.getInstance(context));
+                server.start();
+                sharedLocalServer = server;
+            }
+            return sharedLocalServer;
+        }
+    }
+
+    public static void stopLocalServer() {
+        synchronized (LOCAL_SERVER_LOCK) {
+            if (sharedLocalServer != null) {
+                sharedLocalServer.stop();
+                sharedLocalServer = null;
+            }
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        super.handleOnDestroy();
+        for (String id : activeStreams.keySet()) {
+            ActiveStream s = activeStreams.remove(id);
+            if (s != null) s.cancel();
+        }
+        networkExecutor.shutdownNow();
+        ioExecutor.shutdownNow();
+        sqliteWriteExecutor.shutdown();
+        downloadExecutor.shutdown();
+    }
 
     private static class ActiveStream {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -174,7 +226,7 @@ public class RisuNativePlugin extends Plugin {
         String bodyBase64 = call.getString("bodyBase64", "");
         int timeoutMs = call.getInt("timeoutMs", 120000);
 
-        executor.execute(() -> {
+        networkExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 byte[] bodyBytes = (bodyBase64 != null && !bodyBase64.isEmpty())
@@ -248,7 +300,7 @@ public class RisuNativePlugin extends Plugin {
         okRes.put("error", "");
         call.resolve(okRes);
 
-        executor.execute(() -> {
+        networkExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 if (stream.cancelled.get()) {
@@ -661,7 +713,7 @@ public class RisuNativePlugin extends Plugin {
 
     @PluginMethod
     public void listCachedAssets(PluginCall call) {
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 File dir = getAssetCacheDir();
                 String[] names = dir.list();
@@ -693,7 +745,7 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 File dir = getAssetCacheDir();
                 File target = new File(dir, base);
@@ -727,7 +779,7 @@ public class RisuNativePlugin extends Plugin {
         String key = call.getString("key");
         String base = safeAssetBasename(key);
         if (base != null) {
-            executor.execute(() -> {
+            ioExecutor.execute(() -> {
                 try {
                     File target = new File(getAssetCacheDir(), base);
                     if (target.exists()) {
@@ -924,7 +976,7 @@ public class RisuNativePlugin extends Plugin {
             fileName = fileName + ".png";
         }
         final String finalFileName = fileName;
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 Context ctx = getContext();
                 if (ctx == null) {
@@ -977,6 +1029,22 @@ public class RisuNativePlugin extends Plugin {
 
     private RisuSqliteStore getSqliteStore() {
         return RisuSqliteStore.getInstance(getContext());
+    }
+
+    @PluginMethod
+    public void getLocalServerInfo(PluginCall call) {
+        ioExecutor.execute(() -> {
+            try {
+                RisuLocalStorageServer server = getOrStartLocalServer(getContext());
+                JSObject ret = new JSObject();
+                ret.put("port", server.getPort());
+                ret.put("token", server.getAuthToken());
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "getLocalServerInfo failed", e);
+                call.reject("Failed to start local storage server: " + e.getMessage());
+            }
+        });
     }
 
     @PluginMethod
@@ -1166,7 +1234,7 @@ public class RisuNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 boolean exists = getSqliteStore().hasKey(key);
                 JSObject ret = new JSObject();
@@ -1184,7 +1252,7 @@ public class RisuNativePlugin extends Plugin {
     @PluginMethod
     public void sqliteKeys(PluginCall call) {
         String prefix = call.getString("prefix", "");
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 List<String> keys = getSqliteStore().listKeys(prefix);
                 com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();
@@ -1204,7 +1272,7 @@ public class RisuNativePlugin extends Plugin {
     @PluginMethod
     public void sqliteListWithSizes(PluginCall call) {
         String prefix = call.getString("prefix", "");
-        executor.execute(() -> {
+        ioExecutor.execute(() -> {
             try {
                 List<RisuSqliteStore.KeySize> list = getSqliteStore().listKeysWithSizes(prefix);
                 com.getcapacitor.JSArray arr = new com.getcapacitor.JSArray();

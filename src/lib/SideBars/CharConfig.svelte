@@ -15,7 +15,7 @@
     import Help from "../Others/Help.svelte";
     import { exportChar } from "src/ts/characterCards";
     import { getElevenTTSVoices, getWebSpeechTTSVoices, getVOICEVOXVoices, oaiVoices, getNovelAIVoices } from "src/ts/process/tts";
-    import { getAssetThumbSrc, getFileSrc } from "src/ts/globalApi.svelte";
+    import { getFileSrc } from "src/ts/globalApi.svelte";
     import { addGroupChar, rmCharFromGroup } from "src/ts/process/group";
     import TextInput from "../UI/GUI/TextInput.svelte";
     import NumberInput from "../UI/GUI/NumberInput.svelte";
@@ -327,7 +327,7 @@
         })
     });
 
-    // Lazy-load 128px downscaled thumbnails ONLY when the Additional Assets tab is open & ONLY for visible rows
+    // Lazy-load full-resolution URLs ONLY when the Additional Assets tab is open & ONLY for visible rows
     $effect(() => {
         if ($CharConfigSubMenu !== 1 || viewSubMenu !== 2 || !DBState.db.useAdditionalAssetsPreview) return
         const items = visibleAdditionalAssets
@@ -336,10 +336,7 @@
             const entry = items[idx]?.entry
             const p = entry?.[1]
             if (!p || untrack(() => assetUrlMap[p])) continue
-            const ext = getAdditionalAssetExt(entry)
-            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)
-            const loader = isRasterImg ? getAssetThumbSrc(p, 128) : getFileSrc(p)
-            loader.then((filePath) => {
+            getFileSrc(p).then((filePath) => {
                 if (!cancelled && filePath) {
                     assetUrlMap[p] = filePath
                 }
@@ -388,8 +385,7 @@
         next[index] = updatedEntry
         ch.additionalAssets = next
         if (DBState.db.useAdditionalAssetsPreview) {
-            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(extension)
-            const src = isRasterImg ? await getAssetThumbSrc(newPath, 128) : await getFileSrc(newPath)
+            const src = await getFileSrc(newPath)
             if (src) assetUrlMap[newPath] = src
         }
         return updatedEntry

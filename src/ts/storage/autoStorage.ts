@@ -32,6 +32,22 @@ export class AutoStorage{
         await this.realStorage.setItem(key, value)
         return null
     }
+    async setItemChunks(key:string, chunks:Uint8Array[]):Promise<string|null> {
+        await this.Init()
+        if (!this.isAccount && this.realStorage instanceof CapacitorSqliteStorage) {
+            await this.realStorage.setItemChunks(key, chunks)
+            return null
+        }
+        let total = 0
+        for (const c of chunks) total += c.byteLength
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const c of chunks) {
+            merged.set(c, offset)
+            offset += c.byteLength
+        }
+        return await this.setItem(key, merged)
+    }
     async setItemsBatch(entries: { key: string; value: Uint8Array }[]): Promise<void> {
         await this.Init()
         if (!entries || entries.length === 0) return

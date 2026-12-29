@@ -25,7 +25,7 @@
         sortAssetsInViewer,
         type AssetSortMode,
     } from 'src/ts/gui/assetViewerStore.svelte';
-    import { downloadFile, getAssetThumbSrc, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
+    import { downloadFile, getFileSrc, readImage } from 'src/ts/globalApi.svelte';
     import { isCapacitor } from 'src/ts/platform';
     import { alertInput, alertNormal } from 'src/ts/alert';
     import { language } from 'src/lang';
@@ -36,8 +36,7 @@
     let searchQuery = $state('');
     let activeIdx = $state(assetViewerStore.initialIndex ?? -1);
     let galleryVisibleCount = $state(GALLERY_PAGE_SIZE);
-    let thumbUrlMap = $state<Record<string, string>>({});
-    let fullUrlMap = $state<Record<string, string>>({});
+    let resolvedUrlMap = $state<Record<string, string>>({});
     let carouselEl: HTMLDivElement | null = $state(null);
     let scrollRaf = 0;
     // Lock scroll-listener feedback while jumping programmatically so it never overwrites activeIdx
@@ -115,18 +114,17 @@
         galleryVisibleCount = GALLERY_PAGE_SIZE;
     });
 
-    // Resolve downscaled 320px thumbnails ONLY for currently rendered gallery items
+    // Resolve full-resolution URLs ONLY for currently rendered gallery items
     $effect(() => {
         const items = visibleGalleryItems;
         let cancelled = false;
         for (const item of items) {
             if (!item.path) continue;
             const path = item.path;
-            if (untrack(() => thumbUrlMap[path])) continue;
-            const loader = item.isVideo ? getFileSrc(path) : getAssetThumbSrc(path, 320);
-            loader.then((src) => {
+            if (untrack(() => resolvedUrlMap[path])) continue;
+            getFileSrc(path).then((src) => {
                 if (!cancelled && src) {
-                    thumbUrlMap[path] = src;
+                    resolvedUrlMap[path] = src;
                 }
             }).catch(() => {});
         }
@@ -145,10 +143,10 @@
         const end = Math.min(items.length - 1, cur + LIGHTBOX_PRELOAD_RADIUS);
         for (let i = start; i <= end; i++) {
             const path = items[i]?.path;
-            if (!path || untrack(() => fullUrlMap[path])) continue;
+            if (!path || untrack(() => resolvedUrlMap[path])) continue;
             getFileSrc(path).then((src) => {
                 if (!cancelled && src) {
-                    fullUrlMap[path] = src;
+                    resolvedUrlMap[path] = src;
                 }
             }).catch(() => {});
         }
@@ -281,12 +279,8 @@
         try {
             const updated = await replaceAssetInViewer(origIndex);
             if (updated) {
-                const [thumbSrc, fullSrc] = await Promise.all([
-                    updated.isVideo ? getFileSrc(updated.path) : getAssetThumbSrc(updated.path, 320),
-                    getFileSrc(updated.path),
-                ]);
-                if (thumbSrc) thumbUrlMap[updated.path] = thumbSrc;
-                if (fullSrc) fullUrlMap[updated.path] = fullSrc;
+                const src = await getFileSrc(updated.path);
+                if (src) resolvedUrlMap[updated.path] = src;
                 if (fromLightbox) {
                     showLightboxToast('에셋이 교체되었습니다.');
                 } else {
@@ -729,7 +723,7 @@
         {:else}
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
                 {#each visibleGalleryItems as item, idx (item.rawIndex + ':' + item.path)}
-                    {@const imgSrc = thumbUrlMap[item.path]}
+                    {@const imgSrc = resolvedUrlMap[item.path]}
                     {@const isBeingDragged = draggingGridOrigIdx === item.origIndex}
                     {@const isDropTarget = draggingGridOrigIdx >= 0 && dragOverGridOrigIdx === item.origIndex && draggingGridOrigIdx !== item.origIndex}
                     <div
@@ -984,7 +978,7 @@
                 onscroll={handleCarouselScroll}
             >
                 {#each filteredItems as item, idx (item.rawIndex + ':' + item.path)}
-                    {@const slideSrc = fullUrlMap[item.path] || thumbUrlMap[item.path]}
+                    {@const slideSrc = resolvedUrlMap[item.path]}
                     <div
                         class="w-full h-full shrink-0 snap-center snap-always bg-black flex items-start justify-center px-3 pt-4 pb-12 overflow-y-auto overflow-x-hidden"
                         style="transform: translateZ(0); backface-visibility: hidden;"

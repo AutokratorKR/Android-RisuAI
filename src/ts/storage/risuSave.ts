@@ -193,6 +193,8 @@ export class RisuSaveEncoder {
     private allowRemote: boolean;
     /** false: do not write blocks to the local block cache (exports must not touch the live save's cache) */
     private cacheBlocks: boolean;
+    /** true: gzip-compress large static blocks (plugins/modules/preset/cold chars) even when global compression is false */
+    private compressStaticBlocks: boolean;
     /** true: save each chat of a character as its own block (older clients cannot read this) */
     readonly splitChats: boolean;
     /** chaId -> (chatId -> chat block name) for characters currently saved as split blocks */
@@ -202,10 +204,11 @@ export class RisuSaveEncoder {
     /** names of dropped chat blocks whose block cache entry is not removed yet */
     private staleChatCache: Set<string> = new Set();
 
-    constructor(options: { remote?: boolean, cache?: boolean, splitChats?: boolean } = {}){
+    constructor(options: { remote?: boolean, cache?: boolean, splitChats?: boolean, compressStaticBlocks?: boolean } = {}){
         this.allowRemote = options.remote ?? true;
         this.cacheBlocks = options.cache ?? true;
         this.splitChats = options.splitChats ?? false;
+        this.compressStaticBlocks = options.compressStaticBlocks ?? false;
     }
 
     async init(data:Database,arg:{
@@ -220,6 +223,7 @@ export class RisuSaveEncoder {
         } = arg;
         this.compression = compression;
         this.kv = kv;
+        const staticCompression = compression || this.compressStaticBlocks;
         let obj:Record<any,any> = {}
         let keys = Object.keys(data)
         for(const key of keys){
@@ -237,38 +241,38 @@ export class RisuSaveEncoder {
             name: 'root'
         });
         this.blocks['preset'] = await this.encodeBlock({
-            compression,
+            compression: staticCompression,
             data: JSON.stringify(data.botPresets),
             type: RisuSaveType.BOTPRESET,
             name: 'preset'
         });
         this.blocks['modules'] = await this.encodeBlock({
-            compression,
+            compression: staticCompression,
             data: JSON.stringify(data.modules),
             type: RisuSaveType.MODULES,
             name: 'modules'
         });
         this.blocks['loadouts'] = await this.encodeBlock({
-            compression,
+            compression: staticCompression,
             data: JSON.stringify(data.loadouts),
             type: RisuSaveType.LOADOUTS,
             name: 'loadouts'
         });
         this.blocks['plugins'] = await this.encodeBlock({
-            compression,
+            compression: staticCompression,
             data: JSON.stringify(data.plugins),
             type: RisuSaveType.PLUGINS,
             name: 'plugins'
         });
         this.blocks['pluginStorage'] = await this.encodeBlock({
-            compression,
+            compression: staticCompression,
             data: JSON.stringify(data.pluginCustomStorage),
             type: RisuSaveType.PLUGIN_STORAGE,
             name: 'pluginStorage'
         });
         const context = this.makeCharacterContext(data);
         for( const character of data.characters ?? []) {
-            await this.encodeCharacter(character, context, 'all', skipRemoteSavingOnCharacters);
+            await this.encodeCharacter(character, context, 'all', skipRemoteSavingOnCharacters, staticCompression);
         }
         for(const ns of kv?.namespaces() ?? []){
             await this.encodeKVBlock(ns);
@@ -337,9 +341,10 @@ export class RisuSaveEncoder {
             }
         }
 
+        const staticCompression = this.compression || this.compressStaticBlocks;
         if(toSave.botPreset){
             this.blocks['preset'] = await this.encodeBlock({
-                compression: this.compression,
+                compression: staticCompression,
                 data: JSON.stringify(data.botPresets),
                 type: RisuSaveType.BOTPRESET,
                 name: 'preset'
@@ -347,7 +352,7 @@ export class RisuSaveEncoder {
         }
         if(toSave.modules){
             this.blocks['modules'] = await this.encodeBlock({
-                compression: this.compression,
+                compression: staticCompression,
                 data: JSON.stringify(data.modules),
                 type: RisuSaveType.MODULES,
                 name: 'modules'
@@ -356,7 +361,7 @@ export class RisuSaveEncoder {
 
         if(toSave.loadouts){
             this.blocks['loadouts'] = await this.encodeBlock({
-                compression: this.compression,
+                compression: staticCompression,
                 data: JSON.stringify(data.loadouts),
                 type: RisuSaveType.LOADOUTS,
                 name: 'loadouts'
@@ -365,7 +370,7 @@ export class RisuSaveEncoder {
 
         if(toSave.pluginCustomStorage){
             this.blocks['pluginStorage'] = await this.encodeBlock({
-                compression: this.compression,
+                compression: staticCompression,
                 data: JSON.stringify(data.pluginCustomStorage),
                 type: RisuSaveType.PLUGIN_STORAGE,
                 name: 'pluginStorage'
@@ -374,7 +379,7 @@ export class RisuSaveEncoder {
 
         if(toSave.plugins){
             this.blocks['plugins'] = await this.encodeBlock({
-                compression: this.compression,
+                compression: staticCompression,
                 data: JSON.stringify(data.plugins),
                 type: RisuSaveType.PLUGINS,
                 name: 'plugins'
@@ -417,6 +422,20 @@ export class RisuSaveEncoder {
         }
         console.log(Object.keys(this.blocks).length, 'blocks encoded');
         return arrayBuf;
+    }
+
+    /**
+     * Returns the ordered save chunks without allocating a single contiguous ArrayBuffer copy.
+     */
+    encodeChunks(): Uint8Array[] | null {
+        if(!this.blocks['config']){
+            return null
+        }
+        const chunks: Uint8Array[] = [magicRisuSaveHeader];
+        for(const key in this.blocks){
+            chunks.push(this.blocks[key]);
+        }
+        return chunks;
     }
 
     private async encodeKVBlock(ns: string){
@@ -509,11 +528,12 @@ export class RisuSaveEncoder {
      * Encodes a character either as split blocks or as a single legacy block, and removes blocks it no longer needs.
      * Blocks are only replaced after everything was encoded, so a failure leaves the previous blocks in place.
      */
-    private async encodeCharacter(character:Database['characters'][number], context:CharacterEncodeContext, dirty:DirtyChats, skipRemoteSaving?:boolean){
+    private async encodeCharacter(character:Database['characters'][number], context:CharacterEncodeContext, dirty:DirtyChats, skipRemoteSaving?:boolean, blockCompression?:boolean){
+        const useCompression = blockCompression ?? this.compression;
         const plan = this.planSplitCharacter(character, context);
         if(!plan){
             const block = await this.encodeBlock({
-                compression: this.compression,
+                compression: useCompression,
                 data: JSON.stringify(character),
                 type: RisuSaveType.CHARACTER_WITH_CHAT,
                 name: character.chaId,
@@ -545,7 +565,7 @@ export class RisuSaveEncoder {
                 chat: chats[i]
             };
             encodedChats.push([name, await this.encodeBlock({
-                compression: this.compression,
+                compression: useCompression,
                 data: JSON.stringify(payload),
                 type: RisuSaveType.CHAT,
                 name
@@ -554,7 +574,7 @@ export class RisuSaveEncoder {
             })]);
         }
         const characterBlock = await this.encodeBlock({
-            compression: this.compression,
+            compression: useCompression,
             data: this.serializeSplitCharacter(character, chatIds),
             type: RisuSaveType.CHARACTER_WITHOUT_CHAT,
             name: chaId

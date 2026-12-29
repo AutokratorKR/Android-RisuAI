@@ -32,7 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *                     and indexed in SQLite. Eliminates double storage and lets MainActivity stream
  *                     /api/asset/<hex> directly from disk with zero Base64 overhead.
  */
-public class RisuSqliteStore extends SQLiteOpenHelper {
+public class RisuSqliteStore extends SQLiteOpenHelper implements RisuLocalStorageServer.StorageSink {
 
     private static final String TAG = "RisuSqliteStore";
     private static final String DB_NAME = "risuai_store.db";
@@ -612,7 +612,257 @@ public class RisuSqliteStore extends SQLiteOpenHelper {
             for (int i = 0; i < obsoleteOldEntries.size(); i++) {
                 cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
             }
+        return validCount;
+        }
+    }
+
+    /**
+     * Streams a single value directly from an InputStream into disk/SQLite using a 64 KB buffer.
+     * Peak Java heap stays ~64 KB even for 60+ MB assets or 40+ MB database.bin writes.
+     */
+    @Override
+    public void putStream(String key, InputStream bodyStream, long contentLength) throws IOException {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("Key is empty");
+        }
+        String assetBase = extractDirectAssetBasename(key);
+        boolean durableSync = isCriticalDatabaseKey(key);
+
+        if (assetBase == null && contentLength >= 0 && contentLength <= INLINE_THRESHOLD) {
+            byte[] buf = new byte[(int) contentLength];
+            if (contentLength > 0) {
+                RisuLocalStorageServer.readFully(bodyStream, buf, 0, (int) contentLength);
+            }
+            putBytes(key, buf);
+            return;
+        }
+
+        // Stream directly into sibling temp file in target directory with a 64 KB buffer
+        File targetDir;
+        File finalTarget;
+        int targetType;
+        String targetFileName;
+        if (assetBase != null) {
+            targetType = TYPE_ASSET;
+            targetFileName = assetBase;
+            targetDir = assetsDir;
+            ensureDir(assetsDir);
+            finalTarget = new File(assetsDir, assetBase);
+        } else {
+            targetType = TYPE_FILE;
+            targetFileName = blobFileNameForKey(key);
+            targetDir = blobsDir;
+            ensureDir(blobsDir);
+            finalTarget = new File(blobsDir, targetFileName);
+        }
+
+        File siblingTmp = new File(targetDir, ".tmp_" + UUID.randomUUID().toString() + "_" + targetFileName);
+        long totalWritten = 0L;
+        byte[] copyBuf = new byte[65536];
+        try (FileOutputStream fos = new FileOutputStream(siblingTmp)) {
+            int n;
+            while ((n = bodyStream.read(copyBuf)) != -1) {
+                if (n > 0) {
+                    fos.write(copyBuf, 0, n);
+                    totalWritten += n;
+                }
+            }
+            syncOutputStream(fos, durableSync);
+        } catch (IOException e) {
+            siblingTmp.delete();
+            throw e;
+        }
+
+        if (contentLength >= 0 && totalWritten != contentLength) {
+            siblingTmp.delete();
+            throw new IOException("Truncated stream for " + key + " (expected " + contentLength + ", got " + totalWritten + ")");
+        }
+
+        // If unknown chunked length turned out tiny for a non-asset key, store inline cleanly
+        if (assetBase == null && totalWritten <= INLINE_THRESHOLD) {
+            byte[] inlineBytes = new byte[(int) totalWritten];
+            if (totalWritten > 0) {
+                try (FileInputStream fis = new FileInputStream(siblingTmp)) {
+                    RisuLocalStorageServer.readFully(fis, inlineBytes, 0, (int) totalWritten);
+                }
+            }
+            siblingTmp.delete();
+            putBytes(key, inlineBytes);
+            return;
+        }
+
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            OldEntry oldEntry = queryOldEntryLocked(db, key);
+            if (!siblingTmp.renameTo(finalTarget)) {
+                siblingTmp.delete();
+                throw new IOException("Atomic rename failed for " + finalTarget.getName());
+            }
+            ContentValues cv = new ContentValues();
+            cv.put("k", key);
+            cv.put("size", totalWritten);
+            cv.put("updated_at", System.currentTimeMillis());
+            cv.put("storage_type", targetType);
+            cv.putNull("v");
+            cv.put("file_name", targetFileName);
+            db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            cleanupObsoleteFile(oldEntry, targetType, targetFileName);
+        }
+    }
+
+    /**
+     * Streams a binary-framed batch ([uint32LE keyLen][utf8 key][uint32LE dataLen][data] x count)
+     * directly from socket InputStream to disk with a 64 KB buffer and commits all rows in one SQLite WAL tx.
+     */
+    @Override
+    public int putBatchFromStream(InputStream bodyStream, int count) throws IOException {
+        if (count <= 0) return 0;
+
+        String[] keys = new String[count];
+        int[] newTypes = new int[count];
+        String[] newFileNames = new String[count];
+        long[] sizes = new long[count];
+        byte[][] inlinePayloads = new byte[count][];
+        File[] stagedTemps = new File[count];
+        File[] finalTargets = new File[count];
+        byte[] copyBuf = new byte[65536];
+        int validCount = 0;
+
+        try {
+            for (int i = 0; i < count; i++) {
+                int keyLen = RisuLocalStorageServer.readUint32LE(bodyStream);
+                if (keyLen <= 0 || keyLen > 65536) {
+                    throw new IOException("Invalid batch key length: " + keyLen);
+                }
+                byte[] keyBytes = new byte[keyLen];
+                RisuLocalStorageServer.readFully(bodyStream, keyBytes, 0, keyLen);
+                String key = new String(keyBytes, StandardCharsets.UTF_8);
+
+                int dataLen = RisuLocalStorageServer.readUint32LE(bodyStream);
+                if (dataLen < 0) {
+                    throw new IOException("Invalid batch data length: " + dataLen);
+                }
+
+                keys[i] = key;
+                sizes[i] = dataLen;
+                validCount++;
+
+                String assetBase = extractDirectAssetBasename(key);
+                if (assetBase != null) {
+                    newTypes[i] = TYPE_ASSET;
+                    newFileNames[i] = assetBase;
+                    ensureDir(assetsDir);
+                    File target = new File(assetsDir, assetBase);
+                    File tmp = new File(assetsDir, ".tmp_" + UUID.randomUUID().toString() + "_" + assetBase);
+                    streamExactToFile(bodyStream, tmp, dataLen, copyBuf, false);
+                    stagedTemps[i] = tmp;
+                    finalTargets[i] = target;
+                } else if (dataLen <= INLINE_THRESHOLD) {
+                    newTypes[i] = TYPE_INLINE;
+                    newFileNames[i] = null;
+                    byte[] data = new byte[dataLen];
+                    if (dataLen > 0) {
+                        RisuLocalStorageServer.readFully(bodyStream, data, 0, dataLen);
+                    }
+                    inlinePayloads[i] = data;
+                } else {
+                    newTypes[i] = TYPE_FILE;
+                    String blobName = blobFileNameForKey(key);
+                    newFileNames[i] = blobName;
+                    ensureDir(blobsDir);
+                    File target = new File(blobsDir, blobName);
+                    File tmp = new File(blobsDir, ".tmp_" + UUID.randomUUID().toString() + "_" + blobName);
+                    streamExactToFile(bodyStream, tmp, dataLen, copyBuf, isCriticalDatabaseKey(key));
+                    stagedTemps[i] = tmp;
+                    finalTargets[i] = target;
+                }
+            }
+
+            synchronized (writeLock) {
+                SQLiteDatabase db = getWritableDatabase();
+                for (int i = 0; i < count; i++) {
+                    if (stagedTemps[i] != null && finalTargets[i] != null) {
+                        if (!stagedTemps[i].renameTo(finalTargets[i])) {
+                            throw new IOException("Atomic batch rename failed for " + finalTargets[i].getName());
+                        }
+                        stagedTemps[i] = null;
+                    }
+                }
+
+                List<OldEntry> obsoleteOldEntries = new ArrayList<>();
+                List<Integer> obsoleteNewTypes = new ArrayList<>();
+                List<String> obsoleteNewFiles = new ArrayList<>();
+
+                long now = System.currentTimeMillis();
+                db.beginTransaction();
+                try {
+                    for (int i = 0; i < count; i++) {
+                        String key = keys[i];
+                        if (key == null) continue;
+                        OldEntry oldEntry = queryOldEntryLocked(db, key);
+                        if (oldEntry != null) {
+                            obsoleteOldEntries.add(oldEntry);
+                            obsoleteNewTypes.add(newTypes[i]);
+                            obsoleteNewFiles.add(newFileNames[i]);
+                        }
+                        ContentValues cv = new ContentValues();
+                        cv.put("k", key);
+                        cv.put("size", sizes[i]);
+                        cv.put("updated_at", now);
+                        cv.put("storage_type", newTypes[i]);
+                        if (newTypes[i] == TYPE_INLINE) {
+                            cv.put("v", inlinePayloads[i]);
+                            cv.putNull("file_name");
+                            inlinePayloads[i] = null;
+                        } else {
+                            cv.putNull("v");
+                            cv.put("file_name", newFileNames[i]);
+                        }
+                        db.insertWithOnConflict("kv_store", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+
+                for (int i = 0; i < obsoleteOldEntries.size(); i++) {
+                    cleanupObsoleteFile(obsoleteOldEntries.get(i), obsoleteNewTypes.get(i), obsoleteNewFiles.get(i));
+                }
+            }
+
             return validCount;
+        } catch (IOException | RuntimeException e) {
+            for (File tmp : stagedTemps) {
+                if (tmp != null && tmp.exists()) {
+                    tmp.delete();
+                }
+            }
+            throw e;
+        }
+    }
+
+    private static void streamExactToFile(
+        InputStream in,
+        File target,
+        int dataLen,
+        byte[] copyBuf,
+        boolean durableSync
+    ) throws IOException {
+        try (FileOutputStream fos = new FileOutputStream(target)) {
+            int remaining = dataLen;
+            while (remaining > 0) {
+                int toRead = Math.min(copyBuf.length, remaining);
+                int n = in.read(copyBuf, 0, toRead);
+                if (n == -1) {
+                    throw new IOException("Unexpected EOF while streaming batch item (" + remaining + " bytes left)");
+                }
+                fos.write(copyBuf, 0, n);
+                remaining -= n;
+            }
+            syncOutputStream(fos, durableSync);
+        } catch (IOException e) {
+            target.delete();
+            throw e;
         }
     }
 

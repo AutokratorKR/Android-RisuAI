@@ -47,7 +47,7 @@ import {
     trimGlobalApiCaches
 } from "./globalApi.svelte";
 import { isCapacitor, isTauri } from "./platform";
-import { installCapacitorDownloadInterceptor, initCapacitorAssetCache } from "./capacitorBridge";
+import { installCapacitorDownloadInterceptor } from "./capacitorBridge";
 import { runAutoOrphanCleanupIfEnabled } from "./storage/orphanCleanup";
 import { registerModelDynamic } from "./model/modellist";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -64,7 +64,6 @@ const appWindow = isTauri ? getCurrentWebviewWindow() : null
 export async function loadData() {
     if (isCapacitor) {
         installCapacitorDownloadInterceptor()
-        void initCapacitorAssetCache()
         const win = window as Window & { __risuTrimMemoryHooked__?: boolean }
         if (!win.__risuTrimMemoryHooked__) {
             win.__risuTrimMemoryHooked__ = true

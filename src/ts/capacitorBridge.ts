@@ -168,6 +168,7 @@ export interface RisuNativePluginInterface {
     sqliteSet(options: { key: string; dataBase64: string }): Promise<void>
     sqliteSetBatch(options: { items: { key: string; dataBase64: string }[] }): Promise<{ count: number }>
     sqliteCopyKey(options: { fromKey: string; toKey: string }): Promise<{ copied: boolean }>
+    getLocalServerInfo(): Promise<{ port: number; token: string }>
     sqliteWriteOpen(options: { key: string }): Promise<{ streamId: string }>
     sqliteWriteChunk(options: { streamId: string; chunkBase64: string }): Promise<void>
     sqliteWriteCommit(options: { streamId: string }): Promise<void>
@@ -386,23 +387,19 @@ export function installCapacitorDownloadInterceptor() {
     if (win.__risuCapDownloadPatched__) return
     win.__risuCapDownloadPatched__ = true
 
-    const blobRegistry = new Map<string, Blob>()
-    const origCreateObjectURL = URL.createObjectURL.bind(URL)
+    // Never retain Blob object references in JS (previously leaked every plugin/preview blob).
+    // Instead, fetch active blob: URLs on demand ONLY when an <a download> is actually clicked,
+    // and defer native revokeObjectURL only for URLs currently being read for a download.
+    const activeDownloadBlobUrls = new Set<string>()
+    const deferredRevokeUrls = new Set<string>()
     const origRevokeObjectURL = URL.revokeObjectURL.bind(URL)
 
-    URL.createObjectURL = ((obj: Blob | MediaSource) => {
-        const url = origCreateObjectURL(obj)
-        if (obj instanceof Blob) {
-            blobRegistry.set(url, obj)
-        }
-        return url
-    }) as typeof URL.createObjectURL
-
     URL.revokeObjectURL = (url: string) => {
-        setTimeout(() => {
-            blobRegistry.delete(url)
-            try { origRevokeObjectURL(url) } catch {}
-        }, 15000)
+        if (activeDownloadBlobUrls.has(url)) {
+            deferredRevokeUrls.add(url)
+            return
+        }
+        try { origRevokeObjectURL(url) } catch {}
     }
 
     const decodeDataUrl = (dataUrl: string): Uint8Array | null => {
@@ -423,11 +420,17 @@ export function installCapacitorDownloadInterceptor() {
         const fileName = anchor.getAttribute('download') || 'download.bin'
 
         if (href.startsWith('blob:')) {
-            const blob = blobRegistry.get(href)
-            if (!blob) return false
-            blob.arrayBuffer()
+            activeDownloadBlobUrls.add(href)
+            fetch(href)
+                .then((res) => res.arrayBuffer())
                 .then((buf) => capacitorSaveFileToDownloads(fileName, new Uint8Array(buf)))
                 .catch((err) => console.error('[Capacitor Main Download] blob save failed:', err))
+                .finally(() => {
+                    activeDownloadBlobUrls.delete(href)
+                    if (deferredRevokeUrls.delete(href)) {
+                        try { origRevokeObjectURL(href) } catch {}
+                    }
+                })
             return true
         }
         if (href.startsWith('data:')) {
@@ -558,6 +561,7 @@ export async function ensureCapacitorAssetUrl(
 }
 
 export function markCapacitorAssetCached(loc: string) {
+    if (!assetCacheInitPromise) return
     const base = assetBasename(loc)
     if (base) {
         cachedNativeAssetNames.add(base)
@@ -565,6 +569,7 @@ export function markCapacitorAssetCached(loc: string) {
 }
 
 export function unmarkCapacitorAssetCached(loc: string) {
+    if (!assetCacheInitPromise) return
     const base = assetBasename(loc)
     if (base) {
         cachedNativeAssetNames.delete(base)

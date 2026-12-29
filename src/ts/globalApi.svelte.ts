@@ -27,7 +27,7 @@ import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from
 import { loadRisuAccountData } from "./drive/accounter";
 import { decodeRisuSave, RisuSaveEncoder, type toSaveType } from "./storage/risuSave";
 import { saveKV } from "./storage/saveKV";
-import { registerSaveChangeTracking } from "./storage/saveChangeTracking.svelte";
+import { registerSaveChangeTracking, trackDeep } from "./storage/saveChangeTracking.svelte";
 import { AutoStorage } from "./storage/autoStorage";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -136,23 +136,6 @@ function forgetFailedFile(loc: string) {
 
 let pathCache: { [key: string]: string } = {}
 let checkedPaths: string[] = []
-
-/**
- * Gets a downscaled thumbnail URL on Android native SQLite (/api/asset/<hex>?thumb=<px>)
- * to prevent WebView bitmap OOM in bot lists, asset tables, and the asset gallery.
- * Falls back to full-resolution getFileSrc() on non-Android platforms or when thumbPx is omitted.
- */
-export async function getAssetThumbSrc(loc: string, thumbPx?: number): Promise<string> {
-    if (!loc) return ''
-    if (isCapacitor && forageStorage.isCapacitorSqlite && loc.startsWith('assets')) {
-        const baseUrl = `/api/asset/${utf8ToHex(loc)}`
-        if (thumbPx && thumbPx > 0) {
-            return `${baseUrl}?thumb=${Math.round(thumbPx)}`
-        }
-        return baseUrl
-    }
-    return await getFileSrc(loc)
-}
 
 export function trimGlobalApiCaches() {
     if (!usingSw && fileCache.origin.length > 0) {
@@ -420,15 +403,19 @@ const pendingCharacterSaves = new Set<string>()
 let pendingCharacterSavesSince: number | null = null
 let pendingCharacterSavesDueAt = 0
 
-let notifyDbChangedHook: ((chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) => void) | null = null
+let notifyDbChangedHook: ((chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) => void) | null = null
 
-export function markDbChanged(chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) {
+export function markDbChanged(chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) {
     if (opts?.fullReload) {
         requiresFullEncoderReload.state = true
     }
     if (notifyDbChangedHook) {
         notifyDbChangedHook(chaId, opts)
     }
+}
+
+export function markModulesDirty(immediate: boolean = false) {
+    markDbChanged(undefined, { modules: true, immediate })
 }
 
 export function markCharactersForSave(chaIds: Iterable<string>) {
@@ -467,6 +454,52 @@ function hashBytes64(data: Uint8Array): [number, number] {
         h2 = ((h2 << 5) + h2) ^ b
     }
     return [h1 >>> 0, h2 >>> 0]
+}
+
+function hashChunks64(chunks: Uint8Array[]): { totalLen: number; hash1: number; hash2: number } {
+    let h1 = 0x811c9dc5
+    let h2 = 5381
+    let totalLen = 0
+    for (let c = 0; c < chunks.length; c++) {
+        const data = chunks[c]
+        const len = data.length
+        totalLen += len
+        for (let i = 0; i < len; i++) {
+            const b = data[i]
+            h1 ^= b
+            h1 = Math.imul(h1, 0x01000193)
+            h2 = ((h2 << 5) + h2) ^ b
+        }
+    }
+    return { totalLen, hash1: h1 >>> 0, hash2: h2 >>> 0 }
+}
+
+/**
+ * Tracks all module metadata/lorebook/regex/trigger changes deeply without cloning,
+ * while tracking module.assets by array reference + length only so tens of thousands
+ * of inactive module asset tuples don't allocate ~150k+ Svelte reactive Proxy/Signals on startup.
+ */
+function trackModulesShallowAssets(modules: any) {
+    if (!Array.isArray(modules)) {
+        trackDeep(modules)
+        return
+    }
+    const len = modules.length
+    for (let i = 0; i < len; i++) {
+        const mod = modules[i]
+        if (!mod || typeof mod !== 'object') continue
+        for (const key in mod) {
+            if (!Object.prototype.hasOwnProperty.call(mod, key)) continue
+            if (key === 'assets') {
+                const assets = mod.assets
+                if (Array.isArray(assets)) {
+                    void assets.length
+                }
+            } else {
+                trackDeep(mod[key])
+            }
+        }
+    }
 }
 
 export async function saveDb() {
@@ -564,7 +597,12 @@ export async function saveDb() {
     }
 
     // On Android native SQLite WAL storage, skip redundant per-block IndexedDB cache writes
-    let encoder = new RisuSaveEncoder({ cache: !isCapacitor, splitChats: wantsSplitChats() })
+    // and gzip-compress static blocks (plugins/modules/preset/cold chars) to cut RAM & disk size by ~65%.
+    let encoder = new RisuSaveEncoder({
+        cache: !isCapacitor,
+        splitChats: wantsSplitChats(),
+        compressStaticBlocks: isCapacitor && !forageStorage.isAccount
+    })
     await encoder.init(getDatabase(), {
         compression: forageStorage.isAccount,
         kv: saveKV
@@ -606,9 +644,12 @@ export async function saveDb() {
             }
         }
 
-        notifyDbChangedHook = (chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean }) => {
+        notifyDbChangedHook = (chaId?: string, opts?: { immediate?: boolean; fullReload?: boolean; modules?: boolean }) => {
             if (chaId && !changeTracker.character.includes(chaId)) {
                 changeTracker.character.unshift(chaId)
+            }
+            if (opts?.modules) {
+                changeTracker.modules = true
             }
             if (opts?.immediate) {
                 triggerSaveNow()
@@ -638,22 +679,22 @@ export async function saveDb() {
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.modules)
+            trackModulesShallowAssets(DBState.db.modules)
             changeTracker.modules = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.loadouts)
+            trackDeep(DBState.db.loadouts)
             changeTracker.loadouts = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.plugins)
+            trackDeep(DBState.db.plugins)
             changeTracker.plugins = true
             saveTimeoutExecute()
         })
         $effect(() => {
-            $state.snapshot(DBState.db.pluginCustomStorage)
+            trackDeep(DBState.db.pluginCustomStorage)
             changeTracker.pluginCustomStorage = true
             saveTimeoutExecute()
         })
@@ -700,7 +741,11 @@ export async function saveDb() {
                 requiresFullEncoderReload.state = true
             }
             if (requiresFullEncoderReload.state) {
-                encoder = new RisuSaveEncoder({ cache: !isCapacitor, splitChats: wantsSplitChats() })
+                encoder = new RisuSaveEncoder({
+                    cache: !isCapacitor,
+                    splitChats: wantsSplitChats(),
+                    compressStaticBlocks: isCapacitor && !forageStorage.isAccount
+                })
                 await encoder.init(getDatabase(), {
                     compression: forageStorage.isAccount,
                     skipRemoteSavingOnCharacters: false,
@@ -756,63 +801,103 @@ export async function saveDb() {
             }
             // the encoder consumes its argument; keep toSave intact in case this attempt fails
             await encoder.set(db, safeStructuredClone(toSave))
-            const encoded = encoder.encode()
-            if (!encoded) {
-                saveKV.markDirty(kvDirty)
-                restoreDirty(toSave)
-                toSave = null
-                markCharactersForSave(characterDirty)
-                await sleep(1000)
-                continue
-            }
-            const dbData = new Uint8Array(encoded)
-            const [hash1, hash2] = hashBytes64(dbData)
-            const isIdenticalToLastSave = (
-                lastSavedLen >= 0 &&
-                dbData.byteLength === lastSavedLen &&
-                hash1 === lastSavedHash1 &&
-                hash2 === lastSavedHash2 &&
-                kvDirty.length === 0
-            )
-            if (isIdenticalToLastSave) {
-                savetrys = 0
-                saving.state = false
-                if (!changed) {
-                    await waitForSaveSignal(250)
+            const useZeroCopyChunks = !isTauri && !forageStorage.isAccount && forageStorage.isCapacitorSqlite
+            if (useZeroCopyChunks) {
+                const chunks = encoder.encodeChunks()
+                if (!chunks) {
+                    saveKV.markDirty(kvDirty)
+                    restoreDirty(toSave)
+                    toSave = null
+                    markCharactersForSave(characterDirty)
+                    await sleep(1000)
+                    continue
                 }
-                continue
-            }
-
-            if (isTauri) {
-                await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
-                await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
+                const { totalLen, hash1, hash2 } = hashChunks64(chunks)
+                const isIdenticalToLastSave = (
+                    lastSavedLen >= 0 &&
+                    totalLen === lastSavedLen &&
+                    hash1 === lastSavedHash1 &&
+                    hash2 === lastSavedHash2 &&
+                    kvDirty.length === 0
+                )
+                if (isIdenticalToLastSave) {
+                    savetrys = 0
+                    saving.state = false
+                    if (!changed) {
+                        await waitForSaveSignal(250)
+                    }
+                    continue
+                }
+                await forageStorage.setItemChunks('database/database.bin', chunks)
+                const now = Date.now()
+                const shouldWriteBackup = lastBackupAt === 0 || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
+                if (shouldWriteBackup) {
+                    const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
+                    const copiedNatively = await forageStorage.copyItem('database/database.bin', backupKey)
+                    if (!copiedNatively) {
+                        await forageStorage.setItemChunks(backupKey, chunks)
+                    }
+                    lastBackupAt = now
+                    await getDbBackups()
+                }
+                lastSavedLen = totalLen
+                lastSavedHash1 = hash1
+                lastSavedHash2 = hash2
             }
             else {
-                await forageStorage.setItem('database/database.bin', dbData)
-                if (!forageStorage.isAccount) {
-                    const now = Date.now()
-                    const shouldWriteBackup = !isCapacitor
-                        || lastBackupAt === 0
-                        || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
-                    if (shouldWriteBackup) {
-                        const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
-                        const copiedNatively = forageStorage.isCapacitorSqlite
-                            ? await forageStorage.copyItem('database/database.bin', backupKey)
-                            : false
-                        if (!copiedNatively) {
+                const encoded = encoder.encode()
+                if (!encoded) {
+                    saveKV.markDirty(kvDirty)
+                    restoreDirty(toSave)
+                    toSave = null
+                    markCharactersForSave(characterDirty)
+                    await sleep(1000)
+                    continue
+                }
+                const dbData = new Uint8Array(encoded)
+                const [hash1, hash2] = hashBytes64(dbData)
+                const isIdenticalToLastSave = (
+                    lastSavedLen >= 0 &&
+                    dbData.byteLength === lastSavedLen &&
+                    hash1 === lastSavedHash1 &&
+                    hash2 === lastSavedHash2 &&
+                    kvDirty.length === 0
+                )
+                if (isIdenticalToLastSave) {
+                    savetrys = 0
+                    saving.state = false
+                    if (!changed) {
+                        await waitForSaveSignal(250)
+                    }
+                    continue
+                }
+
+                if (isTauri) {
+                    await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
+                    await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
+                }
+                else {
+                    await forageStorage.setItem('database/database.bin', dbData)
+                    if (!forageStorage.isAccount) {
+                        const now = Date.now()
+                        const shouldWriteBackup = !isCapacitor
+                            || lastBackupAt === 0
+                            || (now - lastBackupAt >= CAPACITOR_BACKUP_INTERVAL_MS)
+                        if (shouldWriteBackup) {
+                            const backupKey = `database/dbbackup-${(now / 100).toFixed()}.bin`
                             await forageStorage.setItem(backupKey, dbData)
+                            lastBackupAt = now
+                            await getDbBackups()
                         }
-                        lastBackupAt = now
-                        await getDbBackups()
+                    }
+                    if (forageStorage.isAccount) {
+                        await sleep(3000)
                     }
                 }
-                if (forageStorage.isAccount) {
-                    await sleep(3000)
-                }
+                lastSavedLen = dbData.byteLength
+                lastSavedHash1 = hash1
+                lastSavedHash2 = hash2
             }
-            lastSavedLen = dbData.byteLength
-            lastSavedHash1 = hash1
-            lastSavedHash2 = hash2
             if (isTauri && !forageStorage.isAccount) {
                 await getDbBackups()
             }
@@ -1290,9 +1375,9 @@ export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promi
 function addFetchLogInGlobalFetch(response: any, success: boolean, url: string, arg: GlobalFetchArgs, status?: number) {
     try {
         fetchLog.unshift({
-            body: JSON.stringify(arg.body, null, 2),
-            header: JSON.stringify(arg.headers ?? {}, null, 2),
-            response: JSON.stringify(response, null, 2),
+            body: formatFetchLogField(arg.body),
+            header: formatFetchLogField(arg.headers ?? {}),
+            response: formatFetchLogField(response),
             success: success,
             date: (new Date()).toLocaleTimeString(),
             url: url,
@@ -1302,9 +1387,9 @@ function addFetchLogInGlobalFetch(response: any, success: boolean, url: string, 
     }
     catch {
         fetchLog.unshift({
-            body: JSON.stringify(arg.body, null, 2),
-            header: JSON.stringify(arg.headers ?? {}, null, 2),
-            response: `${response}`,
+            body: formatFetchLogField(arg.body),
+            header: formatFetchLogField(arg.headers ?? {}),
+            response: formatFetchLogField(`${response}`),
             success: success,
             date: (new Date()).toLocaleTimeString(),
             url: url,
@@ -1313,8 +1398,8 @@ function addFetchLogInGlobalFetch(response: any, success: boolean, url: string, 
         })
     }
 
-    if (fetchLog.length > 20) {
-        fetchLog.pop()
+    if (fetchLog.length > MAX_FETCH_LOG_ENTRIES) {
+        fetchLog.length = MAX_FETCH_LOG_ENTRIES
     }
 }
 

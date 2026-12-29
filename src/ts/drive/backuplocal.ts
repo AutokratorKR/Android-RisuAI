@@ -459,7 +459,59 @@ export async function LoadLocalBackup(file: File){
         const reader = file.stream().getReader();
         const textDecoder = new TextDecoder();
         let bytesRead = 0;
-        let remainingBuffer = new Uint8Array(0);
+        // O(N) amortized growable ring-style buffer (eliminates O(N^2) gigabyte reallocation churn on 60+ MB backup assets)
+        const COMPACT_SHRINK_THRESHOLD = 4 * 1024 * 1024;
+        let buf = new Uint8Array(256 * 1024);
+        let bufStart = 0;
+        let bufEnd = 0;
+        const appendChunk = (chunk: Uint8Array) => {
+            const avail = bufEnd - bufStart;
+            const needed = avail + chunk.length;
+            if (bufEnd + chunk.length <= buf.length) {
+                buf.set(chunk, bufEnd);
+                bufEnd += chunk.length;
+                return;
+            }
+            if (needed <= buf.length) {
+                if (avail > 0) {
+                    buf.copyWithin(0, bufStart, bufEnd);
+                }
+                buf.set(chunk, avail);
+                bufStart = 0;
+                bufEnd = needed;
+                return;
+            }
+            let nextCap = Math.max(buf.length, 256 * 1024);
+            while (nextCap < needed) {
+                nextCap = Math.min(nextCap * 2, needed + 512 * 1024);
+                if (nextCap < needed) nextCap = needed;
+            }
+            const next = new Uint8Array(nextCap);
+            if (avail > 0) {
+                next.set(buf.subarray(bufStart, bufEnd), 0);
+            }
+            next.set(chunk, avail);
+            buf = next;
+            bufStart = 0;
+            bufEnd = needed;
+        };
+        const compactIfLarge = () => {
+            const avail = bufEnd - bufStart;
+            if (avail === 0) {
+                bufStart = 0;
+                bufEnd = 0;
+                if (buf.length > COMPACT_SHRINK_THRESHOLD) {
+                    buf = new Uint8Array(256 * 1024);
+                }
+            } else if (buf.length > COMPACT_SHRINK_THRESHOLD && avail <= 256 * 1024) {
+                const shrunk = new Uint8Array(256 * 1024);
+                shrunk.set(buf.subarray(bufStart, bufEnd), 0);
+                buf = shrunk;
+                bufStart = 0;
+                bufEnd = avail;
+            }
+        };
+
         let pendingDatabase: Uint8Array | null = null;
         const restoredColdStorageKeys = new Set<string>();
         //items that don't look like character/chat data may be pluginStorage values,
@@ -469,8 +521,8 @@ export async function LoadLocalBackup(file: File){
         const useBatchRestore = !isTauri && !forageStorage.isAccount && forageStorage.isCapacitorSqlite;
         let pendingAssetBatch: { key: string; value: Uint8Array }[] = [];
         let pendingAssetBatchBytes = 0;
-        const BATCH_MAX_ITEMS = 24;
-        const BATCH_MAX_BYTES = 1536 * 1024;
+        const BATCH_MAX_ITEMS = 32;
+        const BATCH_MAX_BYTES = 3 * 1024 * 1024;
         let lastUiUpdateAt = 0;
         let restoredAssetsCount = 0;
 
@@ -496,39 +548,27 @@ export async function LoadLocalBackup(file: File){
                 alertWait(`Loading local Backup... (${progress}% · 에셋 ${restoredAssetsCount}개)`);
             }
 
-            if (remainingBuffer.length === 0) {
-                remainingBuffer = value;
-            } else {
-                const newBuffer = new Uint8Array(remainingBuffer.length + value.length);
-                newBuffer.set(remainingBuffer);
-                newBuffer.set(value, remainingBuffer.length);
-                remainingBuffer = newBuffer;
-            }
+            appendChunk(value);
 
-            const view = new DataView(
-                remainingBuffer.buffer,
-                remainingBuffer.byteOffset,
-                remainingBuffer.byteLength
-            );
-            let offset = 0;
-            while (offset + 4 <= remainingBuffer.length) {
-                const nameLength = view.getUint32(offset, true);
+            const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            while (bufStart + 4 <= bufEnd) {
+                const nameLength = view.getUint32(bufStart, true);
 
-                if (offset + 4 + nameLength > remainingBuffer.length) {
+                if (bufStart + 4 + nameLength > bufEnd) {
                     break;
                 }
-                const name = textDecoder.decode(remainingBuffer.subarray(offset + 4, offset + 4 + nameLength));
+                const name = textDecoder.decode(buf.subarray(bufStart + 4, bufStart + 4 + nameLength));
 
-                if (offset + 4 + nameLength + 4 > remainingBuffer.length) {
+                if (bufStart + 4 + nameLength + 4 > bufEnd) {
                     break;
                 }
-                const dataLength = view.getUint32(offset + 4 + nameLength, true);
-                const dataStart = offset + 4 + nameLength + 4;
+                const dataLength = view.getUint32(bufStart + 4 + nameLength, true);
+                const dataStart = bufStart + 4 + nameLength + 4;
 
-                if (dataStart + dataLength > remainingBuffer.length) {
+                if (dataStart + dataLength > bufEnd) {
                     break;
                 }
-                const dataView = remainingBuffer.subarray(dataStart, dataStart + dataLength);
+                const dataView = buf.subarray(dataStart, dataStart + dataLength);
 
                 if (name === 'encryption.risudat') {
                     try {
@@ -546,7 +586,7 @@ export async function LoadLocalBackup(file: File){
                 }
 
                 else if (name === 'database.risudat') {
-                    pendingDatabase = new Uint8Array(remainingBuffer.subarray(dataStart, dataStart + dataLength));
+                    pendingDatabase = buf.slice(dataStart, dataStart + dataLength);
                 }
 
                 else {
@@ -578,11 +618,12 @@ export async function LoadLocalBackup(file: File){
                         if (isTauri) {
                             await writeFile(`assets/` + name, dataView, { baseDir: BaseDirectory.AppData });
                         } else if (useBatchRestore) {
-                            const dataCopy = remainingBuffer.slice(dataStart, dataStart + dataLength);
-                            if (dataCopy.byteLength > 512 * 1024) {
+                            if (dataLength > 512 * 1024) {
+                                // Stream large assets directly from subarray view (zero extra 60+ MB copy!)
                                 await flushAssetBatch();
-                                await forageStorage.setItem('assets/' + name, dataCopy);
+                                await forageStorage.setItem('assets/' + name, dataView);
                             } else {
+                                const dataCopy = buf.slice(dataStart, dataStart + dataLength);
                                 pendingAssetBatch.push({ key: 'assets/' + name, value: dataCopy });
                                 pendingAssetBatchBytes += dataCopy.byteLength;
                                 if (
@@ -593,7 +634,7 @@ export async function LoadLocalBackup(file: File){
                                 }
                             }
                         } else {
-                            const dataCopy = remainingBuffer.slice(dataStart, dataStart + dataLength);
+                            const dataCopy = buf.slice(dataStart, dataStart + dataLength);
                             await forageStorage.setItem('assets/' + name, dataCopy);
                         }
                     }
@@ -607,10 +648,11 @@ export async function LoadLocalBackup(file: File){
                     }
                 }
 
-                offset = dataStart + dataLength;
+                bufStart = dataStart + dataLength;
             }
-            remainingBuffer = offset < remainingBuffer.length ? remainingBuffer.slice(offset) : new Uint8Array(0);
+            compactIfLarge();
         }
+        buf = new Uint8Array(0);
 
         await flushAssetBatch();
         alertWait('Loading local Backup... (데이터베이스 복원 중...)');

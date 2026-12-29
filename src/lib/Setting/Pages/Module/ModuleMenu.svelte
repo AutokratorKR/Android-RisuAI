@@ -23,7 +23,7 @@
     import Check from "src/lib/UI/GUI/CheckInput.svelte";
     import Help from "src/lib/Others/Help.svelte";
     import TextAreaInput from "src/lib/UI/GUI/TextAreaInput.svelte";
-    import { getAssetThumbSrc, getFileSrc, saveAsset, downloadFile } from "src/ts/globalApi.svelte";
+    import { getFileSrc, saveAsset, downloadFile, markModulesDirty } from "src/ts/globalApi.svelte";
     import { alertInput, alertNormal, alertError } from "src/ts/alert";
     import { exportRegex, importRegex } from "src/ts/process/scripts";
     import { selectMultipleFile, selectSingleFile } from "src/ts/util";
@@ -258,7 +258,7 @@
         cleanupAssetRowDrag()
     })
 
-    // Lazy-load 128px downscaled thumbnails ONLY when the module assets tab is open & ONLY for visible rows
+    // Lazy-load full-resolution URLs ONLY when the module assets tab is open & ONLY for visible rows
     $effect(() => {
         if (submenu !== 5 || !DBState.db.useAdditionalAssetsPreview) return
         const items = visibleModuleAssets
@@ -267,10 +267,7 @@
             const entry = items[idx]?.entry
             const p = entry?.[1]
             if (!p || untrack(() => assetUrlMap[p])) continue
-            const ext = getAssetExtension(entry)
-            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(ext)
-            const loader = isRasterImg ? getAssetThumbSrc(p, 128) : getFileSrc(p)
-            loader.then((filePath) => {
+            getFileSrc(p).then((filePath) => {
                 if (!cancelled && filePath) {
                     assetUrlMap[p] = filePath
                 }
@@ -316,8 +313,7 @@
         next[index] = updatedEntry
         currentModule.assets = next
         if (DBState.db.useAdditionalAssetsPreview) {
-            const isRasterImg = ['png', 'webp', 'jpeg', 'jpg', 'gif', 'avif', 'svg'].includes(extension)
-            const src = isRasterImg ? await getAssetThumbSrc(newPath, 128) : await getFileSrc(newPath)
+            const src = await getFileSrc(newPath)
             if (src) assetUrlMap[newPath] = src
         }
         return updatedEntry
@@ -350,6 +346,7 @@
                 if (currentModule.assets?.[rawIdx]) {
                     currentModule.assets[rawIdx][0] = newName
                     currentModule.assets = [...currentModule.assets]
+                    markModulesDirty()
                 }
             },
             onReplace: async (rawIdx) => {
@@ -761,7 +758,7 @@
                                         </button>
                                     </div>
                                 </div>
-                                <TextInput fullwidth size="sm" marginBottom bind:value={currentModule.assets[i][0]} placeholder="..." />
+                                <TextInput fullwidth size="sm" marginBottom bind:value={currentModule.assets[i][0]} oninput={() => markModulesDirty()} placeholder="..." />
                             </div>
                         </td>
                     </tr>
